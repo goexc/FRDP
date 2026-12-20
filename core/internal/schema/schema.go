@@ -210,6 +210,7 @@ type WindowsHostStatus struct {
 	CurrentUser         string                 `json:"currentUser"`
 	RDPEnabled          bool                   `json:"rdpEnabled"`
 	NLAEnabled          bool                   `json:"nlaEnabled"`
+	ForceGuestEnabled   bool                   `json:"forceGuestEnabled"`
 	H264HardwareEnabled bool                   `json:"h264HardwareEnabled"`
 	AVC444Enabled       bool                   `json:"avc444Enabled"`
 	TermServiceRunning  bool                   `json:"termServiceRunning"`

@@ -359,6 +359,9 @@ public sealed class WindowsHostStatus
     [JsonPropertyName("nlaEnabled")]
     public bool NlaEnabled { get; set; }
 
+    [JsonPropertyName("forceGuestEnabled")]
+    public bool ForceGuestEnabled { get; set; }
+
     [JsonPropertyName("h264HardwareEnabled")]
     public bool H264HardwareEnabled { get; set; }
 

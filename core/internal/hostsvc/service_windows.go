@@ -303,10 +303,14 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		return info, errors.New("部署本机被控端服务与 RDP 策略需要管理员权限")
 	}
 
-	emitter.Progress("rdp_config", 20, "正在检查并配置本机 Windows 远程桌面（NLA + H.264/AVC）...")
+	emitter.Progress("rdp_config", 20, "正在检测共享模式并配置本机 Windows 远程桌面（NLA 自适应 + H.264/AVC）...")
 	if req.ConfigureRDP || req.EnableH264 || req.EnableAVC444 {
-		if err := winrdp.Configure(req.ConfigureRDP, req.EnableH264, req.EnableAVC444); err != nil {
+		cfgRes, err := winrdp.Configure(req.ConfigureRDP, req.EnableH264, req.EnableAVC444)
+		if err != nil {
 			return info, err
+		}
+		if req.ConfigureRDP && cfgRes.ForceGuestEnabled && !cfgRes.NLAEnforced {
+			emitter.Log("warn", "检测到本机 LSA 处于「仅来宾」局域网共享模式 (forceguest=1)，为兼顾局域网免密共享与远程桌面（避免 0x80090304 认证冲突），已自动关闭 NLA（仍保留 TLS 协商加密与 FRP 端到端加密，不开放公网 3389）。")
 		}
 	}
 

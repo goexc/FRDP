@@ -24,22 +24,15 @@ const (
 	regTermServerPath = `SYSTEM\CurrentControlSet\Control\Terminal Server`
 	regRDPTcpPath     = `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`
 	regTSPolicyPath   = `SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services`
+	regLsaPath        = `SYSTEM\CurrentControlSet\Control\Lsa`
 )
 
-// Status describes the current Windows RDP and network posture.
-type Status struct {
-	IsAdmin             bool
-	MachineName         string
-	CurrentUser         string
-	RDPEnabled          bool
-	NLAEnabled          bool
-	H264HardwareEnabled bool
-	AVC444Enabled       bool
-	TermServiceRunning  bool
-	LockoutThreshold    int
-	TunProxyDetected    bool
-	TunProxyAdapters    []string
-	LocalIPs            []string
+// IsForceGuestEnabled reports whether LSA "forceguest" is set to 1 (Guest-only LAN sharing model).
+func IsForceGuestEnabled() bool {
+	if v, ok := readDWORD(registry.LOCAL_MACHINE, regLsaPath, "forceguest"); ok {
+		return v == 1
+	}
+	return false
 }
 
 // IsAdmin checks if the current process has elevated Administrator privileges.
@@ -80,6 +73,7 @@ func Inspect() Status {
 	if v, ok := readDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "UserAuthentication"); ok {
 		st.NLAEnabled = (v == 1)
 	}
+	st.ForceGuestEnabled = IsForceGuestEnabled()
 	if v, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVCHardwareEncodePreferred"); ok {
 		st.H264HardwareEnabled = (v == 1)
 	}
@@ -94,25 +88,43 @@ func Inspect() Status {
 	return st
 }
 
-// Configure enables Windows RDP, enforces NLA, configures H.264/AVC policies, and starts TermService.
-// Requires Administrator privileges.
-func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) error {
+// Configure enables Windows RDP, decides NLA based on LSA forceguest compatibility,
+// configures H.264/AVC policies, and starts TermService. Requires Administrator privileges.
+func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) (ConfigureResult, error) {
+	res := ConfigureResult{
+		ForceGuestEnabled: IsForceGuestEnabled(),
+	}
 	if !IsAdmin() {
-		return fmt.Errorf("配置 Windows 远程桌面需要管理员权限（请以管理员身份运行）")
+		return res, fmt.Errorf("配置 Windows 远程桌面需要管理员权限（请以管理员身份运行）")
 	}
 
 	if enableRDP {
 		// 1. Enable Remote Desktop (fDenyTSConnections = 0)
 		if err := writeDWORD(registry.LOCAL_MACHINE, regTermServerPath, "fDenyTSConnections", 0); err != nil {
-			return fmt.Errorf("开启远程桌面失败: %w", err)
+			return res, fmt.Errorf("开启远程桌面失败: %w", err)
 		}
-		// 2. Enforce NLA (UserAuthentication = 1)
-		if err := writeDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "UserAuthentication", 1); err != nil {
-			return fmt.Errorf("强制开启 NLA 身份验证失败: %w", err)
+		// 2. Decide NLA (UserAuthentication) based on LSA forceguest:
+		//    - Classic mode (forceguest=0): enforce NLA (UserAuthentication = 1).
+		//    - Guest-only LAN sharing (forceguest=1): set UserAuthentication = 0 so CredSSP/NLA
+		//      does not fail with SEC_E_INTERNAL_ERROR (0x80090304), while keeping TLS negotiation enabled.
+		enforceNLA := ShouldEnforceNLA(res.ForceGuestEnabled)
+		userAuthVal := DesiredUserAuthentication(res.ForceGuestEnabled)
+		if err := writeDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "UserAuthentication", userAuthVal); err != nil {
+			if enforceNLA {
+				return res, fmt.Errorf("强制开启 NLA 身份验证失败: %w", err)
+			}
+			return res, fmt.Errorf("调整 NLA 来宾共享兼容模式失败: %w", err)
+		}
+		res.NLAEnforced = enforceNLA
+		if !enforceNLA {
+			curLayer, exists := readDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "SecurityLayer")
+			if nextLayer, shouldWrite := DesiredSecurityLayerWhenNonNLA(curLayer, exists); shouldWrite {
+				_ = writeDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "SecurityLayer", nextLayer)
+			}
 		}
 		// 3. Ensure TermService is Auto-Start and Running
 		if err := ensureTermServiceRunning(); err != nil {
-			return fmt.Errorf("启动 TermService 失败: %w", err)
+			return res, fmt.Errorf("启动 TermService 失败: %w", err)
 		}
 		// Note: Because FRP forwards strictly over 127.0.0.1:3389, we intentionally do NOT open
 		// external public firewall rules for 3389 unless already configured by the user.
@@ -120,23 +132,23 @@ func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) error {
 
 	if enableH264 {
 		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVCHardwareEncodePreferred", 1); err != nil {
-			return fmt.Errorf("配置 H.264/AVC 硬件编码策略失败: %w", err)
+			return res, fmt.Errorf("配置 H.264/AVC 硬件编码策略失败: %w", err)
 		}
 		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "fEnableVirtualizedGraphics", 1); err != nil {
-			return fmt.Errorf("配置图形加速策略失败: %w", err)
+			return res, fmt.Errorf("配置图形加速策略失败: %w", err)
 		}
 	}
 
 	if enableAVC444 {
 		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVC444ModePreferred", 1); err != nil {
-			return fmt.Errorf("配置 AVC 444 图形模式失败: %w", err)
+			return res, fmt.Errorf("配置 AVC 444 图形模式失败: %w", err)
 		}
 	} else {
 		// Explicitly set 0 so policy state is deterministic when toggled off.
 		_ = writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVC444ModePreferred", 0)
 	}
 
-	return nil
+	return res, nil
 }
 
 func readDWORD(root registry.Key, path, name string) (uint32, bool) {

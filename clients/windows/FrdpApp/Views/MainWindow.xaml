@@ -712,8 +712,8 @@
                                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Border>
                                     <StackPanel Grid.Column="1">
-                                        <TextBlock Text="开启本机远程访问" Style="{StaticResource CardTitle}"/>
-                                        <TextBlock Text="启用 Windows 原生远程桌面（NLA + H.264 硬编）与自启服务" FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                        <TextBlock Text="开启本机远程访问" Style="{StaticResource CardTitle}" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Text="启用 Windows 原生远程桌面（NLA 自适应 + H.264 硬编）与自启服务" FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </Grid>
 
@@ -727,6 +727,11 @@
                                     </Border>
                                 </StackPanel>
                             </Grid>
+
+                            <Border x:Name="BannerForceGuestConflict" Visibility="Collapsed" Background="{StaticResource WarningBg}"
+                                    BorderBrush="{StaticResource WarningBorder}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,12">
+                                <TextBlock x:Name="TxtForceGuestConflict" Foreground="{StaticResource WarningText}" FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
 
                             <Grid Margin="0,0,0,12">
                                 <Grid.ColumnDefinitions>
@@ -766,7 +771,7 @@
                                     </Grid>
 
                                     <WrapPanel Margin="0,0,0,8">
-                                        <CheckBox x:Name="ChkEnableRdp" Content="开启 RDP + 强制 NLA" IsChecked="True"/>
+                                        <CheckBox x:Name="ChkEnableRdp" Content="开启 RDP（按共享模式自动适配 NLA）" IsChecked="True"/>
                                         <CheckBox x:Name="ChkEnableH264" Content="H.264/AVC 硬件编码" IsChecked="True"/>
                                         <CheckBox x:Name="ChkEnableAvc444" Content="AVC 444 高画质模式" IsChecked="False"/>
                                         <CheckBox x:Name="ChkInstallSvc" Content="安装开机自启服务" IsChecked="True"/>

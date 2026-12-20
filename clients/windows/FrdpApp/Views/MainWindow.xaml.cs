@@ -1446,8 +1446,25 @@ public partial class MainWindow : Window
         var st = JsonSerializer.Deserialize<WindowsHostStatus>(res.ResultEvent.Data.Value.GetRawText(), JsonOptions);
         if (st is null) return;
 
-        bool rdpReady = st.RdpEnabled && st.NlaEnabled && st.TermServiceRunning;
-        SetPill(PillRdp, TxtPillRdp, rdpReady ? "RDP + NLA 已就绪" : "RDP 未开启", rdpReady);
+        bool nlaConflict = st.RdpEnabled && st.ForceGuestEnabled && st.NlaEnabled;
+        bool rdpReady = st.RdpEnabled && st.TermServiceRunning && (st.ForceGuestEnabled ? !st.NlaEnabled : st.NlaEnabled);
+
+        if (nlaConflict)
+        {
+            SetPillWarning(PillRdp, TxtPillRdp, "NLA 与共享冲突");
+            BannerForceGuestConflict.Visibility = Visibility.Visible;
+            TxtForceGuestConflict.Text = "检测到本机 LSA 处于「仅来宾」局域网共享模式 (forceguest=1)，与强制 NLA 冲突会导致远程连接报「无法连接到本地安全机构 (0x80090304)」。点击下方按钮将自动关闭 NLA（仍保留 TLS 与 FRP 端到端加密），兼顾局域网免密共享与远程访问。";
+        }
+        else if (rdpReady)
+        {
+            SetPill(PillRdp, TxtPillRdp, st.ForceGuestEnabled ? "RDP 已就绪（共享兼容）" : "RDP + NLA 已就绪", true);
+            BannerForceGuestConflict.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            SetPill(PillRdp, TxtPillRdp, "RDP 未开启", false);
+            BannerForceGuestConflict.Visibility = Visibility.Collapsed;
+        }
         SetPill(PillSvc, TxtPillSvc, st.ServiceRunning ? "后台服务运行中" : "后台服务未启动", st.ServiceRunning);
 
         if (st.ServiceRunning)
@@ -1477,8 +1494,9 @@ public partial class MainWindow : Window
         }
 
         string h264 = st.H264HardwareEnabled ? "已开启" : "未开启";
+        string shareModel = st.ForceGuestEnabled ? "仅来宾 (自动免 NLA)" : "经典 (强制 NLA)";
         string lockout = st.LockoutThreshold > 0 ? $"账户锁定 {st.LockoutThreshold} 次" : "建议开启账户防爆破锁定";
-        TxtStatExtra.Text = $"计算机名：{st.MachineName} · H.264 硬编：{h264} · {lockout}";
+        TxtStatExtra.Text = $"计算机名：{st.MachineName} · 共享模型：{shareModel} · H.264 硬编：{h264} · {lockout}";
 
         _localHostInfo = st.ConfiguredHost;
 
@@ -1550,6 +1568,13 @@ public partial class MainWindow : Window
         tb.Text = text;
         pill.Background = (Brush)FindResource(ok ? "SuccessBg" : "NeutralPillBg");
         tb.Foreground = (Brush)FindResource(ok ? "SuccessText" : "TextSecondary");
+    }
+
+    private void SetPillWarning(Border pill, TextBlock tb, string text)
+    {
+        tb.Text = text;
+        pill.Background = (Brush)FindResource("WarningBg");
+        tb.Foreground = (Brush)FindResource("WarningText");
     }
 
     private async void OnRefreshHostStatusClick(object sender, RoutedEventArgs e) => await RefreshLocalHostStatusAsync();

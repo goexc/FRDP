@@ -202,6 +202,7 @@ func cmdHostStatus(emitter *schema.EventEmitter) error {
 		CurrentUser:         st.CurrentUser,
 		RDPEnabled:          st.RDPEnabled,
 		NLAEnabled:          st.NLAEnabled,
+		ForceGuestEnabled:   st.ForceGuestEnabled,
 		H264HardwareEnabled: st.H264HardwareEnabled,
 		AVC444Enabled:       st.AVC444Enabled,
 		TermServiceRunning:  st.TermServiceRunning,
