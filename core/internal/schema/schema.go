@@ -1,0 +1,417 @@
+package schema
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	SchemaVersion      = 1
+	DefaultBindPort    = 7100
+	DefaultSSHPort     = 22
+	DefaultRDPPort     = 3389
+	DefaultStunServer  = "stun.miwifi.com:3478"
+	DefaultProtocol    = "quic"
+	DefaultFallbackMs  = 5000
+	DefaultServiceName = "FRDPHostService"
+)
+
+// RelayServerInfo describes a deployed FRDP relay server (frps-rdp).
+type RelayServerInfo struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	ServerAddr      string `json:"serverAddr"`
+	ServerPort      int    `json:"serverPort"`
+	AuthToken       string `json:"authToken"`
+	Protocol        string `json:"protocol"` // "quic" or "tcp"
+	StunServer      string `json:"stunServer"`
+	HostFingerprint string `json:"hostFingerprint,omitempty"`
+	StcpLimit       string `json:"stcpBandwidthLimit,omitempty"`
+	DeployedAt      string `json:"deployedAt,omitempty"`
+}
+
+// HostConnectionInfo describes one remote Windows host behind a relay server.
+type HostConnectionInfo struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	HostName          string `json:"hostName"`
+	RelayAddr         string `json:"relayAddr"`
+	RelayPort         int    `json:"relayPort"`
+	AuthToken         string `json:"authToken"`
+	Protocol          string `json:"protocol"` // "quic" or "tcp"
+	StunServer        string `json:"stunServer"`
+	XtcpProxyName     string `json:"xtcpProxyName"`
+	StcpProxyName     string `json:"stcpProxyName"`
+	SecretKey         string `json:"secretKey"`
+	RdpUsername       string `json:"rdpUsername,omitempty"`
+	RdpPort           int    `json:"rdpPort,omitempty"`
+	KeepTunnelOpen    bool   `json:"keepTunnelOpen"`
+	FallbackTimeoutMs int    `json:"fallbackTimeoutMs"`
+	PreferredPreset   string `json:"preferredPreset,omitempty"` // "p2p_hq" or "relay_lite"
+	StcpLimit         string `json:"stcpBandwidthLimit,omitempty"`
+}
+
+// ShareBundle is the versioned payload serialized inside an encrypted frdp://v1.<payload> share code.
+type ShareBundle struct {
+	Version   int                `json:"version"`
+	CreatedAt string             `json:"createdAt"`
+	Host      HostConnectionInfo `json:"host"`
+}
+
+// LocalHostServiceConfig is stored DPAPI-encrypted (LocalMachine) for FRDPHostService.
+type LocalHostServiceConfig struct {
+	Version       int    `json:"version"`
+	HostID        string `json:"hostId"`
+	HostName      string `json:"hostName"`
+	RelayAddr     string `json:"relayAddr"`
+	RelayPort     int    `json:"relayPort"`
+	AuthToken     string `json:"authToken"`
+	Protocol      string `json:"protocol"` // "quic" or "tcp"
+	StunServer    string `json:"stunServer"`
+	XtcpProxyName string `json:"xtcpProxyName"`
+	StcpProxyName string `json:"stcpProxyName"`
+	SecretKey     string `json:"secretKey"`
+	LocalRDPPort  int    `json:"localRdpPort"`
+	StcpLimit     string `json:"stcpBandwidthLimit,omitempty"`
+	RdpUsername   string `json:"rdpUsername,omitempty"`
+	UpdatedAt     string `json:"updatedAt,omitempty"`
+}
+
+// SSHCredentials holds SSH authentication inputs passed via stdin (never logged or saved to Git).
+type SSHCredentials struct {
+	Host                string `json:"host"`
+	Port                int    `json:"port"`
+	Username            string `json:"username"`
+	AuthType            string `json:"authType"` // "key" or "password"
+	Password            string `json:"password,omitempty"`
+	PrivateKeyPath      string `json:"privateKeyPath,omitempty"`
+	PrivateKeyPEM       string `json:"privateKeyPem,omitempty"`
+	KeyPassphrase       string `json:"keyPassphrase,omitempty"`
+	ExpectedFingerprint string `json:"expectedFingerprint,omitempty"`
+	TrustOnFirstUse     bool   `json:"trustOnFirstUse,omitempty"`
+}
+
+// DeployRequest configures an isolated frps-rdp deployment via SSH.
+type DeployRequest struct {
+	SSH                SSHCredentials `json:"ssh"`
+	BindPort           int            `json:"bindPort"`
+	AuthToken          string         `json:"authToken,omitempty"`          // generated if empty
+	FrpsSourceMode     string         `json:"frpsSourceMode,omitempty"`     // "auto" (default), "reuse", "download", "sftp_upload"
+	FrpsVersion        string         `json:"frpsVersion,omitempty"`        // default "0.72.0"
+	FrpsDownloadURL    string         `json:"frpsDownloadUrl,omitempty"`    // optional custom mirror or direct URL
+	FrpsExpectedSHA256 string         `json:"frpsExpectedSha256,omitempty"` // optional SHA-256 verification for download
+	FrpsLocalFilePath  string         `json:"frpsLocalFilePath,omitempty"`  // optional user-chosen local .tar.gz or frps for SFTP upload
+	StunServer         string         `json:"stunServer,omitempty"`
+	StcpLimit          string         `json:"stcpBandwidthLimit,omitempty"`
+	ServerName         string         `json:"serverName,omitempty"`
+	ForceReplace       bool           `json:"forceReplace,omitempty"`
+}
+
+// UndeployRequest cleanly removes frps-rdp from a remote server.
+type UndeployRequest struct {
+	SSH      SSHCredentials `json:"ssh"`
+	BindPort int            `json:"bindPort"`
+}
+
+// ProbeRequest tests external TCP and QUIC reachability + token authentication against frps-rdp.
+type ProbeRequest struct {
+	ServerAddr string `json:"serverAddr"`
+	ServerPort int    `json:"serverPort"`
+	AuthToken  string `json:"authToken"`
+	TimeoutSec int    `json:"timeoutSec,omitempty"`
+}
+
+// ProbeResult reports reachability of both TCP and QUIC control planes.
+type ProbeResult struct {
+	TCPOK       bool   `json:"tcpOk"`
+	TCPLatency  int64  `json:"tcpLatencyMs"`
+	TCPError    string `json:"tcpError,omitempty"`
+	QUICOK      bool   `json:"quicOk"`
+	QUICLatency int64  `json:"quicLatencyMs"`
+	QUICError   string `json:"quicError,omitempty"`
+	Summary     string `json:"summary"`
+}
+
+// ServerInspection captures read-only remote server pre-flight status.
+type ServerInspection struct {
+	Host              string   `json:"host"`
+	HostFingerprint   string   `json:"hostFingerprint"`
+	OSPrettyName      string   `json:"osPrettyName"`
+	Kernel            string   `json:"kernel"`
+	Arch              string   `json:"arch"` // "amd64" or "arm64"
+	MemTotalMB        int64    `json:"memTotalMb"`
+	MemAvailableMB    int64    `json:"memAvailableMb"`
+	DiskAvailableGB   string   `json:"diskAvailableGb"`
+	CongestionControl string   `json:"congestionControl"`
+	DefaultQdisc      string   `json:"defaultQdisc"`
+	TCPWmem           string   `json:"tcpWmem"`
+	FirewallType      string   `json:"firewallType"` // "firewalld", "ufw", "none"
+	FirewallPorts     string   `json:"firewallPorts"`
+	FrpsRdpInstalled    bool     `json:"frpsRdpInstalled"`
+	FrpsRdpActive       bool     `json:"frpsRdpActive"`
+	FrpsRdpPID          int      `json:"frpsRdpPid,omitempty"`
+	FrpsRdpVersion      string   `json:"frpsRdpVersion,omitempty"`
+	ExistingFrpsPath    string   `json:"existingFrpsPath,omitempty"`
+	ExistingFrpsVersion string   `json:"existingFrpsVersion,omitempty"`
+	ListeningPorts      []int    `json:"listeningPorts"`
+	ExistingServices    []string `json:"existingServices"`
+	PortConflicts       []string `json:"portConflicts,omitempty"`
+}
+
+// DeployResult returns deployment outcome + connection details for the relay server.
+type DeployResult struct {
+	Success      bool             `json:"success"`
+	Inspection   ServerInspection `json:"inspection"`
+	Relay        RelayServerInfo  `json:"relay"`
+	Probe        ProbeResult      `json:"probe"`
+	BinaryPath   string           `json:"binaryPath"`
+	BinarySource string           `json:"binarySource"`
+	BinarySHA    string           `json:"binarySha256"`
+	Message      string           `json:"message"`
+}
+
+// VisitorRequest starts an on-demand local visitor tunnel via stdin JSON.
+type VisitorRequest struct {
+	Host            HostConnectionInfo `json:"host"`
+	LocalBindAddr   string             `json:"localBindAddr,omitempty"`
+	LocalBindPort   int                `json:"localBindPort,omitempty"` // 0 = auto pick free port
+	ForceRelayOnly  bool               `json:"forceRelayOnly,omitempty"`
+	PrewarmTimeoutS int                `json:"prewarmTimeoutSec,omitempty"`
+}
+
+// HostSetupRequest configures Windows RDP settings and installs/updates FRDPHostService.
+type HostSetupRequest struct {
+	RelayAddr       string `json:"relayAddr"`
+	RelayPort       int    `json:"relayPort"`
+	AuthToken       string `json:"authToken"`
+	Protocol        string `json:"protocol"`
+	StunServer      string `json:"stunServer"`
+	HostName        string `json:"hostName,omitempty"`
+	HostID            string `json:"hostId,omitempty"`
+	SecretKey         string `json:"secretKey,omitempty"`         // generated if empty (preserved on update unless RotateCredentials is true)
+	RotateCredentials bool   `json:"rotateCredentials,omitempty"` // explicitly regenerate HostID/proxy names/SecretKey
+	RdpUsername       string `json:"rdpUsername,omitempty"`
+	StcpLimit       string `json:"stcpBandwidthLimit,omitempty"`
+	ConfigureRDP    bool   `json:"configureRdp"`
+	EnableH264      bool   `json:"enableH264"`
+	EnableAVC444    bool   `json:"enableAvc444"`
+	InstallService  bool   `json:"installService"`
+	EngineExePath   string `json:"engineExePath,omitempty"`
+}
+
+// WindowsHostStatus reports live Windows RDP + FRDPHostService + TUN status.
+type WindowsHostStatus struct {
+	IsAdmin             bool                   `json:"isAdmin"`
+	MachineName         string                 `json:"machineName"`
+	CurrentUser         string                 `json:"currentUser"`
+	RDPEnabled          bool                   `json:"rdpEnabled"`
+	NLAEnabled          bool                   `json:"nlaEnabled"`
+	H264HardwareEnabled bool                   `json:"h264HardwareEnabled"`
+	AVC444Enabled       bool                   `json:"avc444Enabled"`
+	TermServiceRunning  bool                   `json:"termServiceRunning"`
+	LockoutThreshold    int                    `json:"lockoutThreshold"`
+	ServiceInstalled    bool                   `json:"serviceInstalled"`
+	ServiceRunning      bool                   `json:"serviceRunning"`
+	TunProxyDetected    bool                   `json:"tunProxyDetected"`
+	TunProxyAdapters    []string               `json:"tunProxyAdapters,omitempty"`
+	ConfiguredHost      *HostConnectionInfo    `json:"configuredHost,omitempty"`
+	LocalIPs            []string               `json:"localIps,omitempty"`
+}
+
+// ShareEncodeRequest / ShareDecodeRequest handle encrypted frdp://v1.<payload> codes via stdin.
+type ShareEncodeRequest struct {
+	Passphrase string             `json:"passphrase"`
+	Host       HostConnectionInfo `json:"host"`
+}
+
+type ShareEncodeResponse struct {
+	Code string `json:"code"`
+}
+
+type ShareDecodeRequest struct {
+	Passphrase string `json:"passphrase"`
+	Code       string `json:"code"`
+}
+
+type ShareDecodeResponse struct {
+	Bundle ShareBundle `json:"bundle"`
+}
+
+// UpdateInspectRequest validates and stages a user-selected offline .zip upgrade package.
+type UpdateInspectRequest struct {
+	ZipPath    string `json:"zipPath"`
+	StagingDir string `json:"stagingDir"`
+	InstallDir string `json:"installDir"`
+}
+
+// UpdateInspectResult summarizes pre-flight validation of a staged upgrade package.
+type UpdateInspectResult struct {
+	ZipPath                    string   `json:"zipPath"`
+	StagingDir                 string   `json:"stagingDir"`
+	PayloadDir                 string   `json:"payloadDir"`
+	EngineVersion              string   `json:"engineVersion"`
+	FrpVersion                 string   `json:"frpVersion"`
+	FileCount                  int      `json:"fileCount"`
+	TotalBytes                 int64    `json:"totalBytes"`
+	Files                      []string `json:"files"`
+	StagedEngineSha256         string   `json:"stagedEngineSha256"`
+	CurrentServiceEngineSha256 string   `json:"currentServiceEngineSha256,omitempty"`
+	ServiceInstalled           bool     `json:"serviceInstalled"`
+	ServiceRunning             bool     `json:"serviceRunning"`
+	WillSyncService            bool     `json:"willSyncService"`
+	InstallDirWritable         bool     `json:"installDirWritable"`
+	IsAdmin                    bool     `json:"isAdmin"`
+	RequiresAdmin              bool     `json:"requiresAdmin"`
+	Summary                    string   `json:"summary"`
+}
+
+// SelfUpdatePlan is written to a local plan file (contains zero credentials) for the detached updater worker.
+type SelfUpdatePlan struct {
+	PlanID               string `json:"planId"`
+	StagingDir           string `json:"stagingDir"`
+	PayloadDir           string `json:"payloadDir"`
+	InstallDir           string `json:"installDir"`
+	AppExeName           string `json:"appExeName"`
+	ParentPID            int    `json:"parentPid"`
+	RelaunchMinimized    bool   `json:"relaunchMinimized"`
+	SyncHostService      bool   `json:"syncHostService"`
+	ExpectedEngineSha256 string `json:"expectedEngineSha256"`
+	TargetEngineVersion  string `json:"targetEngineVersion"`
+	TargetFrpVersion     string `json:"targetFrpVersion"`
+	StatusFilePath       string `json:"statusFilePath"`
+	LogFilePath          string `json:"logFilePath"`
+}
+
+// SelfUpdateStatus persists the final outcome of an unattended self-update for the restarted app to display.
+type SelfUpdateStatus struct {
+	PlanID              string `json:"planId"`
+	State               string `json:"state"` // "in_progress", "succeeded", "rolled_back", "failed"
+	Timestamp           string `json:"timestamp"`
+	TargetEngineVersion string `json:"targetEngineVersion,omitempty"`
+	TargetFrpVersion    string `json:"targetFrpVersion,omitempty"`
+	ServiceSynced       bool   `json:"serviceSynced"`
+	ServiceRunning      bool   `json:"serviceRunning"`
+	Message             string `json:"message"`
+	ErrorDetail         string `json:"errorDetail,omitempty"`
+	LogFilePath         string `json:"logFilePath,omitempty"`
+	Acknowledged        bool   `json:"acknowledged"`
+}
+
+// EngineEvent is a structured single-line JSON message written to stdout for the WPF UI.
+type EngineEvent struct {
+	Timestamp string `json:"ts"`
+	Type      string `json:"type"` // "progress", "state", "log", "result", "error", "hostkey"
+	Level     string `json:"level,omitempty"`
+	Step      string `json:"step,omitempty"`
+	Percent   int    `json:"percent,omitempty"`
+	State     string `json:"state,omitempty"` // "connecting", "ready", "p2p_xtcp", "relay_stcp", "error", "stopped"
+	LocalAddr string `json:"localAddr,omitempty"`
+	Remote    string `json:"remoteAddr,omitempty"`
+	NatType   string `json:"natType,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Data      any    `json:"data,omitempty"`
+}
+
+// EventEmitter writes thread-safe NDJSON events to an io.Writer (typically os.Stdout).
+type EventEmitter struct {
+	mu      sync.Mutex
+	w       io.Writer
+	secrets []string
+}
+
+func NewEventEmitter(w io.Writer, secrets ...string) *EventEmitter {
+	cleaned := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		if len(strings.TrimSpace(s)) >= 6 {
+			cleaned = append(cleaned, s)
+		}
+	}
+	return &EventEmitter{w: w, secrets: cleaned}
+}
+
+func (e *EventEmitter) AddSecret(s string) {
+	if len(strings.TrimSpace(s)) < 6 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.secrets = append(e.secrets, s)
+}
+
+func (e *EventEmitter) Redact(msg string) string {
+	e.mu.Lock()
+	secrets := append([]string(nil), e.secrets...)
+	e.mu.Unlock()
+	out := msg
+	for _, s := range secrets {
+		if s != "" && strings.Contains(out, s) {
+			out = strings.ReplaceAll(out, s, "***REDACTED***")
+		}
+	}
+	return out
+}
+
+func (e *EventEmitter) Emit(ev EngineEvent) {
+	if ev.Timestamp == "" {
+		ev.Timestamp = time.Now().Format(time.RFC3339Nano)
+	}
+	if ev.Message != "" {
+		ev.Message = e.Redact(ev.Message)
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, _ = fmt.Fprintf(e.w, "%s\n", b)
+}
+
+func (e *EventEmitter) Progress(step string, percent int, msg string) {
+	e.Emit(EngineEvent{
+		Type:    "progress",
+		Step:    step,
+		Percent: percent,
+		Message: msg,
+	})
+}
+
+func (e *EventEmitter) Log(level, msg string) {
+	e.Emit(EngineEvent{
+		Type:    "log",
+		Level:   level,
+		Message: msg,
+	})
+}
+
+func (e *EventEmitter) State(state, localAddr, remoteAddr, natType, msg string) {
+	e.Emit(EngineEvent{
+		Type:      "state",
+		State:     state,
+		LocalAddr: localAddr,
+		Remote:    remoteAddr,
+		NatType:   natType,
+		Message:   msg,
+	})
+}
+
+func (e *EventEmitter) Result(data any, msg string) {
+	e.Emit(EngineEvent{
+		Type:    "result",
+		Message: msg,
+		Data:    data,
+	})
+}
+
+func (e *EventEmitter) Error(msg string, data any) {
+	e.Emit(EngineEvent{
+		Type:    "error",
+		Level:   "error",
+		Message: msg,
+		Data:    data,
+	})
+}

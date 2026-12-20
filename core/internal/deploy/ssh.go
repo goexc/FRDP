@@ -1,0 +1,292 @@
+package deploy
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/frdp/core/internal/schema"
+)
+
+// HostKeyUntrustedError is returned when TrustOnFirstUse is false and no ExpectedFingerprint was given.
+type HostKeyUntrustedError struct {
+	Host        string `json:"host"`
+	KeyType     string `json:"keyType"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+func (e *HostKeyUntrustedError) Error() string {
+	return fmt.Sprintf("首次连接服务器 %s，请核验 SSH 主机公钥指纹 [%s] %s 后确认信任", e.Host, e.KeyType, e.Fingerprint)
+}
+
+// HostKeyMismatchError is returned when the server key does not match the pinned ExpectedFingerprint.
+type HostKeyMismatchError struct {
+	Host     string `json:"host"`
+	Expected string `json:"expected"`
+	Actual   string `json:"actual"`
+}
+
+func (e *HostKeyMismatchError) Error() string {
+	return fmt.Sprintf("SSH 主机公钥指纹不匹配（可能存在中间人风险）：期望 %s，实际 %s", e.Expected, e.Actual)
+}
+
+// SSHSession wraps an authenticated SSH client and captured host fingerprint.
+type SSHSession struct {
+	Client      *ssh.Client
+	Fingerprint string
+}
+
+func DialSSH(creds schema.SSHCredentials) (*SSHSession, error) {
+	host := strings.TrimSpace(creds.Host)
+	if host == "" {
+		return nil, errors.New("公网服务器 IP 或域名不能为空")
+	}
+	port := creds.Port
+	if port <= 0 {
+		port = schema.DefaultSSHPort
+	}
+	user := strings.TrimSpace(creds.Username)
+	if user == "" {
+		user = "root"
+	}
+
+	authMethods, err := buildAuthMethods(creds)
+	if err != nil {
+		return nil, err
+	}
+
+	var capturedFP string
+	expectedFP := strings.TrimSpace(creds.ExpectedFingerprint)
+
+	hostKeyCallback := func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+		fp := ssh.FingerprintSHA256(key)
+		capturedFP = fp
+		if expectedFP != "" {
+			if fp != expectedFP {
+				return &HostKeyMismatchError{
+					Host:     host,
+					Expected: expectedFP,
+					Actual:   fp,
+				}
+			}
+			return nil
+		}
+		if !creds.TrustOnFirstUse {
+			return &HostKeyUntrustedError{
+				Host:        host,
+				KeyType:     key.Type(),
+				Fingerprint: fp,
+			}
+		}
+		return nil
+	}
+
+	cfg := &ssh.ClientConfig{
+		User:              user,
+		Auth:              authMethods,
+		HostKeyCallback:   hostKeyCallback,
+		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSA},
+		Timeout:           15 * time.Second,
+	}
+
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	client, err := ssh.Dial("tcp", addr, cfg)
+	if err != nil {
+		var untrusted *HostKeyUntrustedError
+		if errors.As(err, &untrusted) {
+			return nil, untrusted
+		}
+		var mismatch *HostKeyMismatchError
+		if errors.As(err, &mismatch) {
+			return nil, mismatch
+		}
+		return nil, fmt.Errorf("SSH 连接 %s 失败: %w", addr, err)
+	}
+
+	return &SSHSession{
+		Client:      client,
+		Fingerprint: capturedFP,
+	}, nil
+}
+
+func buildAuthMethods(creds schema.SSHCredentials) ([]ssh.AuthMethod, error) {
+	authType := strings.ToLower(strings.TrimSpace(creds.AuthType))
+	if authType == "" {
+		if strings.TrimSpace(creds.PrivateKeyPath) != "" || strings.TrimSpace(creds.PrivateKeyPEM) != "" {
+			authType = "key"
+		} else {
+			authType = "password"
+		}
+	}
+
+	switch authType {
+	case "key":
+		var keyBytes []byte
+		if strings.TrimSpace(creds.PrivateKeyPEM) != "" {
+			keyBytes = []byte(creds.PrivateKeyPEM)
+		} else if p := strings.TrimSpace(creds.PrivateKeyPath); p != "" {
+			var err error
+			keyBytes, err = os.ReadFile(p)
+			if err != nil {
+				return nil, fmt.Errorf("读取私钥文件失败: %w", err)
+			}
+		} else {
+			return nil, errors.New("请选择 SSH 私钥文件（OpenSSH PEM 格式）")
+		}
+
+		if bytes.HasPrefix(bytes.TrimSpace(keyBytes), []byte("PuTTY-User-Key-File-")) {
+			return nil, errors.New("检测到 PuTTY (.ppk) 格式私钥；请改选同目录的 OpenSSH (.pem) 私钥文件，或使用 PuTTYgen 导出为 OpenSSH 格式")
+		}
+
+		var signer ssh.Signer
+		var err error
+		if creds.KeyPassphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(creds.KeyPassphrase))
+		} else {
+			signer, err = ssh.ParsePrivateKey(keyBytes)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("解析 SSH 私钥失败（若私钥带密码请填写私钥口令）: %w", err)
+		}
+		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+
+	case "password":
+		if creds.Password == "" {
+			return nil, errors.New("SSH 登录密码不能为空")
+		}
+		pw := creds.Password
+		return []ssh.AuthMethod{
+			ssh.Password(pw),
+			ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+				answers := make([]string, len(questions))
+				for i := range questions {
+					answers[i] = pw
+				}
+				return answers, nil
+			}),
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("不支持的 SSH 登录方式: %s", creds.AuthType)
+	}
+}
+
+func (s *SSHSession) Close() error {
+	if s.Client != nil {
+		return s.Client.Close()
+	}
+	return nil
+}
+
+// RunScript runs a POSIX shell script cleanly via `sh -s` regardless of the remote user's login shell (zsh/bash/dash).
+func (s *SSHSession) RunScript(script string) (stdout string, stderr string, err error) {
+	sess, err := s.Client.NewSession()
+	if err != nil {
+		return "", "", err
+	}
+	defer sess.Close()
+
+	// Normalize CRLF -> LF so Linux sh never chokes on \r.
+	cleanScript := strings.ReplaceAll(script, "\r\n", "\n")
+	sess.Stdin = strings.NewReader(cleanScript)
+
+	var outBuf, errBuf bytes.Buffer
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+
+	err = sess.Run("sh -s")
+	return outBuf.String(), errBuf.String(), err
+}
+
+// UploadFileSFTP uploads a local file via SFTP, returning its SHA-256 hex digest.
+func (s *SSHSession) UploadFileSFTP(localPath, remotePath string, perm os.FileMode, onProgress func(written, total int64)) (string, error) {
+	src, err := os.Open(localPath)
+	if err != nil {
+		return "", fmt.Errorf("打开本地文件 %s 失败: %w", localPath, err)
+	}
+	defer src.Close()
+
+	info, err := src.Stat()
+	if err != nil {
+		return "", err
+	}
+	total := info.Size()
+
+	sc, err := sftp.NewClient(s.Client)
+	if err != nil {
+		return "", fmt.Errorf("建立 SFTP 会话失败: %w", err)
+	}
+	defer sc.Close()
+
+	dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		return "", fmt.Errorf("SFTP 创建远端文件 %s 失败: %w", remotePath, err)
+	}
+	defer dst.Close()
+
+	hasher := sha256.New()
+	buf := make([]byte, 64*1024)
+	var written int64
+	var lastEmit int64
+
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if _, werr := dst.Write(chunk); werr != nil {
+				return "", fmt.Errorf("SFTP 写入远端文件失败: %w", werr)
+			}
+			_, _ = hasher.Write(chunk)
+			written += int64(n)
+			if onProgress != nil && (written-lastEmit >= 512*1024 || written == total) {
+				onProgress(written, total)
+				lastEmit = written
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", fmt.Errorf("读取本地文件失败: %w", rerr)
+		}
+	}
+
+	if err := dst.Chmod(perm); err != nil {
+		return "", fmt.Errorf("SFTP 设置远端文件权限失败: %w", err)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// WriteBytesSFTP writes content directly to remotePath via SFTP with strict permissions (never exposed in shell args).
+func (s *SSHSession) WriteBytesSFTP(content []byte, remotePath string, perm os.FileMode) error {
+	sc, err := sftp.NewClient(s.Client)
+	if err != nil {
+		return fmt.Errorf("建立 SFTP 会话失败: %w", err)
+	}
+	defer sc.Close()
+
+	dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		return fmt.Errorf("SFTP 创建远端文件 %s 失败: %w", remotePath, err)
+	}
+	defer dst.Close()
+
+	normalized := bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
+	if _, err := dst.Write(normalized); err != nil {
+		return fmt.Errorf("SFTP 写入 %s 失败: %w", remotePath, err)
+	}
+	if err := dst.Chmod(perm); err != nil {
+		return fmt.Errorf("SFTP 设置 %s 权限失败: %w", remotePath, err)
+	}
+	return nil
+}

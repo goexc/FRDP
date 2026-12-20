@@ -1,0 +1,306 @@
+//go:build windows
+
+package winrdp
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+const (
+	regTermServerPath = `SYSTEM\CurrentControlSet\Control\Terminal Server`
+	regRDPTcpPath     = `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`
+	regTSPolicyPath   = `SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services`
+)
+
+// Status describes the current Windows RDP and network posture.
+type Status struct {
+	IsAdmin             bool
+	MachineName         string
+	CurrentUser         string
+	RDPEnabled          bool
+	NLAEnabled          bool
+	H264HardwareEnabled bool
+	AVC444Enabled       bool
+	TermServiceRunning  bool
+	LockoutThreshold    int
+	TunProxyDetected    bool
+	TunProxyAdapters    []string
+	LocalIPs            []string
+}
+
+// IsAdmin checks if the current process has elevated Administrator privileges.
+func IsAdmin() bool {
+	var sid *windows.SID
+	err := windows.AllocateAndInitializeSid(
+		&windows.SECURITY_NT_AUTHORITY,
+		2,
+		windows.SECURITY_BUILTIN_DOMAIN_RID,
+		windows.DOMAIN_ALIAS_RID_ADMINS,
+		0, 0, 0, 0, 0, 0,
+		&sid,
+	)
+	if err != nil {
+		return false
+	}
+	defer windows.FreeSid(sid)
+	member, err := windows.Token(0).IsMember(sid)
+	return err == nil && member
+}
+
+// Inspect reads current Windows RDP, NLA, H.264 policies, TermService, and TUN adapters.
+func Inspect() Status {
+	st := Status{
+		IsAdmin: IsAdmin(),
+	}
+	if host, err := os.Hostname(); err == nil {
+		st.MachineName = host
+	}
+	if u, err := user.Current(); err == nil {
+		parts := strings.Split(u.Username, `\`)
+		st.CurrentUser = parts[len(parts)-1]
+	}
+
+	if v, ok := readDWORD(registry.LOCAL_MACHINE, regTermServerPath, "fDenyTSConnections"); ok {
+		st.RDPEnabled = (v == 0)
+	}
+	if v, ok := readDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "UserAuthentication"); ok {
+		st.NLAEnabled = (v == 1)
+	}
+	if v, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVCHardwareEncodePreferred"); ok {
+		st.H264HardwareEnabled = (v == 1)
+	}
+	if v, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVC444ModePreferred"); ok {
+		st.AVC444Enabled = (v == 1)
+	}
+
+	st.TermServiceRunning = isServiceRunning("TermService")
+	st.LockoutThreshold = queryLockoutThreshold()
+	st.LocalIPs, st.TunProxyAdapters = inspectInterfaces()
+	st.TunProxyDetected = len(st.TunProxyAdapters) > 0
+	return st
+}
+
+// Configure enables Windows RDP, enforces NLA, configures H.264/AVC policies, and starts TermService.
+// Requires Administrator privileges.
+func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) error {
+	if !IsAdmin() {
+		return fmt.Errorf("配置 Windows 远程桌面需要管理员权限（请以管理员身份运行）")
+	}
+
+	if enableRDP {
+		// 1. Enable Remote Desktop (fDenyTSConnections = 0)
+		if err := writeDWORD(registry.LOCAL_MACHINE, regTermServerPath, "fDenyTSConnections", 0); err != nil {
+			return fmt.Errorf("开启远程桌面失败: %w", err)
+		}
+		// 2. Enforce NLA (UserAuthentication = 1)
+		if err := writeDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "UserAuthentication", 1); err != nil {
+			return fmt.Errorf("强制开启 NLA 身份验证失败: %w", err)
+		}
+		// 3. Ensure TermService is Auto-Start and Running
+		if err := ensureTermServiceRunning(); err != nil {
+			return fmt.Errorf("启动 TermService 失败: %w", err)
+		}
+		// Note: Because FRP forwards strictly over 127.0.0.1:3389, we intentionally do NOT open
+		// external public firewall rules for 3389 unless already configured by the user.
+	}
+
+	if enableH264 {
+		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVCHardwareEncodePreferred", 1); err != nil {
+			return fmt.Errorf("配置 H.264/AVC 硬件编码策略失败: %w", err)
+		}
+		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "fEnableVirtualizedGraphics", 1); err != nil {
+			return fmt.Errorf("配置图形加速策略失败: %w", err)
+		}
+	}
+
+	if enableAVC444 {
+		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVC444ModePreferred", 1); err != nil {
+			return fmt.Errorf("配置 AVC 444 图形模式失败: %w", err)
+		}
+	} else {
+		// Explicitly set 0 so policy state is deterministic when toggled off.
+		_ = writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVC444ModePreferred", 0)
+	}
+
+	return nil
+}
+
+func readDWORD(root registry.Key, path, name string) (uint32, bool) {
+	k, err := registry.OpenKey(root, path, registry.QUERY_VALUE)
+	if err != nil {
+		return 0, false
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue(name)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func writeDWORD(root registry.Key, path, name string, val uint32) error {
+	k, _, err := registry.CreateKey(root, path, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetDWordValue(name, val)
+}
+
+func isServiceRunning(name string) bool {
+	m, err := mgr.Connect()
+	if err != nil {
+		return false
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return false
+	}
+	defer s.Close()
+	st, err := s.Query()
+	if err != nil {
+		return false
+	}
+	return st.State == svc.Running
+}
+
+func ensureTermServiceRunning() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService("TermService")
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	cfg, err := s.Config()
+	if err == nil && cfg.StartType == mgr.StartDisabled {
+		cfg.StartType = mgr.StartManual
+		_ = s.UpdateConfig(cfg)
+	}
+	st, err := s.Query()
+	if err != nil {
+		return err
+	}
+	if st.State == svc.Running {
+		return nil
+	}
+	if err := s.Start(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = s.Query()
+		if err == nil && st.State == svc.Running {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("等待 TermService 启动超时")
+}
+
+var (
+	modNetapi32          = windows.NewLazySystemDLL("netapi32.dll")
+	procNetUserModalsGet = modNetapi32.NewProc("NetUserModalsGet")
+	procNetApiBufferFree = modNetapi32.NewProc("NetApiBufferFree")
+)
+
+type userModalsInfo3 struct {
+	LockoutDuration          uint32
+	LockoutObservationWindow uint32
+	LockoutThreshold         uint32
+}
+
+func queryLockoutThreshold() int {
+	// Prefer native Win32 NetUserModalsGet (level 3) so results are independent of console
+	// code pages (e.g. GBK/CP936 on Chinese Windows) and require no subprocess spawning.
+	var info *userModalsInfo3
+	r, _, _ := procNetUserModalsGet.Call(0, 3, uintptr(unsafe.Pointer(&info)))
+	if r == 0 && info != nil {
+		defer procNetApiBufferFree.Call(uintptr(unsafe.Pointer(info)))
+		return int(info.LockoutThreshold)
+	}
+
+	cmd := exec.Command("net", "accounts")
+	out, err := cmd.Output()
+	if err != nil {
+		return -1
+	}
+	re := regexp.MustCompile(`(?im)(?:Lockout threshold|锁定阈值)\s*[:：]\s*(\d+|Never|从不)`)
+	matches := re.FindSubmatch(out)
+	if len(matches) < 2 {
+		return -1
+	}
+	val := strings.TrimSpace(string(matches[1]))
+	if strings.EqualFold(val, "Never") || val == "从不" {
+		return 0
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+func inspectInterfaces() (ips []string, tunAdapters []string) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, nil
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		nameLower := strings.ToLower(iface.Name)
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		isTun := strings.Contains(nameLower, "meta") ||
+			strings.Contains(nameLower, "clash") ||
+			strings.Contains(nameLower, "mihomo") ||
+			strings.Contains(nameLower, "wintun") ||
+			strings.Contains(nameLower, "sing-box") ||
+			strings.Contains(nameLower, "tun")
+
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil {
+				continue
+			}
+			ipStr := v4.String()
+			if strings.HasPrefix(ipStr, "198.18.") {
+				isTun = true
+			}
+			if !strings.HasPrefix(ipStr, "169.254.") {
+				ips = append(ips, fmt.Sprintf("%s (%s)", ipStr, iface.Name))
+			}
+		}
+		if isTun {
+			tunAdapters = append(tunAdapters, iface.Name)
+		}
+	}
+	return ips, tunAdapters
+}

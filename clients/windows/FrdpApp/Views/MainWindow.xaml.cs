@@ -1,0 +1,2527 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+using FrdpApp.Models;
+using FrdpApp.Services;
+using Forms = System.Windows.Forms;
+using Brush = System.Windows.Media.Brush;
+using Clipboard = System.Windows.Clipboard;
+using MessageBox = System.Windows.MessageBox;
+using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
+
+namespace FrdpApp.Views;
+
+public partial class MainWindow : Window
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly SolidColorBrush DotNeutral = CreateFrozenBrush("#94A3B8");
+    private static readonly SolidColorBrush DotBrand = CreateFrozenBrush("#2563EB");
+    private static readonly SolidColorBrush DotSuccess = CreateFrozenBrush("#059669");
+    private static readonly SolidColorBrush DotWarning = CreateFrozenBrush("#D97706");
+    private static readonly SolidColorBrush DotDanger = CreateFrozenBrush("#DC2626");
+    private static readonly SolidColorBrush BrandBorderSoft = CreateFrozenBrush("#BFDBFE");
+    private static readonly SolidColorBrush BrandHeadingDark = CreateFrozenBrush("#1E3A8A");
+    private static readonly SolidColorBrush BrandHintDark = CreateFrozenBrush("#1D4ED8");
+
+    private static SolidColorBrush CreateFrozenBrush(string hex)
+    {
+        var b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!;
+        b.Freeze();
+        return b;
+    }
+
+    private readonly ProfileStore _store = new();
+    private readonly EngineClient _engine = new();
+    private AppStoreData _data = new();
+
+    private readonly ObservableCollection<RelayServerInfo> _relays = [];
+    private readonly ObservableCollection<HostConnectionInfo> _hosts = [];
+
+    private RelayServerInfo? _activeRelayInfo;
+    private HostConnectionInfo? _localHostInfo;
+    private bool _showHostSecret;
+    private bool _showSelectedHostSecret;
+    private bool _editingRelayForm;
+    private bool _syncingHostSelection;
+    private bool _hostFormInitialized;
+
+    private const int PrewarmP2PDelayMs = 4000;
+    private const int AutoDisconnectGraceSeconds = 15;
+
+    private string _activeLocalEndpoint = string.Empty;
+    private bool _autoLaunchPending;
+    private bool _mstscLaunchedForSession;
+    private bool _prewarmScheduled;
+    private bool _hasFallenBackToRelay;
+    private bool _p2pReadyInBackground;
+    private string _p2pBackgroundRemoteAddr = string.Empty;
+    private string _liveBadgeText = "未连接";
+    private string _liveBadgeBgKey = "NeutralPillBg";
+    private string _liveBadgeFgKey = "TextSecondary";
+    private string _liveTunnelMessage = "点击下方按钮将自动建立安全加密隧道并启动 Windows 远程桌面。";
+    private long _tunnelSessionId;
+    private int _activeMstscCount;
+    private HostConnectionInfo? _connectingHost;
+    private CancellationTokenSource? _prewarmCts;
+    private CancellationTokenSource? _autoDisconnectCts;
+
+    private Forms.NotifyIcon? _trayIcon;
+    private Forms.ToolStripMenuItem? _trayDisconnectItem;
+    private Forms.ToolStripMenuItem? _trayCancelUpgradeItem;
+    private Icon? _trayAppIcon;
+    private Font? _trayBoldFont;
+    private bool _forceExit;
+    private bool _trayHintShown;
+    private bool _loadingSettings = true;
+    private string _lastTrayBaseTip = "FRDP · 主动连接：未连接";
+
+    // Offline ZIP self-upgrade state
+    private string _currentEngineVersion = "1.0.0";
+    private string _currentFrpVersion = string.Empty;
+    private UpdateInspectResult? _stagedUpgrade;
+    private bool _upgradeInspecting;
+    private bool _upgradeCountdownActive;
+    private bool _upgradeCountdownPaused;
+    private bool _upgradeExecuting;
+    private TimeSpan _upgradeTotalDuration = TimeSpan.FromMinutes(5);
+    private TimeSpan _upgradeRemaining = TimeSpan.FromMinutes(5);
+    private DateTime _upgradeTargetUtc;
+    private DispatcherTimer? _upgradeTimer;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        InitializeTrayIcon();
+        if (App.StartMinimized)
+        {
+            ShowInTaskbar = false;
+            WindowState = WindowState.Minimized;
+        }
+        Loaded += OnWindowLoaded;
+    }
+
+    private void RunOnUi(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        if (Dispatcher.CheckAccess())
+        {
+            action();
+            return;
+        }
+        try
+        {
+            Dispatcher.BeginInvoke(action);
+        }
+        catch { }
+    }
+
+    private void InitializeTrayIcon()
+    {
+        Icon? appIcon = null;
+        try
+        {
+            var resInfo = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/Assets/frdp.ico"));
+            if (resInfo is not null)
+            {
+                using var stream = resInfo.Stream;
+                appIcon = new Icon(stream);
+                _trayAppIcon = appIcon;
+            }
+        }
+        catch { }
+        appIcon ??= SystemIcons.Application;
+
+        var menu = new Forms.ContextMenuStrip();
+        var openItem = new Forms.ToolStripMenuItem("打开 FRDP 主界面");
+        _trayBoldFont = new Font(openItem.Font, System.Drawing.FontStyle.Bold);
+        openItem.Font = _trayBoldFont;
+        openItem.Click += (_, _) => RunOnUi(RestoreFromTray);
+
+        _trayDisconnectItem = new Forms.ToolStripMenuItem("断开当前隧道") { Enabled = false };
+        _trayDisconnectItem.Click += (_, _) => RunOnUi(() => OnDisconnectClick(this, new RoutedEventArgs()));
+
+        _trayCancelUpgradeItem = new Forms.ToolStripMenuItem("取消升级倒计时") { Visible = false };
+        _trayCancelUpgradeItem.Click += (_, _) => RunOnUi(() => CancelUpgradeCountdown(userCancelled: true));
+
+        var exitItem = new Forms.ToolStripMenuItem("退出 FRDP");
+        exitItem.Click += (_, _) => RunOnUi(() =>
+        {
+            if (_upgradeCountdownActive && !_upgradeExecuting)
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    "当前存在正在进行的离线包升级倒计时，退出 FRDP 将取消本次升级计划。\n\n是否确认退出？",
+                    "确认退出",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (confirm != MessageBoxResult.Yes) return;
+                CancelUpgradeCountdown(userCancelled: true);
+            }
+            PrepareForceExit();
+            Close();
+        });
+
+        menu.Items.Add(openItem);
+        menu.Items.Add(_trayDisconnectItem);
+        menu.Items.Add(_trayCancelUpgradeItem);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add(exitItem);
+
+        _trayIcon = new Forms.NotifyIcon
+        {
+            Icon = appIcon,
+            Text = "FRDP - 远程桌面穿透",
+            Visible = true,
+            ContextMenuStrip = menu
+        };
+        _trayIcon.DoubleClick += (_, _) => RunOnUi(RestoreFromTray);
+    }
+
+    public void RestoreFromTray()
+    {
+        ShowInTaskbar = true;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+
+    public void PrepareForceExit()
+    {
+        _forceExit = true;
+    }
+
+    private async void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        if (App.StartMinimized)
+        {
+            Hide();
+            ShowInTaskbar = false;
+        }
+        SelfUpdateService.CleanupStaleArtifacts();
+        UpdateAdminIndicator();
+        LoadPersistedData();
+        LoadSettingsUi();
+        await CheckEngineVersionAsync();
+        await RefreshLocalHostStatusAsync();
+        CheckPostUpgradeStatus();
+        await ResumePendingUpgradeFromArgsAsync();
+    }
+
+    private void OnWindowClosing(object? sender, CancelEventArgs e)
+    {
+        bool minimizeToTray = _data.Preferences?.MinimizeToTrayOnClose ?? true;
+        if (!_forceExit && minimizeToTray)
+        {
+            e.Cancel = true;
+            Hide();
+            ShowInTaskbar = false;
+            if (!_trayHintShown && _trayIcon is not null)
+            {
+                _trayHintShown = true;
+                _trayIcon.ShowBalloonTip(
+                    2500,
+                    "FRDP 已最小化到托盘",
+                    "远程隧道将在后台保持运行，双击托盘图标恢复界面，右键可退出。",
+                    Forms.ToolTipIcon.Info);
+            }
+            return;
+        }
+
+        _prewarmCts?.Cancel();
+        CancelAutoDisconnectTimer();
+        StopUpgradeTimer();
+        if (!_upgradeExecuting && _stagedUpgrade is not null)
+        {
+            SelfUpdateService.CleanupStagingDir(_stagedUpgrade.StagingDir);
+            _stagedUpgrade = null;
+        }
+        _engine.Dispose();
+        if (_trayIcon is not null)
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.ContextMenuStrip?.Dispose();
+            _trayIcon.Dispose();
+            _trayIcon = null;
+        }
+        _trayBoldFont?.Dispose();
+        _trayBoldFont = null;
+        _trayAppIcon?.Dispose();
+        _trayAppIcon = null;
+    }
+
+    private void UpdateAdminIndicator()
+    {
+        BtnElevate.Visibility = EngineClient.IsCurrentProcessAdmin() ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnElevateClick(object sender, RoutedEventArgs e)
+    {
+        if (EngineClient.RestartElevated())
+        {
+            PrepareForceExit();
+            Close();
+        }
+    }
+
+    private void LoadPersistedData()
+    {
+        _data = _store.Load();
+        RefreshRelayBindings();
+        RefreshHostBindings();
+
+        if (_relays.Count > 0)
+        {
+            _activeRelayInfo = _relays[0];
+            CmbSavedRelaysDeploy.SelectedIndex = 0;
+            _editingRelayForm = false;
+        }
+        else
+        {
+            _editingRelayForm = true;
+        }
+        UpdateRelayStepView();
+    }
+
+    private void RefreshRelayBindings()
+    {
+        _relays.Clear();
+        foreach (var r in _data.Relays) _relays.Add(r);
+        CmbSavedRelaysDeploy.ItemsSource = _relays;
+        CmbSavedRelaysDeploy.Visibility = _relays.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RefreshHostBindings()
+    {
+        string? prevId = (LstHosts.SelectedItem as HostConnectionInfo)?.Id;
+        _hosts.Clear();
+        foreach (var h in _data.Hosts) _hosts.Add(h);
+        LstHosts.ItemsSource = _hosts;
+
+        bool hasHosts = _hosts.Count > 0;
+        TxtHostCount.Text = $"{_hosts.Count} 台";
+        PanelConnectEmpty.Visibility = hasHosts ? Visibility.Collapsed : Visibility.Visible;
+        PanelConnectMain.Visibility = hasHosts ? Visibility.Visible : Visibility.Collapsed;
+        PanelConnectHeaderActions.Visibility = hasHosts ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!hasHosts) return;
+        if (!string.IsNullOrEmpty(prevId))
+        {
+            LstHosts.SelectedItem = _hosts.FirstOrDefault(h => h.Id == prevId);
+        }
+        if (LstHosts.SelectedItem is null)
+        {
+            LstHosts.SelectedIndex = 0;
+        }
+    }
+
+    private async Task CheckEngineVersionAsync()
+    {
+        var res = await _engine.RunCommandAsync("version", null);
+        if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+        {
+            string eng = el.TryGetProperty("engineVersion", out var v1) ? v1.GetString() ?? "1.0.0" : "1.0.0";
+            string frp = el.TryGetProperty("frpVersion", out var v2) ? v2.GetString() ?? "" : "";
+            _currentEngineVersion = string.IsNullOrWhiteSpace(eng) ? "1.0.0" : eng;
+            _currentFrpVersion = frp;
+            TxtEngineVersion.Text = string.IsNullOrWhiteSpace(frp)
+                ? $"FRDP v{_currentEngineVersion}"
+                : $"FRDP v{_currentEngineVersion} · FRP v{frp}";
+            if (!_upgradeCountdownActive && !_upgradeInspecting && _stagedUpgrade is null)
+            {
+                SetUpgradePill($"当前 v{_currentEngineVersion}", "NeutralPillBg", "TextSecondary");
+            }
+        }
+        else
+        {
+            TxtEngineVersion.Text = "未找到核心引擎";
+            TxtEngineVersion.Foreground = (Brush)FindResource("DangerText");
+            AppendLog("error", res.ErrorEvent?.Message ?? "未检测到 frdp-engine.exe");
+        }
+    }
+
+    private void OnNavChanged(object sender, RoutedEventArgs e)
+    {
+        if (PageConnect is null || PageSetup is null || PageSettings is null || PageLogs is null) return;
+        bool isConnect = ReferenceEquals(sender, NavConnect);
+        bool isSetup = ReferenceEquals(sender, NavSetup);
+        bool isSettings = ReferenceEquals(sender, NavSettings);
+        bool isLogs = ReferenceEquals(sender, NavLogs);
+        PageConnect.Visibility = isConnect ? Visibility.Visible : Visibility.Collapsed;
+        PageSetup.Visibility = isSetup ? Visibility.Visible : Visibility.Collapsed;
+        PageSettings.Visibility = isSettings ? Visibility.Visible : Visibility.Collapsed;
+        PageLogs.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnGoSetupClick(object sender, RoutedEventArgs e)
+    {
+        NavSetup.IsChecked = true;
+    }
+
+    // ========================== VIEW 1: REMOTE CONNECT ==========================
+
+    private void OnHostSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        _showSelectedHostSecret = false;
+        BtnToggleSelectedSecret.Content = "显示密钥";
+        TxtSelectedInfoHint.Text = string.Empty;
+
+        TxtSelectedHostTitle.Text = h.Name;
+        string userHint = string.IsNullOrWhiteSpace(h.RdpUsername) ? "" : $" · 账号 {h.RdpUsername}";
+        TxtSelectedHostMeta.Text = $"中转 {h.RelayAddr}:{h.RelayPort} · {h.Protocol.ToUpperInvariant()}{userHint}";
+
+        _syncingHostSelection = true;
+        try
+        {
+            string effectivePreset = string.IsNullOrWhiteSpace(h.PreferredPreset)
+                ? (_data.Preferences?.DefaultRdpPreset ?? "p2p_hq")
+                : h.PreferredPreset;
+            CmbRdpPreset.SelectedIndex = string.Equals(effectivePreset, "relay_lite", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        }
+        finally
+        {
+            _syncingHostSelection = false;
+        }
+
+        RenderSelectedHostInfoCard();
+        RefreshSelectedHostConnectionUi();
+    }
+
+    private void OnRdpPresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingHostSelection || LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        string preset = (CmbRdpPreset.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "p2p_hq";
+        if (!string.Equals(h.PreferredPreset, preset, StringComparison.OrdinalIgnoreCase))
+        {
+            h.PreferredPreset = preset;
+            _store.Save(_data);
+        }
+    }
+
+    private bool IsSelectedHostActiveTunnel()
+    {
+        return _engine.IsVisitorRunning
+            && _connectingHost is not null
+            && LstHosts.SelectedItem is HostConnectionInfo selected
+            && string.Equals(selected.Id, _connectingHost.Id, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RefreshSelectedHostConnectionUi()
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo selected) return;
+        bool hasActiveTunnel = _engine.IsVisitorRunning && _connectingHost is not null;
+        if (!hasActiveTunnel)
+        {
+            BtnConnectMstsc.Content = "连接远程桌面";
+            BtnConnectMstsc.Visibility = Visibility.Visible;
+            BtnLaunchMstscNow.Visibility = Visibility.Collapsed;
+            BtnDisconnect.Content = "断开连接";
+            BtnDisconnect.Visibility = Visibility.Collapsed;
+            BtnConnectOnly.IsEnabled = true;
+            ApplyTunnelBadge(_liveBadgeText, _liveBadgeBgKey, _liveBadgeFgKey);
+            TxtTunnelMessage.Text = _liveTunnelMessage;
+            return;
+        }
+
+        if (string.Equals(selected.Id, _connectingHost!.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            BtnConnectMstsc.Visibility = Visibility.Collapsed;
+            BtnLaunchMstscNow.Visibility = Visibility.Visible;
+            BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+            BtnDisconnect.Content = "断开连接";
+            BtnDisconnect.Visibility = Visibility.Visible;
+            BtnConnectOnly.IsEnabled = false;
+            ApplyTunnelBadge(_liveBadgeText, _liveBadgeBgKey, _liveBadgeFgKey);
+            TxtTunnelMessage.Text = _liveTunnelMessage;
+        }
+        else
+        {
+            // Viewing another host while a tunnel is active: keep actions unambiguous.
+            BtnConnectMstsc.Content = "切换并连接此电脑";
+            BtnConnectMstsc.Visibility = Visibility.Visible;
+            BtnLaunchMstscNow.Visibility = Visibility.Collapsed;
+            BtnDisconnect.Content = $"断开「{_connectingHost.Name}」";
+            BtnDisconnect.Visibility = Visibility.Visible;
+            BtnConnectOnly.IsEnabled = true;
+            ApplyTunnelBadge("未连接", "NeutralPillBg", "TextSecondary");
+            TxtTunnelMessage.Text = $"当前活动隧道正连向「{_connectingHost.Name}」；点击「切换并连接此电脑」将自动断开旧隧道并连接「{selected.Name}」。";
+        }
+    }
+
+    private void RenderSelectedHostInfoCard()
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        string stun = string.IsNullOrWhiteSpace(h.StunServer) ? "stun.miwifi.com:3478" : h.StunServer;
+        TxtInfoRelayEndpoint.Text = $"{h.RelayAddr}:{h.RelayPort} ({h.Protocol.ToUpperInvariant()} · TLS · STUN {stun})";
+        TxtInfoAuthToken.Text = _showSelectedHostSecret ? h.AuthToken : MaskSecret(h.AuthToken);
+        TxtInfoProxies.Text = $"{h.XtcpProxyName} / {h.StcpProxyName}";
+        TxtInfoSecretKey.Text = _showSelectedHostSecret ? h.SecretKey : MaskSecret(h.SecretKey);
+    }
+
+    private void OnToggleSelectedHostInfoClick(object sender, RoutedEventArgs e)
+    {
+        bool show = PanelSelectedHostInfo.Visibility != Visibility.Visible;
+        PanelSelectedHostInfo.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        BtnToggleSelectedInfo.Content = show ? "收起连接信息" : "查看连接信息";
+        if (show) RenderSelectedHostInfoCard();
+    }
+
+    private void OnToggleSelectedHostSecretClick(object sender, RoutedEventArgs e)
+    {
+        _showSelectedHostSecret = !_showSelectedHostSecret;
+        BtnToggleSelectedSecret.Content = _showSelectedHostSecret ? "隐藏密钥" : "显示密钥";
+        RenderSelectedHostInfoCard();
+    }
+
+    private void OnCopySelectedTokenClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h || string.IsNullOrWhiteSpace(h.AuthToken)) return;
+        Clipboard.SetText(h.AuthToken);
+        TxtSelectedInfoHint.Text = "已复制中转 Token 到剪贴板";
+    }
+
+    private void OnCopySelectedSecretClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h || string.IsNullOrWhiteSpace(h.SecretKey)) return;
+        Clipboard.SetText(h.SecretKey);
+        TxtSelectedInfoHint.Text = "已复制主机访问密钥到剪贴板";
+    }
+
+    private void OnCopySelectedHostAllClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        Clipboard.SetText(BuildLocalHostSummary(h, reveal: true));
+        TxtSelectedInfoHint.Text = "已复制完整连接信息到剪贴板";
+    }
+
+    private void OnReuseSelectedRelayClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        if (string.IsNullOrWhiteSpace(h.RelayAddr) || h.RelayPort <= 0 || string.IsNullOrWhiteSpace(h.AuthToken))
+        {
+            MessageBox.Show(this, "当前主机缺少有效的中转服务器信息。", "无法复用", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var relay = new RelayServerInfo
+        {
+            Id = $"relay-{h.RelayAddr.Replace('.', '-')}-{h.RelayPort}",
+            Name = h.RelayAddr,
+            ServerAddr = h.RelayAddr,
+            ServerPort = h.RelayPort,
+            AuthToken = h.AuthToken,
+            Protocol = string.IsNullOrWhiteSpace(h.Protocol) ? "quic" : h.Protocol,
+            StunServer = string.IsNullOrWhiteSpace(h.StunServer) ? "stun.miwifi.com:3478" : h.StunServer,
+            StcpBandwidthLimit = h.StcpBandwidthLimit,
+            DeployedAt = DateTime.Now.ToString("O")
+        };
+
+        _store.UpsertRelay(_data, relay);
+        RefreshRelayBindings();
+        _activeRelayInfo = relay;
+        _editingRelayForm = false;
+        UpdateRelayStepView();
+
+        NavSetup.IsChecked = true;
+        AppendLog("info", $"已将「{h.Name}」的公网中转配置 ({relay.ServerAddr}:{relay.ServerPort}) 复用到本机第 1 步");
+        MessageBox.Show(this,
+            $"已将公网中转服务器 {relay.ServerAddr}:{relay.ServerPort} 与认证 Token 自动配置到「本机与部署」第 1 步。\n现在直接点击第 2 步「一键开启本机远程访问」即可！",
+            "已复用中转配置", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void OnImportShareCodeClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new ShareCodeDialog(_engine, hostToEncode: null) { Owner = this };
+        if (dlg.ShowDialog() == true && dlg.ImportedHost is not null)
+        {
+            if (dlg.ImportedHost.FallbackTimeoutMs <= 0 || dlg.ImportedHost.FallbackTimeoutMs == 2500)
+            {
+                dlg.ImportedHost.FallbackTimeoutMs = 5000;
+            }
+            if (string.IsNullOrWhiteSpace(dlg.ImportedHost.PreferredPreset))
+            {
+                dlg.ImportedHost.PreferredPreset = _data.Preferences?.DefaultRdpPreset ?? "p2p_hq";
+            }
+            _store.UpsertHost(_data, dlg.ImportedHost);
+            RefreshHostBindings();
+            LstHosts.SelectedItem = _hosts.FirstOrDefault(h => h.Id == dlg.ImportedHost.Id);
+            AppendLog("info", $"已导入远程电脑：{dlg.ImportedHost.Name} ({dlg.ImportedHost.RelayAddr}:{dlg.ImportedHost.RelayPort})");
+        }
+    }
+
+    private void OnAddHostClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new AddHostDialog(existing: null, defaultPreset: _data.Preferences?.DefaultRdpPreset) { Owner = this };
+        if (dlg.ShowDialog() == true)
+        {
+            _store.UpsertHost(_data, dlg.ResultHost);
+            RefreshHostBindings();
+            LstHosts.SelectedItem = _hosts.FirstOrDefault(h => h.Id == dlg.ResultHost.Id);
+        }
+    }
+
+    private void OnEditHostClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        var dlg = new AddHostDialog(h) { Owner = this };
+        if (dlg.ShowDialog() == true)
+        {
+            _store.UpsertHost(_data, dlg.ResultHost);
+            RefreshHostBindings();
+            LstHosts.SelectedItem = _hosts.FirstOrDefault(x => x.Id == dlg.ResultHost.Id);
+        }
+    }
+
+    private void OnExportSelectedHostClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        var dlg = new ShareCodeDialog(_engine, h) { Owner = this };
+        dlg.ShowDialog();
+    }
+
+    private void OnDeleteHostClick(object sender, RoutedEventArgs e)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
+        if (MessageBox.Show(this, $"确认删除「{h.Name}」？", "确认删除", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        if (_engine.IsVisitorRunning && _connectingHost is not null &&
+            string.Equals(_connectingHost.Id, h.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            _tunnelSessionId++;
+            _prewarmCts?.Cancel();
+            CancelAutoDisconnectTimer();
+            _engine.StopVisitor();
+            ResetTunnelUi($"已删除「{h.Name}」并自动断开远程隧道。");
+        }
+
+        _store.RemoveHost(_data, h.Id);
+        RefreshHostBindings();
+    }
+
+    private void OnConnectAndLaunchClick(object sender, RoutedEventArgs e) => StartSelectedHostTunnel(autoLaunchMstsc: true);
+
+    private void OnConnectOnlyClick(object sender, RoutedEventArgs e) => StartSelectedHostTunnel(autoLaunchMstsc: false);
+
+    private void OnLaunchMstscNowClick(object sender, RoutedEventArgs e)
+    {
+        LaunchMstscAndTrack(_tunnelSessionId, isAutoLaunch: false);
+    }
+
+    private void OnDisconnectClick(object sender, RoutedEventArgs e)
+    {
+        _tunnelSessionId++;
+        _prewarmCts?.Cancel();
+        CancelAutoDisconnectTimer();
+        _engine.StopVisitor();
+        ResetTunnelUi("已断开远程隧道。");
+    }
+
+    private void StartSelectedHostTunnel(bool autoLaunchMstsc)
+    {
+        if (LstHosts.SelectedItem is not HostConnectionInfo host) return;
+
+        long sessionId = ++_tunnelSessionId;
+        _prewarmCts?.Cancel();
+        _prewarmCts = new CancellationTokenSource();
+        CancelAutoDisconnectTimer();
+        _connectingHost = host;
+        _autoLaunchPending = autoLaunchMstsc;
+        _mstscLaunchedForSession = false;
+        _prewarmScheduled = false;
+        _hasFallenBackToRelay = false;
+        _p2pReadyInBackground = false;
+        _p2pBackgroundRemoteAddr = string.Empty;
+        _activeMstscCount = 0;
+        _activeLocalEndpoint = string.Empty;
+
+        BtnConnectMstsc.Visibility = Visibility.Collapsed;
+        BtnLaunchMstscNow.Visibility = Visibility.Visible;
+        BtnLaunchMstscNow.IsEnabled = false;
+        BtnDisconnect.Visibility = Visibility.Visible;
+        BtnConnectOnly.IsEnabled = false;
+
+        SetTunnelBadge("连接中...", "BrandSoftBg", "BrandPrimary");
+        TxtLiveLocalAddr.Text = "分配中...";
+        TxtLiveRemoteAddr.Text = "-";
+        TxtLiveNatType.Text = "探测中...";
+        SetLiveTunnelMessage($"正在建立连向「{host.Name}」的加密隧道...");
+        SetSidebarTunnel("主动连接：连接中", DotBrand, host.Name);
+        BtnDisconnect.Content = "断开连接";
+
+        var (bindAddr, bindPort) = RdpLauncher.ComputeDeterministicLoopback(host);
+        var req = new
+        {
+            host,
+            localBindAddr = bindAddr,
+            localBindPort = bindPort,
+            forceRelayOnly = ChkForceRelay.IsChecked == true
+        };
+
+        _engine.StartVisitor(
+            req,
+            ev => OnVisitorEvent(sessionId, ev),
+            exitCode => OnVisitorExited(sessionId, exitCode));
+    }
+
+    private void OnVisitorEvent(long sessionId, EngineEvent ev)
+    {
+        RunOnUi(() =>
+        {
+            if (sessionId != _tunnelSessionId) return;
+
+            if (ev.Type == "log" || ev.Type == "error")
+            {
+                AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
+            }
+            if (ev.Type == "error")
+            {
+                CancelAutoDisconnectTimer();
+                SetLiveTunnelMessage("连接异常：" + ev.Message);
+                SetTunnelBadge("连接异常", "DangerBg", "DangerText");
+                SetSidebarTunnel("主动连接：连接异常", DotDanger, _connectingHost?.Name);
+                return;
+            }
+            if (ev.Type != "state") return;
+
+            if (!string.IsNullOrWhiteSpace(ev.LocalAddr))
+            {
+                _activeLocalEndpoint = ev.LocalAddr;
+                TxtLiveLocalAddr.Text = ev.LocalAddr;
+            }
+            if (!string.IsNullOrWhiteSpace(ev.RemoteAddr))
+            {
+                TxtLiveRemoteAddr.Text = ev.RemoteAddr;
+            }
+            if (!string.IsNullOrWhiteSpace(ev.NatType))
+            {
+                TxtLiveNatType.Text = ev.NatType;
+            }
+            if (!string.IsNullOrWhiteSpace(ev.Message) && _autoDisconnectCts is null)
+            {
+                SetLiveTunnelMessage(ev.Message);
+            }
+
+            switch (ev.State)
+            {
+                case "ready":
+                    if (IsSelectedHostActiveTunnel())
+                    {
+                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+                    }
+                    if (!_hasFallenBackToRelay && !_p2pReadyInBackground)
+                    {
+                        bool forceRelay = ChkForceRelay.IsChecked == true;
+                        SetTunnelBadge(forceRelay ? "中转就绪" : "P2P 探测中...", "BrandSoftBg", "BrandPrimary");
+                        SetSidebarTunnel(forceRelay ? "主动连接：中转就绪" : "主动连接：P2P 探测", DotBrand, _connectingHost?.Name);
+                    }
+                    if (_autoLaunchPending && !_mstscLaunchedForSession && !_prewarmScheduled)
+                    {
+                        _prewarmScheduled = true;
+                        SchedulePrewarmLaunch(sessionId);
+                    }
+                    break;
+
+                case "p2p_xtcp":
+                    if (IsSelectedHostActiveTunnel())
+                    {
+                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+                    }
+                    _prewarmCts?.Cancel();
+                    if (_hasFallenBackToRelay && _activeMstscCount > 0)
+                    {
+                        _p2pReadyInBackground = true;
+                        _p2pBackgroundRemoteAddr = ev.RemoteAddr;
+                        SetTunnelBadge("中转中 · 可切 P2P", "WarningBg", "WarningText");
+                        SetSidebarTunnel("主动连接：可切 P2P", DotWarning, _connectingHost?.Name);
+                        if (_autoDisconnectCts is null)
+                        {
+                            SetLiveTunnelMessage($"后台 P2P 打洞已成功 ({ev.RemoteAddr})；当前已打开的桌面仍沿用原加密中转，点击「再次打开桌面」即可切换到 P2P 直连。");
+                        }
+                    }
+                    else
+                    {
+                        _hasFallenBackToRelay = false;
+                        _p2pReadyInBackground = false;
+                        SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
+                        SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost?.Name);
+                        if (_autoLaunchPending && !_mstscLaunchedForSession)
+                        {
+                            LaunchMstscOnce(sessionId);
+                        }
+                    }
+                    break;
+
+                case "relay_stcp":
+                    _hasFallenBackToRelay = true;
+                    _p2pReadyInBackground = false;
+                    if (IsSelectedHostActiveTunnel())
+                    {
+                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+                    }
+                    SetTunnelBadge("加密中转 · 已加密", "WarningBg", "WarningText");
+                    SetSidebarTunnel("主动连接：加密中转", DotWarning, _connectingHost?.Name);
+                    break;
+
+                case "stopped":
+                    ResetTunnelUi("远程隧道已关闭。");
+                    break;
+            }
+        });
+    }
+
+    private void SchedulePrewarmLaunch(long sessionId)
+    {
+        var ct = _prewarmCts?.Token ?? CancellationToken.None;
+        bool shouldPrewarmP2P = ChkForceRelay.IsChecked != true && (_connectingHost?.KeepTunnelOpen ?? true);
+        int delayMs = shouldPrewarmP2P ? PrewarmP2PDelayMs : 150;
+        if (shouldPrewarmP2P && _autoDisconnectCts is null)
+        {
+            SetLiveTunnelMessage($"隧道已就绪，正在优先探测连向「{_connectingHost?.Name}」的 P2P 直连（最多等待 {PrewarmP2PDelayMs / 1000} 秒后自动打开桌面）...");
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, ct);
+                RunOnUi(() =>
+                {
+                    if (sessionId == _tunnelSessionId)
+                    {
+                        LaunchMstscOnce(sessionId);
+                    }
+                });
+            }
+            catch (TaskCanceledException) { }
+        }, ct);
+    }
+
+    private void LaunchMstscOnce(long sessionId)
+    {
+        if (sessionId != _tunnelSessionId || _mstscLaunchedForSession)
+            return;
+        _mstscLaunchedForSession = true;
+        _autoLaunchPending = false;
+        LaunchMstscAndTrack(sessionId, isAutoLaunch: true);
+    }
+
+    private void LaunchMstscAndTrack(long sessionId, bool isAutoLaunch)
+    {
+        if (sessionId != _tunnelSessionId || string.IsNullOrWhiteSpace(_activeLocalEndpoint) || _connectingHost is null)
+            return;
+
+        _prewarmCts?.Cancel();
+        CancelAutoDisconnectTimer();
+        _mstscLaunchedForSession = true;
+        _autoLaunchPending = false;
+
+        if (_p2pReadyInBackground)
+        {
+            _hasFallenBackToRelay = false;
+            _p2pReadyInBackground = false;
+            SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
+            SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost.Name);
+            SetLiveTunnelMessage($"已切换到 P2P 直连 ({_p2pBackgroundRemoteAddr}) 并打开远程桌面。");
+        }
+        else if (!isAutoLaunch)
+        {
+            SetLiveTunnelMessage($"已再次打开连向「{_connectingHost.Name}」的远程桌面。");
+        }
+
+        string preset = IsSelectedHostActiveTunnel()
+            ? ((CmbRdpPreset.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? _connectingHost.PreferredPreset ?? "p2p_hq")
+            : (!string.IsNullOrWhiteSpace(_connectingHost.PreferredPreset) ? _connectingHost.PreferredPreset : (_data.Preferences?.DefaultRdpPreset ?? "p2p_hq"));
+        bool shareClipboard = _data.Preferences?.RedirectClipboard ?? true;
+        bool sharePrinters = _data.Preferences?.RedirectPrinters ?? true;
+        Process? proc = null;
+        try
+        {
+            proc = RdpLauncher.LaunchMstsc(_activeLocalEndpoint, _connectingHost.RdpUsername, preset, shareClipboard, sharePrinters);
+        }
+        catch (Exception ex)
+        {
+            AppendLog("error", $"唤起 mstsc.exe 失败: {ex.Message}");
+            SetLiveTunnelMessage("唤起 Windows 远程桌面失败：" + ex.Message);
+            return;
+        }
+
+        AppendLog("info", isAutoLaunch
+            ? $"隧道已就绪，已自动打开原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）"
+            : $"已唤起原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）");
+
+        if (proc is not null)
+        {
+            _activeMstscCount++;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await proc.WaitForExitAsync();
+                }
+                catch { }
+                finally
+                {
+                    try { proc.Dispose(); } catch { }
+                }
+
+                try
+                {
+                    await Dispatcher.InvokeAsync(() => OnTrackedMstscExited(sessionId));
+                }
+                catch { }
+            });
+        }
+    }
+
+    private void OnTrackedMstscExited(long sessionId)
+    {
+        if (sessionId != _tunnelSessionId || !_engine.IsVisitorRunning)
+            return;
+
+        _activeMstscCount = Math.Max(0, _activeMstscCount - 1);
+        if (_activeMstscCount > 0)
+            return;
+
+        bool autoDisconnect = _data.Preferences?.AutoDisconnectOnMstscExit ?? true;
+        if (!autoDisconnect)
+        {
+            AppendLog("info", "检测到远程桌面窗口已关闭（已在设置中关闭自动断开，隧道继续保持）。");
+            SetLiveTunnelMessage("远程桌面窗口已关闭，隧道保持运行（可点击「再次打开桌面」或手动「断开连接」）。");
+            return;
+        }
+
+        StartAutoDisconnectCountdown(sessionId);
+    }
+
+    private void StartAutoDisconnectCountdown(long sessionId)
+    {
+        CancelAutoDisconnectTimer();
+        var cts = new CancellationTokenSource();
+        _autoDisconnectCts = cts;
+        var ct = cts.Token;
+
+        AppendLog("info", $"检测到远程桌面窗口已关闭，将在 {AutoDisconnectGraceSeconds} 秒后自动断开隧道...");
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                for (int remaining = AutoDisconnectGraceSeconds; remaining > 0; remaining--)
+                {
+                    int sec = remaining;
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (ct.IsCancellationRequested || sessionId != _tunnelSessionId) return;
+                        SetLiveTunnelMessage($"远程桌面窗口已关闭，将在 {sec} 秒后自动断开隧道（点击「再次打开桌面」可取消）。");
+                    });
+                    await Task.Delay(1000, ct);
+                }
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (ct.IsCancellationRequested || sessionId != _tunnelSessionId || _activeMstscCount > 0 || !_engine.IsVisitorRunning)
+                        return;
+
+                    string hostName = _connectingHost?.Name ?? "远端主机";
+                    AppendLog("info", $"连向「{hostName}」的远程桌面已关闭，已自动断开隧道以释放连接。");
+                    _tunnelSessionId++;
+                    _prewarmCts?.Cancel();
+                    CancelAutoDisconnectTimer();
+                    _engine.StopVisitor();
+                    ResetTunnelUi("远程桌面窗口已关闭，已自动断开隧道。");
+                });
+            }
+            catch (TaskCanceledException) { }
+        }, ct);
+    }
+
+    private void CancelAutoDisconnectTimer()
+    {
+        if (_autoDisconnectCts is null) return;
+        try { _autoDisconnectCts.Cancel(); } catch { }
+        try { _autoDisconnectCts.Dispose(); } catch { }
+        _autoDisconnectCts = null;
+    }
+
+    private void OnVisitorExited(long sessionId, int exitCode)
+    {
+        RunOnUi(() =>
+        {
+            if (sessionId != _tunnelSessionId) return;
+            if (!_engine.IsVisitorRunning)
+            {
+                ResetTunnelUi(exitCode == 0 ? "远程隧道已关闭。" : $"连接中断 (ExitCode={exitCode})，可在「运行日志」查看详情。");
+            }
+        });
+    }
+
+    private void ResetTunnelUi(string message)
+    {
+        _prewarmCts?.Cancel();
+        CancelAutoDisconnectTimer();
+        _connectingHost = null;
+        BtnConnectMstsc.Content = "连接远程桌面";
+        BtnConnectMstsc.Visibility = Visibility.Visible;
+        BtnLaunchMstscNow.Visibility = Visibility.Collapsed;
+        BtnDisconnect.Content = "断开连接";
+        BtnDisconnect.Visibility = Visibility.Collapsed;
+        BtnConnectOnly.IsEnabled = true;
+        _activeLocalEndpoint = string.Empty;
+        _autoLaunchPending = false;
+        _prewarmScheduled = false;
+        _hasFallenBackToRelay = false;
+        _p2pReadyInBackground = false;
+        _p2pBackgroundRemoteAddr = string.Empty;
+        _activeMstscCount = 0;
+        _liveBadgeText = "未连接";
+        _liveBadgeBgKey = "NeutralPillBg";
+        _liveBadgeFgKey = "TextSecondary";
+        _liveTunnelMessage = message;
+        ApplyTunnelBadge(_liveBadgeText, _liveBadgeBgKey, _liveBadgeFgKey);
+        TxtLiveLocalAddr.Text = "-";
+        TxtLiveRemoteAddr.Text = "-";
+        TxtLiveNatType.Text = "-";
+        TxtTunnelMessage.Text = message;
+        SetSidebarTunnel("主动连接：未连接", DotNeutral, targetHostName: null);
+    }
+
+    private void SetLiveTunnelMessage(string message)
+    {
+        _liveTunnelMessage = message;
+        if (!_engine.IsVisitorRunning || IsSelectedHostActiveTunnel())
+        {
+            TxtTunnelMessage.Text = message;
+        }
+    }
+
+    private void SetTunnelBadge(string text, string bgKey, string fgKey)
+    {
+        _liveBadgeText = text;
+        _liveBadgeBgKey = bgKey;
+        _liveBadgeFgKey = fgKey;
+        if (!_engine.IsVisitorRunning || IsSelectedHostActiveTunnel())
+        {
+            ApplyTunnelBadge(text, bgKey, fgKey);
+        }
+    }
+
+    private void ApplyTunnelBadge(string text, string bgKey, string fgKey)
+    {
+        TxtTunnelModeBadge.Text = text;
+        BadgeTunnelMode.Background = (Brush)FindResource(bgKey);
+        TxtTunnelModeBadge.Foreground = (Brush)FindResource(fgKey);
+    }
+
+    private void SetSidebarTunnel(string statusText, Brush dotBrush, string? targetHostName)
+    {
+        TxtSidebarTunnel.Text = statusText;
+        DotSidebarTunnel.Fill = dotBrush;
+        if (string.IsNullOrWhiteSpace(targetHostName))
+        {
+            TxtSidebarTarget.Visibility = Visibility.Collapsed;
+            TxtSidebarTarget.Text = string.Empty;
+            TxtSidebarTarget.ToolTip = null;
+        }
+        else
+        {
+            TxtSidebarTarget.Text = $"→ {targetHostName}";
+            TxtSidebarTarget.ToolTip = $"目标主机：{targetHostName}";
+            TxtSidebarTarget.Visibility = Visibility.Visible;
+        }
+
+        if (_trayIcon is not null)
+        {
+            string tip = string.IsNullOrWhiteSpace(targetHostName)
+                ? $"FRDP · {statusText}"
+                : $"FRDP · {statusText} → {targetHostName}";
+            _lastTrayBaseTip = tip;
+            if (!_upgradeCountdownActive)
+            {
+                _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+            }
+        }
+        if (_trayDisconnectItem is not null)
+        {
+            _trayDisconnectItem.Enabled = _engine.IsVisitorRunning;
+        }
+    }
+
+    private void SetSidebarHostSvc(string statusText, Brush dotBrush)
+    {
+        TxtSidebarHostSvc.Text = statusText;
+        DotSidebarHostSvc.Fill = dotBrush;
+    }
+
+    // ========================== VIEW 2: THIS PC & DEPLOYMENT ==========================
+
+    private void UpdateRelayStepView()
+    {
+        bool hasRelay = _activeRelayInfo is not null && !string.IsNullOrWhiteSpace(_activeRelayInfo.AuthToken);
+        if (hasRelay)
+        {
+            Step1Badge.Background = (Brush)FindResource("SuccessText");
+            Step1BadgeText.Text = "✓";
+            TxtRelayReadyTitle.Text = $"已就绪 · {_activeRelayInfo!.ServerAddr}:{_activeRelayInfo.ServerPort}";
+            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()}（强制 TLS 加密） · STUN：{_activeRelayInfo.StunServer}";
+            BtnCancelRelayEdit.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            Step1Badge.Background = (Brush)FindResource("BrandPrimary");
+            Step1BadgeText.Text = "1";
+            BtnCancelRelayEdit.Visibility = Visibility.Collapsed;
+        }
+
+        PanelRelayReady.Visibility = (hasRelay && !_editingRelayForm) ? Visibility.Visible : Visibility.Collapsed;
+        PanelRelayForm.Visibility = (!hasRelay || _editingRelayForm) ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnExpandRelayFormClick(object sender, RoutedEventArgs e)
+    {
+        _editingRelayForm = true;
+        UpdateRelayStepView();
+    }
+
+    private void OnCollapseRelayFormClick(object sender, RoutedEventArgs e)
+    {
+        _editingRelayForm = false;
+        UpdateRelayStepView();
+    }
+
+    private void OnSavedRelayDeploySelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (CmbSavedRelaysDeploy.SelectedItem is not RelayServerInfo relay) return;
+        _activeRelayInfo = relay;
+        TxtDeployHost.Text = relay.ServerAddr;
+        TxtDeployBindPort.Text = relay.ServerPort.ToString();
+        TxtDeploySshPort.Text = (relay.SshPort > 0 ? relay.SshPort : 22).ToString();
+        TxtDeployUser.Text = string.IsNullOrWhiteSpace(relay.SshUsername) ? "root" : relay.SshUsername;
+        TxtExpectedFingerprint.Text = relay.HostFingerprint;
+        if (!string.IsNullOrWhiteSpace(relay.StunServer)) TxtDeployStun.Text = relay.StunServer;
+        if (!string.IsNullOrWhiteSpace(relay.SshKeyPath)) TxtKeyPath.Text = relay.SshKeyPath;
+        if (string.Equals(relay.SshAuthType, "password", StringComparison.OrdinalIgnoreCase))
+            RadAuthPassword.IsChecked = true;
+        else
+            RadAuthKey.IsChecked = true;
+
+        UpdateRelayStepView();
+    }
+
+    private void OnAuthTypeChanged(object sender, RoutedEventArgs e)
+    {
+        if (PanelAuthKey is null || PanelAuthPassword is null || PanelManualRelay is null) return;
+        bool isKey = RadAuthKey.IsChecked == true;
+        bool isPwd = RadAuthPassword.IsChecked == true;
+        bool isManual = RadUseExistingRelay.IsChecked == true;
+
+        PanelAuthKey.Visibility = isKey ? Visibility.Visible : Visibility.Collapsed;
+        PanelAuthPassword.Visibility = isPwd ? Visibility.Visible : Visibility.Collapsed;
+        PanelManualRelay.Visibility = isManual ? Visibility.Visible : Visibility.Collapsed;
+
+        BtnDeployRelay.Visibility = isManual ? Visibility.Collapsed : Visibility.Visible;
+        BtnSaveManualRelay.Visibility = isManual ? Visibility.Visible : Visibility.Collapsed;
+        ExpDeployAdvanced.Visibility = isManual ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnBrowseKeyClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择 OpenSSH 私钥文件 (.pem)",
+            Filter = "SSH 私钥 (*.pem;id_*;*)|*.pem;id_*;*.*"
+        };
+        if (dlg.ShowDialog(this) == true) TxtKeyPath.Text = dlg.FileName;
+    }
+
+    private void OnFrpsSourceModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PanelFrpsDownload is null || PanelFrpsSftpUpload is null) return;
+        string mode = (CmbFrpsSourceMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
+        bool isSftp = string.Equals(mode, "sftp_upload", StringComparison.OrdinalIgnoreCase);
+        PanelFrpsDownload.Visibility = isSftp ? Visibility.Collapsed : Visibility.Visible;
+        PanelFrpsSftpUpload.Visibility = isSftp ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnBrowseFrpsLocalClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择本地 Linux frps 离线包 (.tar.gz) 或二进制",
+            Filter = "FRP 离线包 (*.tar.gz;*.tgz;*)|*.tar.gz;*.tgz;*"
+        };
+        if (dlg.ShowDialog(this) == true) TxtFrpsLocalFile.Text = dlg.FileName;
+    }
+
+    private void OnSaveManualRelayClick(object sender, RoutedEventArgs e)
+    {
+        string addr = TxtDeployHost.Text.Trim();
+        if (string.IsNullOrWhiteSpace(addr) ||
+            !int.TryParse(TxtManualRelayPort.Text, out int port) || port < 1 || port > 65535 ||
+            string.IsNullOrWhiteSpace(PwdManualRelayToken.Password))
+        {
+            MessageBox.Show(this, "请完整填写中转服务器 IP、有效端口 (1-65535) 和认证 Token。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var relay = new RelayServerInfo
+        {
+            Id = $"relay-{addr.Replace('.', '-')}-{port}",
+            Name = addr,
+            ServerAddr = addr,
+            ServerPort = port,
+            AuthToken = PwdManualRelayToken.Password.Trim(),
+            Protocol = "quic",
+            StunServer = TxtDeployStun.Text.Trim(),
+            DeployedAt = DateTime.Now.ToString("O")
+        };
+        _store.UpsertRelay(_data, relay);
+        RefreshRelayBindings();
+        _activeRelayInfo = relay;
+        _editingRelayForm = false;
+        UpdateRelayStepView();
+    }
+
+    private object BuildSshPayload(bool trustOnFirstUse)
+    {
+        int sshPort = int.TryParse(TxtDeploySshPort.Text, out int sp) && sp is >= 1 and <= 65535 ? sp : 22;
+        bool isKey = RadAuthKey.IsChecked == true;
+        return new
+        {
+            host = TxtDeployHost.Text.Trim(),
+            port = sshPort,
+            username = string.IsNullOrWhiteSpace(TxtDeployUser.Text) ? "root" : TxtDeployUser.Text.Trim(),
+            authType = isKey ? "key" : "password",
+            password = isKey ? "" : PwdSshPassword.Password,
+            privateKeyPath = isKey ? TxtKeyPath.Text.Trim() : "",
+            keyPassphrase = isKey ? PwdKeyPassphrase.Password : "",
+            expectedFingerprint = TxtExpectedFingerprint.Text.Trim(),
+            trustOnFirstUse
+        };
+    }
+
+    private async Task<EngineCommandResult> RunSshCommandWithTofuAsync(string subCmd, Func<bool, object> payloadBuilder)
+    {
+        var res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent);
+        if (res.ExitCode == 10 && res.UntrustedHostKey is not null)
+        {
+            var dlg = new HostKeyDialog(res.UntrustedHostKey) { Owner = this };
+            if (dlg.ShowDialog() == true)
+            {
+                TxtExpectedFingerprint.Text = res.UntrustedHostKey.Fingerprint;
+                AppendLog("info", $"已确认并钉住 SSH 指纹: {res.UntrustedHostKey.Fingerprint}");
+                res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent);
+            }
+        }
+        return res;
+    }
+
+    private void OnDeployEngineEvent(EngineEvent ev)
+    {
+        RunOnUi(() =>
+        {
+            if (ev.Type == "progress")
+            {
+                PanelDeployFeedback.Visibility = Visibility.Visible;
+                PrgDeploy.Value = ev.Percent;
+                TxtDeployStatus.Text = ev.Message;
+            }
+            AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
+        });
+    }
+
+    private void SetDeployBusy(bool busy)
+    {
+        BtnDeployRelay.IsEnabled = !busy;
+        BtnSaveManualRelay.IsEnabled = !busy;
+        BtnInspectServer.IsEnabled = !busy;
+        BtnProbeRelay.IsEnabled = !busy;
+        BtnProbeRelayQuick.IsEnabled = !busy;
+        BtnUndeployRelay.IsEnabled = !busy;
+    }
+
+    private async void OnInspectServerClick(object sender, RoutedEventArgs e)
+    {
+        int bindPort = int.TryParse(TxtDeployBindPort.Text, out int bp) && bp is >= 1024 and <= 65535 ? bp : 7100;
+        SetDeployBusy(true);
+        PanelDeployFeedback.Visibility = Visibility.Visible;
+        PrgDeploy.Value = 10;
+        TxtDeployStatus.Text = "正在只读巡检服务器...";
+        try
+        {
+            var res = await RunSshCommandWithTofuAsync("inspect", tofu => new
+            {
+                ssh = BuildSshPayload(tofu),
+                bindPort
+            });
+            if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+            {
+                var insp = JsonSerializer.Deserialize<ServerInspection>(el.GetRawText(), JsonOptions);
+                if (insp is not null)
+                {
+                    TxtInspectSummary.Visibility = Visibility.Visible;
+                    TxtInspectSummary.Text = FormatInspection(insp, bindPort);
+                    if (!string.IsNullOrWhiteSpace(insp.HostFingerprint)) TxtExpectedFingerprint.Text = insp.HostFingerprint;
+                }
+            }
+            else if (res.ExitCode != 10)
+            {
+                string msg = res.ErrorEvent?.Message ?? "巡检失败";
+                TxtDeployStatus.Text = msg;
+                MessageBox.Show(this, msg, "巡检失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            SetDeployBusy(false);
+        }
+    }
+
+    private async void OnDeployRelayClick(object sender, RoutedEventArgs e)
+    {
+        if (!int.TryParse(TxtDeployBindPort.Text, out int bindPort) || bindPort < 1024 || bindPort > 65535)
+        {
+            MessageBox.Show(this, "控制端口无效，请输入 1024–65535 范围内的空闲端口（推荐 7100）。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        string limitTag = (CmbDeployLimit.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? string.Empty;
+        string sourceMode = (CmbFrpsSourceMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
+
+        SetDeployBusy(true);
+        PanelDeployFeedback.Visibility = Visibility.Visible;
+        PrgDeploy.Value = 5;
+        TxtDeployStatus.Text = "正在巡检并隔离部署中转服务...";
+        try
+        {
+            var res = await RunSshCommandWithTofuAsync("deploy", tofu => new
+            {
+                ssh = BuildSshPayload(tofu),
+                bindPort,
+                frpsSourceMode = sourceMode,
+                frpsVersion = "0.72.0",
+                frpsDownloadUrl = TxtFrpsDownloadUrl.Text.Trim(),
+                frpsExpectedSha256 = TxtFrpsExpectedSha.Text.Trim(),
+                frpsLocalFilePath = TxtFrpsLocalFile.Text.Trim(),
+                stunServer = TxtDeployStun.Text.Trim(),
+                stcpBandwidthLimit = limitTag,
+                forceReplace = ChkForceReplace.IsChecked == true
+            });
+
+            if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+            {
+                var deployRes = JsonSerializer.Deserialize<DeployResult>(el.GetRawText(), JsonOptions);
+                if (deployRes is not null)
+                {
+                    deployRes.Relay.SshPort = int.TryParse(TxtDeploySshPort.Text, out int sp) && sp is >= 1 and <= 65535 ? sp : 22;
+                    deployRes.Relay.SshUsername = TxtDeployUser.Text.Trim();
+                    deployRes.Relay.SshAuthType = RadAuthKey.IsChecked == true ? "key" : "password";
+                    deployRes.Relay.SshKeyPath = RadAuthKey.IsChecked == true ? TxtKeyPath.Text.Trim() : "";
+
+                    _store.UpsertRelay(_data, deployRes.Relay);
+                    RefreshRelayBindings();
+                    _activeRelayInfo = deployRes.Relay;
+                    _editingRelayForm = false;
+                    UpdateRelayStepView();
+
+                    TxtInspectSummary.Visibility = Visibility.Visible;
+                    TxtInspectSummary.Text = FormatInspection(deployRes.Inspection, bindPort)
+                        + "\n--- 外网探测 ---\n" + FormatProbe(deployRes.Probe, bindPort)
+                        + $"\n二进制来源：{deployRes.BinarySource}";
+
+                    MessageBox.Show(this, deployRes.Message, "第 1 步完成", MessageBoxButton.OK,
+                        (deployRes.Probe.TcpOk || deployRes.Probe.QuicOk) ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                }
+            }
+            else if (res.ExitCode != 10)
+            {
+                string msg = res.ErrorEvent?.Message ?? "部署失败";
+                TxtDeployStatus.Text = msg;
+                MessageBox.Show(this, msg, "部署失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            SetDeployBusy(false);
+        }
+    }
+
+    private async void OnProbeRelayClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeRelayInfo is null || string.IsNullOrWhiteSpace(_activeRelayInfo.AuthToken))
+        {
+            MessageBox.Show(this, "请先完成第 1 步部署或填入中转服务器信息。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        SetDeployBusy(true);
+        try
+        {
+            var res = await _engine.RunCommandAsync("probe", new
+            {
+                serverAddr = _activeRelayInfo.ServerAddr,
+                serverPort = _activeRelayInfo.ServerPort,
+                authToken = _activeRelayInfo.AuthToken,
+                timeoutSec = 5
+            }, OnDeployEngineEvent);
+
+            if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+            {
+                var probe = JsonSerializer.Deserialize<ProbeResult>(el.GetRawText(), JsonOptions);
+                if (probe is not null)
+                {
+                    MessageBox.Show(this,
+                        $"目标：{_activeRelayInfo.ServerAddr}:{_activeRelayInfo.ServerPort}\n\n" + FormatProbe(probe, _activeRelayInfo.ServerPort),
+                        "外网连通性检测结果",
+                        MessageBoxButton.OK,
+                        (probe.TcpOk || probe.QuicOk) ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                }
+            }
+        }
+        finally
+        {
+            SetDeployBusy(false);
+        }
+    }
+
+    private async void OnUndeployRelayClick(object sender, RoutedEventArgs e)
+    {
+        if (!int.TryParse(TxtDeployBindPort.Text, out int bindPort) || bindPort < 1024 || bindPort > 65535)
+        {
+            MessageBox.Show(this, "控制端口无效，请输入 1024–65535 范围内的已部署端口。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (MessageBox.Show(this,
+                $"确认清理 {TxtDeployHost.Text.Trim()} 上的 frps-rdp 隔离服务与对应防火墙规则？（不影响服务器现网业务）",
+                "确认卸载", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+
+        SetDeployBusy(true);
+        try
+        {
+            var res = await RunSshCommandWithTofuAsync("undeploy", tofu => new
+            {
+                ssh = BuildSshPayload(tofu),
+                bindPort
+            });
+            if (res.ExitCode == 0)
+            {
+                _editingRelayForm = true;
+                UpdateRelayStepView();
+                MessageBox.Show(this, "已清理远端 frps-rdp。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else if (res.ExitCode != 10)
+            {
+                MessageBox.Show(this, res.ErrorEvent?.Message ?? "卸载失败", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            SetDeployBusy(false);
+        }
+    }
+
+    private async Task RefreshLocalHostStatusAsync()
+    {
+        var res = await _engine.RunCommandAsync("host-status", null);
+        if (res.ExitCode != 0 || res.ResultEvent?.Data is null)
+        {
+            SetSidebarHostSvc("被动连接：未知", DotNeutral);
+            return;
+        }
+
+        var st = JsonSerializer.Deserialize<WindowsHostStatus>(res.ResultEvent.Data.Value.GetRawText(), JsonOptions);
+        if (st is null) return;
+
+        bool rdpReady = st.RdpEnabled && st.NlaEnabled && st.TermServiceRunning;
+        SetPill(PillRdp, TxtPillRdp, rdpReady ? "RDP + NLA 已就绪" : "RDP 未开启", rdpReady);
+        SetPill(PillSvc, TxtPillSvc, st.ServiceRunning ? "后台服务运行中" : "后台服务未启动", st.ServiceRunning);
+
+        if (st.ServiceRunning)
+        {
+            SetSidebarHostSvc("被动连接：已开启", DotSuccess);
+        }
+        else if (st.ServiceInstalled)
+        {
+            SetSidebarHostSvc("被动连接：已停止", DotWarning);
+        }
+        else
+        {
+            SetSidebarHostSvc("被动连接：未开启", DotNeutral);
+        }
+
+        if (rdpReady && st.ServiceRunning)
+        {
+            Step2Badge.Background = (Brush)FindResource("SuccessText");
+            Step2BadgeText.Text = "✓";
+            BtnSetupHost.Content = "更新本机配置";
+        }
+        else
+        {
+            Step2Badge.Background = (Brush)FindResource("BrandPrimary");
+            Step2BadgeText.Text = "2";
+            BtnSetupHost.Content = "一键开启本机远程访问";
+        }
+
+        string h264 = st.H264HardwareEnabled ? "已开启" : "未开启";
+        string lockout = st.LockoutThreshold > 0 ? $"账户锁定 {st.LockoutThreshold} 次" : "建议开启账户防爆破锁定";
+        TxtStatExtra.Text = $"计算机名：{st.MachineName} · H.264 硬编：{h264} · {lockout}";
+
+        _localHostInfo = st.ConfiguredHost;
+
+        if (!_hostFormInitialized)
+        {
+            _hostFormInitialized = true;
+            if (string.IsNullOrWhiteSpace(TxtHostDisplayName.Text))
+            {
+                TxtHostDisplayName.Text = !string.IsNullOrWhiteSpace(_localHostInfo?.Name)
+                    ? _localHostInfo.Name
+                    : st.MachineName;
+            }
+            if (string.IsNullOrWhiteSpace(TxtHostRdpUser.Text))
+            {
+                TxtHostRdpUser.Text = !string.IsNullOrWhiteSpace(_localHostInfo?.RdpUsername)
+                    ? _localHostInfo.RdpUsername
+                    : st.CurrentUser;
+            }
+            if (_localHostInfo is not null)
+            {
+                CmbHostProto.SelectedIndex = string.Equals(_localHostInfo.Protocol, "tcp", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            }
+            if (st.ServiceInstalled || st.RdpEnabled)
+            {
+                ChkEnableH264.IsChecked = st.H264HardwareEnabled;
+                ChkEnableAvc444.IsChecked = st.Avc444Enabled;
+            }
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(TxtHostDisplayName.Text)) TxtHostDisplayName.Text = st.MachineName;
+            if (string.IsNullOrWhiteSpace(TxtHostRdpUser.Text)) TxtHostRdpUser.Text = st.CurrentUser;
+        }
+
+        if (st.TunProxyDetected)
+        {
+            BannerTunWarning.Visibility = Visibility.Visible;
+            TxtTunWarning.Text = $"检测到虚拟代理网卡（{string.Join(", ", st.TunProxyAdapters)}）：请将中转服务器 IP、STUN（stun.miwifi.com）与 frdp-engine.exe 设为直连（DIRECT），否则可能影响 P2P 直连。";
+        }
+        else
+        {
+            BannerTunWarning.Visibility = Visibility.Collapsed;
+        }
+
+        if (_activeRelayInfo is null && _localHostInfo is not null && !string.IsNullOrWhiteSpace(_localHostInfo.RelayAddr) && !string.IsNullOrWhiteSpace(_localHostInfo.AuthToken))
+        {
+            var recovered = new RelayServerInfo
+            {
+                Id = $"relay-{_localHostInfo.RelayAddr.Replace('.', '-')}-{_localHostInfo.RelayPort}",
+                Name = _localHostInfo.RelayAddr,
+                ServerAddr = _localHostInfo.RelayAddr,
+                ServerPort = _localHostInfo.RelayPort,
+                AuthToken = _localHostInfo.AuthToken,
+                Protocol = string.IsNullOrWhiteSpace(_localHostInfo.Protocol) ? "quic" : _localHostInfo.Protocol,
+                StunServer = string.IsNullOrWhiteSpace(_localHostInfo.StunServer) ? "stun.miwifi.com:3478" : _localHostInfo.StunServer,
+                StcpBandwidthLimit = _localHostInfo.StcpBandwidthLimit
+            };
+            _store.UpsertRelay(_data, recovered);
+            RefreshRelayBindings();
+            _activeRelayInfo = recovered;
+            _editingRelayForm = false;
+            UpdateRelayStepView();
+        }
+        UpdateShareCard();
+    }
+
+    private void SetPill(Border pill, TextBlock tb, string text, bool ok)
+    {
+        tb.Text = text;
+        pill.Background = (Brush)FindResource(ok ? "SuccessBg" : "NeutralPillBg");
+        tb.Foreground = (Brush)FindResource(ok ? "SuccessText" : "TextSecondary");
+    }
+
+    private async void OnRefreshHostStatusClick(object sender, RoutedEventArgs e) => await RefreshLocalHostStatusAsync();
+
+    private async void OnSetupHostClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeRelayInfo is null || string.IsNullOrWhiteSpace(_activeRelayInfo.AuthToken))
+        {
+            MessageBox.Show(this, "请先完成第 1 步「公网中转服务器」部署（或选择填入已有中转 Token）。", "请先完成第 1 步", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!EngineClient.IsCurrentProcessAdmin())
+        {
+            if (MessageBox.Show(this, "开启本机远程桌面与安装后台服务需要管理员权限，是否立即以管理员身份重启？",
+                    "需要管理员权限", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes &&
+                EngineClient.RestartElevated())
+            {
+                PrepareForceExit();
+                Close();
+            }
+            return;
+        }
+
+        BtnSetupHost.IsEnabled = false;
+        TxtHostActionStatus.Visibility = Visibility.Visible;
+        TxtHostActionStatus.Text = "正在配置本机 RDP 并启动后台服务...";
+
+        try
+        {
+            var res = await _engine.RunCommandAsync("host-setup", new
+            {
+                relayAddr = _activeRelayInfo.ServerAddr,
+                relayPort = _activeRelayInfo.ServerPort,
+                authToken = _activeRelayInfo.AuthToken,
+                protocol = CmbHostProto.SelectedIndex == 1 ? "tcp" : "quic",
+                stunServer = string.IsNullOrWhiteSpace(_activeRelayInfo.StunServer) ? "stun.miwifi.com:3478" : _activeRelayInfo.StunServer,
+                hostName = TxtHostDisplayName.Text.Trim(),
+                hostId = _localHostInfo?.Id ?? "",
+                secretKey = _localHostInfo?.SecretKey ?? "",
+                rdpUsername = TxtHostRdpUser.Text.Trim(),
+                stcpBandwidthLimit = _activeRelayInfo.StcpBandwidthLimit ?? "",
+                configureRdp = ChkEnableRdp.IsChecked == true,
+                enableH264 = ChkEnableH264.IsChecked == true,
+                enableAvc444 = ChkEnableAvc444.IsChecked == true,
+                installService = ChkInstallSvc.IsChecked == true,
+                engineExePath = _engine.EnginePath
+            }, ev => RunOnUi(() =>
+            {
+                TxtHostActionStatus.Text = ev.Message;
+                AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
+            }));
+
+            if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+            {
+                _localHostInfo = JsonSerializer.Deserialize<HostConnectionInfo>(el.GetRawText(), JsonOptions);
+                await RefreshLocalHostStatusAsync();
+                TxtHostActionStatus.Text = "配置完成！请点击下方「生成加密连接码」分享给其他 Windows 电脑。";
+            }
+            else
+            {
+                string msg = res.ErrorEvent?.Message ?? "开启失败";
+                TxtHostActionStatus.Text = msg;
+                MessageBox.Show(this, msg, "配置失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            BtnSetupHost.IsEnabled = true;
+        }
+    }
+
+    private async void OnUninstallHostClick(object sender, RoutedEventArgs e)
+    {
+        if (!EngineClient.IsCurrentProcessAdmin())
+        {
+            MessageBox.Show(this, "卸载系统服务需要管理员权限，请点击左下角「以管理员身份重启」。", "权限不足", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (MessageBox.Show(this, "确认停止并卸载本机后台服务 FRDPHostService？", "确认卸载", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+
+        BtnUninstallHost.IsEnabled = false;
+        try
+        {
+            var res = await _engine.RunCommandAsync("host-uninstall", null, ev => RunOnUi(() => AppendLog("info", ev.Message)));
+            if (res.ExitCode == 0)
+            {
+                _localHostInfo = null;
+                await RefreshLocalHostStatusAsync();
+                TxtHostActionStatus.Visibility = Visibility.Visible;
+                TxtHostActionStatus.Text = "本机后台服务已卸载。";
+            }
+            else
+            {
+                MessageBox.Show(this, res.ErrorEvent?.Message ?? "卸载失败", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            BtnUninstallHost.IsEnabled = true;
+        }
+    }
+
+    private void UpdateShareCard()
+    {
+        if (_localHostInfo is null)
+        {
+            CardShareHost.Visibility = Visibility.Collapsed;
+            return;
+        }
+        CardShareHost.Visibility = Visibility.Visible;
+        TxtShareSummaryLine.Text = $"主机：{_localHostInfo.Name} · 中转：{_localHostInfo.RelayAddr}:{_localHostInfo.RelayPort} · 代理：{_localHostInfo.XtcpProxyName}";
+        TxtLocalHostInfo.Text = BuildLocalHostSummary(_localHostInfo, _showHostSecret);
+    }
+
+    private void OnToggleDetailsDrawerClick(object sender, RoutedEventArgs e)
+    {
+        bool show = PanelHostDetailsDrawer.Visibility != Visibility.Visible;
+        PanelHostDetailsDrawer.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        BtnToggleDetailsDrawer.Content = show ? "收起连接信息" : "查看连接信息";
+    }
+
+    private void OnToggleHostSecretClick(object sender, RoutedEventArgs e)
+    {
+        _showHostSecret = !_showHostSecret;
+        BtnToggleHostSecret.Content = _showHostSecret ? "隐藏密钥" : "显示完整密钥";
+        UpdateShareCard();
+    }
+
+    private void OnCopyHostInfoClick(object sender, RoutedEventArgs e)
+    {
+        if (_localHostInfo is null) return;
+        Clipboard.SetText(BuildLocalHostSummary(_localHostInfo, reveal: true));
+        TxtHostActionStatus.Visibility = Visibility.Visible;
+        TxtHostActionStatus.Text = "已复制中转与本机完整连接信息到剪贴板。";
+    }
+
+    private void OnGenerateShareCodeClick(object sender, RoutedEventArgs e)
+    {
+        if (_localHostInfo is null) return;
+        var dlg = new ShareCodeDialog(_engine, _localHostInfo) { Owner = this };
+        dlg.ShowDialog();
+    }
+
+    // ========================== VIEW 3: SETTINGS ==========================
+
+    private void LoadSettingsUi()
+    {
+        _loadingSettings = true;
+        try
+        {
+            _data.Preferences ??= new AppPreferences();
+            var (enabled, startMin, _) = AutoStartHelper.QueryStatus();
+
+            ChkAutoStart.IsChecked = enabled;
+            ChkStartMinimized.IsChecked = enabled ? startMin : _data.Preferences.StartMinimizedOnBoot;
+            ChkStartMinimized.IsEnabled = enabled;
+            ChkMinimizeToTray.IsChecked = _data.Preferences.MinimizeToTrayOnClose;
+            ChkAutoDisconnectOnMstscExit.IsChecked = _data.Preferences.AutoDisconnectOnMstscExit;
+            ChkRedirectClipboard.IsChecked = _data.Preferences.RedirectClipboard;
+            ChkRedirectPrinters.IsChecked = _data.Preferences.RedirectPrinters;
+
+            CmbDefaultPreset.SelectedIndex = string.Equals(_data.Preferences.DefaultRdpPreset, "relay_lite", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            UpdateAutoStartPill(enabled);
+
+            TxtAppExePath.Text = Environment.ProcessPath ?? string.Empty;
+            TxtDataDirPath.Text = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "FRDP");
+        }
+        finally
+        {
+            _loadingSettings = false;
+        }
+    }
+
+    private void UpdateAutoStartPill(bool enabled)
+    {
+        TxtPillAutoStart.Text = enabled ? "已开启开机自启" : "未开启自启";
+        PillAutoStart.Background = (Brush)FindResource(enabled ? "SuccessBg" : "NeutralPillBg");
+        TxtPillAutoStart.Foreground = (Brush)FindResource(enabled ? "SuccessText" : "TextSecondary");
+    }
+
+    private void OnAutoStartOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings || ChkAutoStart is null || ChkStartMinimized is null) return;
+
+        bool enabled = ChkAutoStart.IsChecked == true;
+        bool startMin = ChkStartMinimized.IsChecked == true;
+        ChkStartMinimized.IsEnabled = enabled;
+
+        try
+        {
+            AutoStartHelper.SetAutoStart(enabled, startMin);
+            _data.Preferences ??= new AppPreferences();
+            _data.Preferences.StartMinimizedOnBoot = startMin;
+            _store.Save(_data);
+
+            UpdateAutoStartPill(enabled);
+            TxtSettingsFeedback.Visibility = Visibility.Visible;
+            TxtSettingsFeedback.Foreground = (Brush)FindResource("SuccessText");
+            TxtSettingsFeedback.Text = enabled
+                ? (startMin ? "已开启开机自启（开机后静默常驻系统托盘）。" : "已开启开机自启（开机后显示主窗口）。")
+                : "已关闭客户端开机自启。";
+            AppendLog("info", TxtSettingsFeedback.Text);
+        }
+        catch (Exception ex)
+        {
+            TxtSettingsFeedback.Visibility = Visibility.Visible;
+            TxtSettingsFeedback.Foreground = (Brush)FindResource("DangerText");
+            TxtSettingsFeedback.Text = "写入 Windows 启动项失败：" + ex.Message;
+            AppendLog("error", TxtSettingsFeedback.Text);
+        }
+    }
+
+    private void OnPreferenceChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings || ChkMinimizeToTray is null || ChkAutoDisconnectOnMstscExit is null ||
+            ChkRedirectClipboard is null || ChkRedirectPrinters is null || TxtSettingsFeedback is null) return;
+        _data.Preferences ??= new AppPreferences();
+        _data.Preferences.MinimizeToTrayOnClose = ChkMinimizeToTray.IsChecked == true;
+        _data.Preferences.AutoDisconnectOnMstscExit = ChkAutoDisconnectOnMstscExit.IsChecked == true;
+        _data.Preferences.RedirectClipboard = ChkRedirectClipboard.IsChecked == true;
+        _data.Preferences.RedirectPrinters = ChkRedirectPrinters.IsChecked == true;
+        _store.Save(_data);
+
+        if (!_data.Preferences.AutoDisconnectOnMstscExit)
+        {
+            CancelAutoDisconnectTimer();
+        }
+
+        TxtSettingsFeedback.Visibility = Visibility.Visible;
+        TxtSettingsFeedback.Foreground = (Brush)FindResource("SuccessText");
+        if (ReferenceEquals(sender, ChkAutoDisconnectOnMstscExit))
+        {
+            TxtSettingsFeedback.Text = _data.Preferences.AutoDisconnectOnMstscExit
+                ? $"已启用：关闭远程桌面窗口后将在 {AutoDisconnectGraceSeconds} 秒内自动断开隧道。"
+                : "已关闭：远程桌面关闭后隧道将继续在后台保持运行，需手动点击断开。";
+        }
+        else if (ReferenceEquals(sender, ChkRedirectClipboard) || ReferenceEquals(sender, ChkRedirectPrinters))
+        {
+            var enabledList = new List<string>();
+            if (_data.Preferences.RedirectClipboard) enabledList.Add("剪贴板");
+            if (_data.Preferences.RedirectPrinters) enabledList.Add("打印机");
+            TxtSettingsFeedback.Text = enabledList.Count > 0
+                ? $"已更新本地资源共享：仅共享 {string.Join("、", enabledList)}（下次打开桌面生效）。"
+                : "已关闭所有本地资源共享（下次打开桌面生效）。";
+        }
+        else
+        {
+            TxtSettingsFeedback.Text = _data.Preferences.MinimizeToTrayOnClose
+                ? "已启用：点击关闭按钮时最小化到系统托盘。"
+                : "已调整：点击关闭按钮时直接退出客户端。";
+        }
+    }
+
+    private void OnDefaultPresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings || CmbDefaultPreset is null || CmbRdpPreset is null) return;
+        string preset = (CmbDefaultPreset.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "p2p_hq";
+        _data.Preferences ??= new AppPreferences();
+        _data.Preferences.DefaultRdpPreset = preset;
+        _store.Save(_data);
+
+        // Only update the Connect dropdown without overwriting an existing host's saved PreferredPreset.
+        if (LstHosts.SelectedItem is not HostConnectionInfo selected || string.IsNullOrWhiteSpace(selected.PreferredPreset))
+        {
+            _syncingHostSelection = true;
+            try
+            {
+                CmbRdpPreset.SelectedIndex = preset == "relay_lite" ? 1 : 0;
+            }
+            finally
+            {
+                _syncingHostSelection = false;
+            }
+        }
+    }
+
+    private void OnOpenDataDirClick(object sender, RoutedEventArgs e)
+    {
+        string dir = TxtDataDirPath.Text;
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        Directory.CreateDirectory(dir);
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = "explorer.exe",
+            Arguments = $"\"{dir}\"",
+            UseShellExecute = true
+        });
+    }
+
+    // ========================== VIEW 3B: OFFLINE ZIP SELF-UPGRADE ==========================
+
+    private void CheckPostUpgradeStatus()
+    {
+        var status = SelfUpdateService.TryConsumeUnacknowledgedStatus();
+        if (status is null) return;
+
+        bool isSuccess = string.Equals(status.State, "succeeded", StringComparison.OrdinalIgnoreCase);
+        bool isRolledBack = string.Equals(status.State, "rolled_back", StringComparison.OrdinalIgnoreCase);
+
+        BannerUpgradeResult.Visibility = Visibility.Visible;
+        if (isSuccess)
+        {
+            BannerUpgradeResult.Background = (Brush)FindResource("SuccessBg");
+            BannerUpgradeResult.BorderBrush = (Brush)FindResource("SuccessBorder");
+            TxtUpgradeResultTitle.Foreground = (Brush)FindResource("SuccessText");
+        }
+        else if (isRolledBack)
+        {
+            BannerUpgradeResult.Background = (Brush)FindResource("WarningBg");
+            BannerUpgradeResult.BorderBrush = (Brush)FindResource("WarningBorder");
+            TxtUpgradeResultTitle.Foreground = (Brush)FindResource("WarningText");
+        }
+        else
+        {
+            BannerUpgradeResult.Background = (Brush)FindResource("DangerBg");
+            BannerUpgradeResult.BorderBrush = (Brush)FindResource("DangerBorder");
+            TxtUpgradeResultTitle.Foreground = (Brush)FindResource("DangerText");
+        }
+
+        TxtUpgradeResultTitle.Text = string.IsNullOrWhiteSpace(status.Message)
+            ? (isSuccess ? "离线升级已完成。" : "离线升级未完成，请查看日志。")
+            : status.Message;
+
+        if (!string.IsNullOrWhiteSpace(status.ErrorDetail))
+        {
+            TxtUpgradeResultDetail.Text = status.ErrorDetail;
+            TxtUpgradeResultDetail.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TxtUpgradeResultDetail.Visibility = Visibility.Collapsed;
+        }
+
+        AppendLog(isSuccess ? "info" : "warn", $"[离线升级结果] {TxtUpgradeResultTitle.Text}" +
+            (string.IsNullOrWhiteSpace(status.ErrorDetail) ? "" : $" ({status.ErrorDetail})"));
+
+        if (App.StartMinimized)
+        {
+            _trayIcon?.ShowBalloonTip(
+                4000,
+                isSuccess ? "FRDP 离线升级完成" : "FRDP 离线升级异常",
+                TxtUpgradeResultTitle.Text,
+                isSuccess ? Forms.ToolTipIcon.Info : Forms.ToolTipIcon.Warning);
+        }
+        else
+        {
+            NavSettings.IsChecked = true;
+        }
+    }
+
+    private async Task ResumePendingUpgradeFromArgsAsync()
+    {
+        if (string.IsNullOrWhiteSpace(App.PendingUpgradeZip)) return;
+        string zipPath = App.PendingUpgradeZip;
+        if (!File.Exists(zipPath)) return;
+
+        NavSettings.IsChecked = true;
+        if (App.PendingUpgradeSeconds.HasValue)
+        {
+            ApplyCountdownSecondsSelection(App.PendingUpgradeSeconds.Value);
+        }
+        TxtUpgradeZipPath.Text = zipPath;
+        await InspectUpgradeZipAsync(zipPath);
+    }
+
+    private void ApplyCountdownSecondsSelection(int seconds)
+    {
+        string targetTag = seconds.ToString();
+        for (int i = 0; i < CmbUpgradeCountdown.Items.Count; i++)
+        {
+            if (CmbUpgradeCountdown.Items[i] is ComboBoxItem item &&
+                string.Equals(item.Tag?.ToString(), targetTag, StringComparison.OrdinalIgnoreCase))
+            {
+                CmbUpgradeCountdown.SelectedIndex = i;
+                return;
+            }
+        }
+        // Select custom entry
+        CmbUpgradeCountdown.SelectedIndex = CmbUpgradeCountdown.Items.Count - 1;
+        TxtUpgradeCustomMin.Text = (seconds / 60).ToString();
+        TxtUpgradeCustomSec.Text = (seconds % 60).ToString();
+    }
+
+    private void SetUpgradePill(string text, string bgKey, string fgKey)
+    {
+        if (TxtPillUpgradeState is null || PillUpgradeState is null) return;
+        TxtPillUpgradeState.Text = text;
+        PillUpgradeState.Background = (Brush)FindResource(bgKey);
+        TxtPillUpgradeState.Foreground = (Brush)FindResource(fgKey);
+    }
+
+    private async void OnBrowseUpgradeZipClick(object sender, RoutedEventArgs e)
+    {
+        if (_upgradeCountdownActive || _upgradeInspecting || _upgradeExecuting) return;
+
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择 FRDP 新版本离线升级压缩包 (.zip)",
+            Filter = "ZIP 升级包 (*.zip)|*.zip|所有文件 (*.*)|*.*"
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        TxtUpgradeZipPath.Text = dlg.FileName;
+        await InspectUpgradeZipAsync(dlg.FileName);
+    }
+
+    private async Task<bool> InspectUpgradeZipAsync(string zipPath)
+    {
+        if (_upgradeInspecting || _upgradeCountdownActive || _upgradeExecuting) return false;
+
+        _upgradeInspecting = true;
+        BtnBrowseUpgradeZip.IsEnabled = false;
+        BtnStartUpgrade.IsEnabled = false;
+        BorderUpgradePreview.Visibility = Visibility.Collapsed;
+        BannerUpgradeAdminNeeded.Visibility = Visibility.Collapsed;
+        TxtUpgradeInspectStatus.Visibility = Visibility.Visible;
+        TxtUpgradeInspectStatus.Foreground = (Brush)FindResource("TextSecondary");
+        TxtUpgradeInspectStatus.Text = "正在安全解压并试运行校验新版本压缩包，请稍候...";
+        SetUpgradePill("预检中...", "BrandSoftBg", "BrandPrimary");
+
+        if (_stagedUpgrade is not null)
+        {
+            SelfUpdateService.CleanupStagingDir(_stagedUpgrade.StagingDir);
+            _stagedUpgrade = null;
+        }
+
+        string stagingDir = SelfUpdateService.CreateStagingDir();
+        string installDir = Path.GetFullPath(AppContext.BaseDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        try
+        {
+            var res = await _engine.RunCommandAsync("update-inspect", new
+            {
+                zipPath,
+                stagingDir,
+                installDir
+            }, ev => RunOnUi(() =>
+            {
+                if (ev.Type == "progress" && !string.IsNullOrWhiteSpace(ev.Message))
+                {
+                    TxtUpgradeInspectStatus.Text = ev.Message;
+                }
+            }));
+
+            if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+            {
+                var info = JsonSerializer.Deserialize<UpdateInspectResult>(el.GetRawText(), JsonOptions);
+                if (info is not null)
+                {
+                    _stagedUpgrade = info;
+                    TxtUpgradeInspectStatus.Visibility = Visibility.Collapsed;
+                    BorderUpgradePreview.Visibility = Visibility.Visible;
+                    TxtUpgradePreviewSummary.Text = $"预检通过：{info.Summary}";
+                    TxtUpgradePreviewNote.Text = info.WillSyncService
+                        ? "覆盖应用目录后将同步替换 C:\\ProgramData\\FRDP\\frdp-engine.exe 并重启 FRDPHostService（约 3–5 秒恢复）；如启动异常将自动回滚至原版。"
+                        : "覆盖过程仅更新压缩包清单内文件（保留全部凭据与配置）；如发生异常将自动回滚并重新启动原版。";
+
+                    bool needsElevationNow = info.RequiresAdmin && !info.IsAdmin;
+                    BannerUpgradeAdminNeeded.Visibility = needsElevationNow ? Visibility.Visible : Visibility.Collapsed;
+                    BtnStartUpgrade.IsEnabled = !needsElevationNow;
+
+                    SetUpgradePill(
+                        needsElevationNow ? "需先提权" : $"就绪 · v{info.EngineVersion}",
+                        needsElevationNow ? "WarningBg" : "SuccessBg",
+                        needsElevationNow ? "WarningText" : "SuccessText");
+
+                    AppendLog("info", $"离线升级包预检通过：{Path.GetFileName(zipPath)} ({info.Summary})");
+                    return true;
+                }
+            }
+
+            SelfUpdateService.CleanupStagingDir(stagingDir);
+            string errMsg = res.ErrorEvent?.Message ?? "压缩包预检失败，请确认选择的是完整的 FRDP Windows 发布包。";
+            TxtUpgradeInspectStatus.Visibility = Visibility.Visible;
+            TxtUpgradeInspectStatus.Foreground = (Brush)FindResource("DangerText");
+            TxtUpgradeInspectStatus.Text = "预检未通过：" + errMsg;
+            SetUpgradePill("校验失败", "DangerBg", "DangerText");
+            AppendLog("error", "离线升级包预检失败：" + errMsg);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            SelfUpdateService.CleanupStagingDir(stagingDir);
+            TxtUpgradeInspectStatus.Visibility = Visibility.Visible;
+            TxtUpgradeInspectStatus.Foreground = (Brush)FindResource("DangerText");
+            TxtUpgradeInspectStatus.Text = "预检异常：" + ex.Message;
+            SetUpgradePill("校验失败", "DangerBg", "DangerText");
+            AppendLog("error", "离线升级包预检异常：" + ex.Message);
+            return false;
+        }
+        finally
+        {
+            _upgradeInspecting = false;
+            BtnBrowseUpgradeZip.IsEnabled = !_upgradeCountdownActive && !_upgradeExecuting;
+        }
+    }
+
+    private void OnUpgradeElevateClick(object sender, RoutedEventArgs e)
+    {
+        if (_upgradeCountdownActive || _upgradeExecuting) return;
+
+        string zipPath = TxtUpgradeZipPath.Text.Trim();
+        string extraArgs = string.Empty;
+        if (!string.IsNullOrWhiteSpace(zipPath) && File.Exists(zipPath))
+        {
+            string safeZip = zipPath.Replace("\"", string.Empty);
+            extraArgs = $"--upgrade-zip \"{safeZip}\"";
+            if (TryResolveCountdownSeconds(out int secs, out _))
+            {
+                extraArgs += $" --upgrade-seconds {secs}";
+            }
+        }
+
+        if (EngineClient.RestartElevated(extraArgs))
+        {
+            if (_stagedUpgrade is not null)
+            {
+                SelfUpdateService.CleanupStagingDir(_stagedUpgrade.StagingDir);
+                _stagedUpgrade = null;
+            }
+            PrepareForceExit();
+            Close();
+        }
+    }
+
+    private void OnUpgradeCountdownPresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PanelUpgradeCustomTime is null || CmbUpgradeCountdown is null) return;
+        string tag = (CmbUpgradeCountdown.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "300";
+        PanelUpgradeCustomTime.Visibility = string.Equals(tag, "custom", StringComparison.OrdinalIgnoreCase)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private bool TryResolveCountdownSeconds(out int totalSeconds, out string error)
+    {
+        totalSeconds = 300;
+        error = string.Empty;
+
+        string tag = (CmbUpgradeCountdown.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "300";
+        if (!string.Equals(tag, "custom", StringComparison.OrdinalIgnoreCase))
+        {
+            if (int.TryParse(tag, out int preset) && preset >= 0 && preset <= 86400)
+            {
+                totalSeconds = preset;
+                return true;
+            }
+            totalSeconds = 300;
+            return true;
+        }
+
+        bool okMin = int.TryParse(TxtUpgradeCustomMin.Text.Trim(), out int mins);
+        bool okSec = int.TryParse(TxtUpgradeCustomSec.Text.Trim(), out int secs);
+        if (!okMin || !okSec || mins < 0 || secs < 0 || secs > 59)
+        {
+            error = "自定义倒计时格式无效：分钟须 ≥ 0，秒须在 0–59 之间。";
+            return false;
+        }
+        long total = (long)mins * 60 + secs;
+        if (total < 3 || total > 86400)
+        {
+            error = "自定义倒计时总时长需在 3 秒至 24 小时（1440 分钟）之间。";
+            return false;
+        }
+        totalSeconds = (int)total;
+        return true;
+    }
+
+    private async void OnStartUpgradeCountdownClick(object sender, RoutedEventArgs e)
+    {
+        if (_upgradeCountdownActive || _upgradeInspecting || _upgradeExecuting) return;
+
+        string zipPath = TxtUpgradeZipPath.Text.Trim();
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+        {
+            MessageBox.Show(this, "请先选择有效的新版本 .zip 升级压缩包。", "未选择压缩包", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!TryResolveCountdownSeconds(out int seconds, out string durationErr))
+        {
+            MessageBox.Show(this, durationErr, "倒计时时长无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        // If staging was cleared (e.g. after a previous cancel), re-run pre-flight validation first.
+        if (_stagedUpgrade is null || !Directory.Exists(_stagedUpgrade.PayloadDir))
+        {
+            bool ok = await InspectUpgradeZipAsync(zipPath);
+            if (!ok || _stagedUpgrade is null) return;
+        }
+
+        if (_stagedUpgrade.RequiresAdmin && !EngineClient.IsCurrentProcessAdmin())
+        {
+            BannerUpgradeAdminNeeded.Visibility = Visibility.Visible;
+            MessageBox.Show(
+                this,
+                "本机需要管理员权限才能同步 FRDPHostService 或覆盖受保护目录。\n请先点击「以管理员身份重启」，避免倒计时结束时被 UAC 弹窗卡住。",
+                "需要提前获取管理员权限",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        StartUpgradeCountdown(TimeSpan.FromSeconds(seconds));
+    }
+
+    private void StartUpgradeCountdown(TimeSpan duration)
+    {
+        _upgradeTotalDuration = duration < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : duration;
+        _upgradeRemaining = _upgradeTotalDuration;
+        _upgradeTargetUtc = DateTime.UtcNow + _upgradeRemaining;
+        _upgradeCountdownActive = true;
+        _upgradeCountdownPaused = false;
+        _upgradeExecuting = false;
+
+        BtnBrowseUpgradeZip.IsEnabled = false;
+        CmbUpgradeCountdown.IsEnabled = false;
+        TxtUpgradeCustomMin.IsEnabled = false;
+        TxtUpgradeCustomSec.IsEnabled = false;
+
+        BtnStartUpgrade.Visibility = Visibility.Collapsed;
+        BtnPauseUpgrade.Visibility = Visibility.Visible;
+        BtnResumeUpgrade.Visibility = Visibility.Collapsed;
+        BtnCancelUpgrade.Visibility = Visibility.Visible;
+        BtnExecuteUpgradeNow.Visibility = Visibility.Visible;
+
+        PanelUpgradeCountdown.Visibility = Visibility.Visible;
+        if (_trayCancelUpgradeItem is not null)
+        {
+            _trayCancelUpgradeItem.Visible = true;
+        }
+
+        StopUpgradeTimer();
+        _upgradeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _upgradeTimer.Tick += OnUpgradeTimerTick;
+        _upgradeTimer.Start();
+
+        UpdateUpgradeCountdownUi();
+        AppendLog("info", $"已启动离线升级倒计时（{FormatCountdown(_upgradeRemaining)}），目标版本 v{_stagedUpgrade?.EngineVersion}；期间可随时暂停、继续或取消。");
+    }
+
+    private void OnUpgradeTimerTick(object? sender, EventArgs e)
+    {
+        if (!_upgradeCountdownActive || _upgradeCountdownPaused || _upgradeExecuting) return;
+
+        TimeSpan left = _upgradeTargetUtc - DateTime.UtcNow;
+        if (left <= TimeSpan.Zero)
+        {
+            _upgradeRemaining = TimeSpan.Zero;
+            UpdateUpgradeCountdownUi();
+            ExecuteScheduledUpgrade();
+            return;
+        }
+
+        _upgradeRemaining = left;
+        UpdateUpgradeCountdownUi();
+    }
+
+    private void OnPauseUpgradeClick(object sender, RoutedEventArgs e)
+    {
+        if (!_upgradeCountdownActive || _upgradeCountdownPaused || _upgradeExecuting) return;
+
+        TimeSpan left = _upgradeTargetUtc - DateTime.UtcNow;
+        _upgradeRemaining = left > TimeSpan.FromSeconds(1) ? left : TimeSpan.FromSeconds(1);
+        _upgradeCountdownPaused = true;
+        StopUpgradeTimer();
+
+        BtnPauseUpgrade.Visibility = Visibility.Collapsed;
+        BtnResumeUpgrade.Visibility = Visibility.Visible;
+
+        UpdateUpgradeCountdownUi();
+        AppendLog("info", $"已暂停离线升级倒计时（剩余 {FormatCountdown(_upgradeRemaining)}）。");
+    }
+
+    private void OnResumeUpgradeClick(object sender, RoutedEventArgs e)
+    {
+        if (!_upgradeCountdownActive || !_upgradeCountdownPaused || _upgradeExecuting) return;
+
+        _upgradeCountdownPaused = false;
+        _upgradeTargetUtc = DateTime.UtcNow + _upgradeRemaining;
+
+        BtnResumeUpgrade.Visibility = Visibility.Collapsed;
+        BtnPauseUpgrade.Visibility = Visibility.Visible;
+
+        StopUpgradeTimer();
+        _upgradeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _upgradeTimer.Tick += OnUpgradeTimerTick;
+        _upgradeTimer.Start();
+
+        UpdateUpgradeCountdownUi();
+        AppendLog("info", $"已继续离线升级倒计时（剩余 {FormatCountdown(_upgradeRemaining)}）。");
+    }
+
+    private void OnCancelUpgradeClick(object sender, RoutedEventArgs e)
+    {
+        CancelUpgradeCountdown(userCancelled: true);
+    }
+
+    private void CancelUpgradeCountdown(bool userCancelled)
+    {
+        if (!_upgradeCountdownActive || _upgradeExecuting) return;
+
+        StopUpgradeTimer();
+        _upgradeCountdownActive = false;
+        _upgradeCountdownPaused = false;
+
+        if (_stagedUpgrade is not null)
+        {
+            SelfUpdateService.CleanupStagingDir(_stagedUpgrade.StagingDir);
+            _stagedUpgrade = null;
+        }
+
+        PanelUpgradeCountdown.Visibility = Visibility.Collapsed;
+        BorderUpgradePreview.Visibility = Visibility.Collapsed;
+        BannerUpgradeAdminNeeded.Visibility = Visibility.Collapsed;
+
+        BtnBrowseUpgradeZip.IsEnabled = true;
+        CmbUpgradeCountdown.IsEnabled = true;
+        TxtUpgradeCustomMin.IsEnabled = true;
+        TxtUpgradeCustomSec.IsEnabled = true;
+
+        BtnStartUpgrade.Visibility = Visibility.Visible;
+        BtnStartUpgrade.IsEnabled = !string.IsNullOrWhiteSpace(TxtUpgradeZipPath.Text) && File.Exists(TxtUpgradeZipPath.Text.Trim());
+        BtnPauseUpgrade.Visibility = Visibility.Collapsed;
+        BtnResumeUpgrade.Visibility = Visibility.Collapsed;
+        BtnCancelUpgrade.Visibility = Visibility.Collapsed;
+        BtnExecuteUpgradeNow.Visibility = Visibility.Collapsed;
+
+        BtnSidebarUpgradeCountdown.Visibility = Visibility.Collapsed;
+        if (_trayCancelUpgradeItem is not null)
+        {
+            _trayCancelUpgradeItem.Visible = false;
+        }
+        if (_trayIcon is not null)
+        {
+            _trayIcon.Text = _lastTrayBaseTip.Length > 63 ? _lastTrayBaseTip[..63] : _lastTrayBaseTip;
+        }
+
+        SetUpgradePill($"当前 v{_currentEngineVersion}", "NeutralPillBg", "TextSecondary");
+
+        if (userCancelled)
+        {
+            TxtUpgradeInspectStatus.Visibility = Visibility.Visible;
+            TxtUpgradeInspectStatus.Foreground = (Brush)FindResource("TextSecondary");
+            TxtUpgradeInspectStatus.Text = "已取消本次升级计划并清理临时解压文件。如需重新升级，可直接点击「开始升级倒计时」再次校验。";
+            AppendLog("info", "已取消离线升级倒计时并清理临时解压目录。");
+        }
+    }
+
+    private void OnExecuteUpgradeNowClick(object sender, RoutedEventArgs e)
+    {
+        if (!_upgradeCountdownActive || _upgradeExecuting) return;
+        var res = MessageBox.Show(
+            this,
+            "确认跳过剩余倒计时，立即退出当前客户端并执行覆盖与重启？",
+            "确认立即升级",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (res != MessageBoxResult.Yes) return;
+
+        ExecuteScheduledUpgrade();
+    }
+
+    private void ExecuteScheduledUpgrade()
+    {
+        if (_upgradeExecuting) return;
+        _upgradeExecuting = true;
+        StopUpgradeTimer();
+
+        if (_stagedUpgrade is null || !Directory.Exists(_stagedUpgrade.PayloadDir))
+        {
+            _upgradeExecuting = false;
+            CancelUpgradeCountdown(userCancelled: false);
+            MessageBox.Show(this, "预解压的升级包目录已失效，请重新选择压缩包校验。", "升级中止", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        SetUpgradePill("正在升级...", "BrandSoftBg", "BrandPrimary");
+        TxtUpgradeCountdownTitle.Text = "正在启动独立升级进程...";
+        TxtUpgradeCountdownHint.Text = "即将退出旧版客户端以释放文件锁，完成后自动重启新版。";
+        BtnPauseUpgrade.IsEnabled = false;
+        BtnResumeUpgrade.IsEnabled = false;
+        BtnCancelUpgrade.IsEnabled = false;
+        BtnExecuteUpgradeNow.IsEnabled = false;
+
+        try
+        {
+            bool relaunchMinimized = !IsVisible || WindowState == WindowState.Minimized;
+            string planId = SelfUpdateService.LaunchDetachedUpdater(_engine.EnginePath, _stagedUpgrade, relaunchMinimized);
+            AppendLog("info", $"已启动独立升级进程 (PlanID={planId})，当前客户端即将退出执行覆盖并重启...");
+            PrepareForceExit();
+            Close();
+        }
+        catch (Exception ex)
+        {
+            _upgradeExecuting = false;
+            BtnPauseUpgrade.IsEnabled = true;
+            BtnResumeUpgrade.IsEnabled = true;
+            BtnCancelUpgrade.IsEnabled = true;
+            BtnExecuteUpgradeNow.IsEnabled = true;
+            CancelUpgradeCountdown(userCancelled: false);
+            TxtUpgradeInspectStatus.Visibility = Visibility.Visible;
+            TxtUpgradeInspectStatus.Foreground = (Brush)FindResource("DangerText");
+            TxtUpgradeInspectStatus.Text = "启动独立升级进程失败：" + ex.Message;
+            AppendLog("error", "启动独立升级进程失败：" + ex.Message);
+            MessageBox.Show(this, "启动独立升级进程失败（原客户端未退出）：\n" + ex.Message, "升级失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void UpdateUpgradeCountdownUi()
+    {
+        string clock = FormatCountdown(_upgradeRemaining);
+        TxtUpgradeCountdownClock.Text = clock;
+
+        double totalSec = Math.Max(1.0, _upgradeTotalDuration.TotalSeconds);
+        double elapsedPct = Math.Clamp((1.0 - _upgradeRemaining.TotalSeconds / totalSec) * 100.0, 0.0, 100.0);
+        PrgUpgradeCountdown.Value = elapsedPct;
+
+        bool willSyncSvc = _stagedUpgrade?.WillSyncService ?? false;
+        bool hasVisitor = _engine.IsVisitorRunning;
+
+        if (_upgradeCountdownPaused)
+        {
+            PanelUpgradeCountdown.Background = (Brush)FindResource("WarningBg");
+            PanelUpgradeCountdown.BorderBrush = (Brush)FindResource("WarningBorder");
+            TxtUpgradeCountdownTitle.Foreground = (Brush)FindResource("WarningText");
+            TxtUpgradeCountdownTitle.Text = "升级倒计时已暂停";
+            TxtUpgradeCountdownHint.Foreground = (Brush)FindResource("WarningText");
+            TxtUpgradeCountdownHint.Text = "在点击「继续倒计时」之前不会触发覆盖或断线；可随时取消本次升级。";
+            TxtUpgradeCountdownClock.Foreground = (Brush)FindResource("WarningText");
+
+            SetUpgradePill($"已暂停 · {clock}", "WarningBg", "WarningText");
+            BtnSidebarUpgradeCountdown.Content = $"升级已暂停 {clock}";
+            BtnSidebarUpgradeCountdown.Foreground = (Brush)FindResource("WarningText");
+            BtnSidebarUpgradeCountdown.Visibility = Visibility.Visible;
+
+            if (_trayIcon is not null)
+            {
+                string tip = $"FRDP · 升级已暂停 {clock}";
+                _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+            }
+        }
+        else
+        {
+            PanelUpgradeCountdown.Background = (Brush)FindResource("BrandSoftBg");
+            PanelUpgradeCountdown.BorderBrush = BrandBorderSoft;
+            TxtUpgradeCountdownTitle.Foreground = BrandHeadingDark;
+            TxtUpgradeCountdownTitle.Text = $"倒计时结束后将自动升级至 v{_stagedUpgrade?.EngineVersion}";
+            TxtUpgradeCountdownHint.Foreground = BrandHintDark;
+
+            string hint = willSyncSvc
+                ? "归零后将自动退出客户端、覆盖程序并重启 FRDPHostService（远端短断线约 3–5 秒，失败自动回滚）。"
+                : "归零后将自动退出客户端、覆盖程序目录并重启新版（无需重启 FRDPHostService，被控端不断线）。";
+            if (hasVisitor)
+            {
+                hint += " 当前主动连接隧道也将随之断开。";
+            }
+            TxtUpgradeCountdownHint.Text = hint;
+            TxtUpgradeCountdownClock.Foreground = (Brush)FindResource("BrandPrimary");
+
+            SetUpgradePill($"倒计时 {clock}", "BrandSoftBg", "BrandPrimary");
+            BtnSidebarUpgradeCountdown.Content = $"升级倒计时 {clock}";
+            BtnSidebarUpgradeCountdown.Foreground = (Brush)FindResource("BrandPrimary");
+            BtnSidebarUpgradeCountdown.Visibility = Visibility.Visible;
+
+            if (_trayIcon is not null)
+            {
+                string tip = $"FRDP · 升级倒计时 {clock}";
+                _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+            }
+        }
+    }
+
+    private void StopUpgradeTimer()
+    {
+        if (_upgradeTimer is null) return;
+        _upgradeTimer.Stop();
+        _upgradeTimer.Tick -= OnUpgradeTimerTick;
+        _upgradeTimer = null;
+    }
+
+    private static string FormatCountdown(TimeSpan ts)
+    {
+        if (ts < TimeSpan.Zero) ts = TimeSpan.Zero;
+        int totalSeconds = (int)Math.Ceiling(ts.TotalSeconds);
+        int hours = totalSeconds / 3600;
+        int mins = (totalSeconds % 3600) / 60;
+        int secs = totalSeconds % 60;
+        return hours > 0 ? $"{hours:D2}:{mins:D2}:{secs:D2}" : $"{mins:D2}:{secs:D2}";
+    }
+
+    private void OnSidebarUpgradeCountdownClick(object sender, RoutedEventArgs e)
+    {
+        NavSettings.IsChecked = true;
+    }
+
+    private void OnOpenUpgradeLogClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            SelfUpdateService.OpenLogFileOrDir();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "打开升级日志失败：" + ex.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnDismissUpgradeResultClick(object sender, RoutedEventArgs e)
+    {
+        BannerUpgradeResult.Visibility = Visibility.Collapsed;
+    }
+
+    // ========================== VIEW 4: LOGS & HELPERS ==========================
+
+    private void AppendLog(string level, string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        TxtLogs.AppendText($"[{DateTime.Now:HH:mm:ss}] [{level.ToUpperInvariant()}] {message}\n");
+        if (TxtLogs.Text.Length > 80_000) TxtLogs.Text = TxtLogs.Text[^60_000..];
+        TxtLogs.ScrollToEnd();
+    }
+
+    private void OnCopyLogsClick(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(TxtLogs.Text)) Clipboard.SetText(TxtLogs.Text);
+    }
+
+    private void OnClearLogsClick(object sender, RoutedEventArgs e) => TxtLogs.Clear();
+
+    private static string FormatInspection(ServerInspection insp, int port)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"系统：{insp.OsPrettyName} ({insp.Arch}) | 可用内存 {insp.MemAvailableMb}/{insp.MemTotalMb} MB | 剩余磁盘 {insp.DiskAvailableGb}");
+        sb.AppendLine($"内核：{insp.CongestionControl} + {insp.DefaultQdisc} | 防火墙：{insp.FirewallType}");
+        sb.AppendLine($"现有系统 frps：{(!string.IsNullOrWhiteSpace(insp.ExistingFrpsPath) ? $"{insp.ExistingFrpsPath} (v{insp.ExistingFrpsVersion})" : "未检测到")}");
+        sb.AppendLine($"端口 {port} 冲突：{(insp.PortConflicts.Count > 0 ? string.Join("; ", insp.PortConflicts) : "无冲突")}");
+        return sb.ToString();
+    }
+
+    private static string FormatProbe(ProbeResult p, int port)
+    {
+        string tcp = p.TcpOk ? $"✓ 通过 ({p.TcpLatencyMs} ms)" : $"✗ 不通";
+        string quic = p.QuicOk ? $"✓ 通过 ({p.QuicLatencyMs} ms)" : $"✗ 不通";
+        return $"TCP  {port}：{tcp}\nQUIC {port}：{quic}\n结论：{p.Summary}";
+    }
+
+    private static string BuildLocalHostSummary(HostConnectionInfo h, bool reveal)
+    {
+        string tok = reveal ? h.AuthToken : MaskSecret(h.AuthToken);
+        string sk = reveal ? h.SecretKey : MaskSecret(h.SecretKey);
+        return $"[中转服务器]\n"
+             + $"  地址：{h.RelayAddr}:{h.RelayPort}（{h.Protocol.ToUpperInvariant()} / TLS 强制加密）\n"
+             + $"  Token：{tok}\n"
+             + $"  STUN：{h.StunServer}\n\n"
+             + $"[本机连接信息]\n"
+             + $"  主机名：{h.Name}（RDP 账号：{h.RdpUsername}）\n"
+             + $"  xtcp 代理：{h.XtcpProxyName}\n"
+             + $"  stcp 代理：{h.StcpProxyName}\n"
+             + $"  访问密钥：{sk}";
+    }
+
+    private static string MaskSecret(string secret)
+    {
+        if (string.IsNullOrEmpty(secret)) return "(未设置)";
+        if (secret.Length <= 10) return "******";
+        return $"{secret[..6]}...{secret[^4..]}（已脱敏）";
+    }
+}

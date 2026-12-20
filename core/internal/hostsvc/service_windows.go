@@ -1,0 +1,753 @@
+//go:build windows
+
+package hostsvc
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
+	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/frdp/core/internal/deploy"
+	"github.com/frdp/core/internal/dpapi"
+	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/tunnel"
+	"github.com/frdp/core/internal/winrdp"
+)
+
+const (
+	ServiceName        = schema.DefaultServiceName
+	ServiceDisplayName = "FRDP Remote Desktop Host Tunnel"
+	ServiceDescription = "FRDP 原生被控端隧道服务（FRP xtcp P2P + stcp TLS 加密回退，仅转发本地 127.0.0.1:3389）"
+
+	pbtApmResumeSuspend   = 0x07
+	pbtApmResumeAutomatic = 0x12
+)
+
+func DataDir() string {
+	pd := os.Getenv("ProgramData")
+	if pd == "" {
+		pd = `C:\ProgramData`
+	}
+	return filepath.Join(pd, "FRDP")
+}
+
+func ConfigFilePath() string {
+	return filepath.Join(DataDir(), "host.dat")
+}
+
+func InstalledExePath() string {
+	return filepath.Join(DataDir(), "frdp-engine.exe")
+}
+
+// ServiceState reports installation and runtime status of FRDPHostService.
+type ServiceState struct {
+	Installed bool
+	Running   bool
+}
+
+func QueryState() ServiceState {
+	// Use read-only SCM permissions so both elevated and standard users can accurately detect FRDPHostService.
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return ServiceState{}
+	}
+	defer windows.CloseServiceHandle(scm)
+
+	svcNamePtr, err := windows.UTF16PtrFromString(ServiceName)
+	if err != nil {
+		return ServiceState{}
+	}
+	s, err := windows.OpenService(scm, svcNamePtr, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return ServiceState{}
+	}
+	defer windows.CloseServiceHandle(s)
+
+	var status windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(s, &status); err != nil {
+		return ServiceState{Installed: true}
+	}
+	return ServiceState{
+		Installed: true,
+		Running:   status.CurrentState == windows.SERVICE_RUNNING,
+	}
+}
+
+// FileSHA256 computes the lowercase hex SHA-256 digest of a file.
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// SyncServiceBinary replaces C:\ProgramData\FRDP\frdp-engine.exe when FRDPHostService is installed
+// and the binary SHA-256 differs. If stopping, replacing, ACL hardening, starting, or post-start
+// stability verification fails, it automatically restores the backed-up previous binary and restarts
+// FRDPHostService so remote hosts never become permanently unreachable.
+func SyncServiceBinary(newExePath string, healthCheckWait time.Duration) (synced bool, running bool, err error) {
+	if !winrdp.IsAdmin() {
+		return false, false, errors.New("同步 FRDPHostService 二进制需要管理员权限")
+	}
+
+	m, err := mgr.Connect()
+	if err != nil {
+		return false, false, fmt.Errorf("连接 Windows 服务管理器失败: %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		// Service not installed; nothing to sync.
+		return false, false, nil
+	}
+	defer s.Close()
+
+	st, qerr := s.Query()
+	wasRunning := qerr == nil && st.State == svc.Running
+
+	dstExe := InstalledExePath()
+	newHash, err := FileSHA256(newExePath)
+	if err != nil {
+		return false, wasRunning, fmt.Errorf("计算新版引擎 SHA-256 失败: %w", err)
+	}
+	if oldHash, herr := FileSHA256(dstExe); herr == nil && strings.EqualFold(oldHash, newHash) {
+		// Identical binary: avoid unnecessary service restart (zero downtime!).
+		return false, wasRunning, nil
+	}
+
+	if err := ensureRestrictedDataDir(); err != nil {
+		return false, wasRunning, err
+	}
+
+	backupExe := dstExe + ".bak"
+	hasBackup := false
+	if _, statErr := os.Stat(dstExe); statErr == nil {
+		if berr := copyFileAtomic(dstExe, backupExe); berr != nil {
+			return false, wasRunning, fmt.Errorf("备份当前服务引擎失败: %w", berr)
+		}
+		_ = hardenFileACL(backupExe)
+		hasBackup = true
+	}
+
+	rollback := func(cause error) error {
+		if !hasBackup {
+			return cause
+		}
+		stopServiceWait(s)
+		if rerr := copyFileAtomicWithRetry(backupExe, dstExe, 5*time.Second); rerr != nil {
+			return fmt.Errorf("%w（且回滚恢复旧服务二进制失败: %v）", cause, rerr)
+		}
+		_ = hardenFileACL(dstExe)
+		_ = os.Remove(backupExe)
+		if wasRunning {
+			if serr := startAndWaitRunning(s, 15*time.Second); serr != nil {
+				return fmt.Errorf("%w（已恢复旧二进制，但重新启动旧服务失败: %v）", cause, serr)
+			}
+		}
+		return fmt.Errorf("%w（已自动回滚至旧版 FRDPHostService）", cause)
+	}
+
+	stopServiceWait(s)
+
+	if err := copyFileAtomicWithRetry(newExePath, dstExe, 6*time.Second); err != nil {
+		return false, wasRunning, rollback(fmt.Errorf("替换 %s 失败: %w", dstExe, err))
+	}
+	if err := hardenFileACL(dstExe); err != nil {
+		return false, wasRunning, rollback(fmt.Errorf("加固服务引擎 ACL 失败: %w", err))
+	}
+
+	if wasRunning {
+		if err := startAndWaitRunning(s, 15*time.Second); err != nil {
+			return false, false, rollback(fmt.Errorf("启动新版 FRDPHostService 失败: %w", err))
+		}
+		if healthCheckWait > 0 {
+			deadline := time.Now().Add(healthCheckWait)
+			for time.Now().Before(deadline) {
+				time.Sleep(500 * time.Millisecond)
+				cur, cerr := s.Query()
+				if cerr != nil || cur.State != svc.Running {
+					return false, false, rollback(errors.New("新版 FRDPHostService 启动后异常退出"))
+				}
+			}
+		}
+	}
+
+	if hasBackup {
+		_ = os.Remove(backupExe)
+	}
+	return true, wasRunning, nil
+}
+
+func startAndWaitRunning(s *mgr.Service, timeout time.Duration) error {
+	if err := s.Start(); err != nil {
+		return err
+	}
+	startedAt := time.Now()
+	deadline := startedAt.Add(timeout)
+	seenPending := false
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err == nil {
+			if st.State == svc.Running {
+				return nil
+			}
+			if st.State == svc.StartPending {
+				seenPending = true
+			} else if st.State == svc.Stopped && (seenPending || time.Since(startedAt) > 1500*time.Millisecond) {
+				return errors.New("服务启动后已立即停止")
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return errors.New("等待 FRDPHostService 进入 Running 状态超时")
+}
+
+func copyFileAtomicWithRetry(src, dst string, maxWait time.Duration) error {
+	deadline := time.Now().Add(maxWait)
+	var lastErr error
+	for {
+		lastErr = copyFileAtomic(src, dst)
+		if lastErr == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func LoadConfig() (schema.LocalHostServiceConfig, error) {
+	var cfg schema.LocalHostServiceConfig
+	raw, err := dpapi.ReadProtectedFile(ConfigFilePath())
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func LoadConfiguredHostInfo() *schema.HostConnectionInfo {
+	cfg, err := LoadConfig()
+	if err != nil || cfg.RelayAddr == "" {
+		return nil
+	}
+	return ConfigToHostInfo(cfg)
+}
+
+func ConfigToHostInfo(cfg schema.LocalHostServiceConfig) *schema.HostConnectionInfo {
+	return &schema.HostConnectionInfo{
+		ID:                cfg.HostID,
+		Name:              cfg.HostName,
+		HostName:          cfg.HostName,
+		RelayAddr:         cfg.RelayAddr,
+		RelayPort:         cfg.RelayPort,
+		AuthToken:         cfg.AuthToken,
+		Protocol:          cfg.Protocol,
+		StunServer:        cfg.StunServer,
+		XtcpProxyName:     cfg.XtcpProxyName,
+		StcpProxyName:     cfg.StcpProxyName,
+		SecretKey:         cfg.SecretKey,
+		RdpUsername:       cfg.RdpUsername,
+		RdpPort:           cfg.LocalRDPPort,
+		KeepTunnelOpen:    true,
+		FallbackTimeoutMs: schema.DefaultFallbackMs,
+		PreferredPreset:   "p2p_hq",
+		StcpLimit:         cfg.StcpLimit,
+	}
+}
+
+func SaveConfig(cfg schema.LocalHostServiceConfig) error {
+	if err := ensureRestrictedDataDir(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if err := dpapi.WriteProtectedFile(ConfigFilePath(), raw, true); err != nil {
+		return err
+	}
+	return hardenFileACL(ConfigFilePath())
+}
+
+// Setup configures Windows RDP (if requested), persists encrypted host config, and installs/restarts FRDPHostService.
+func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.HostConnectionInfo, error) {
+	var info schema.HostConnectionInfo
+	if !winrdp.IsAdmin() {
+		return info, errors.New("部署本机被控端服务与 RDP 策略需要管理员权限")
+	}
+
+	emitter.Progress("rdp_config", 20, "正在检查并配置本机 Windows 远程桌面（NLA + H.264/AVC）...")
+	if req.ConfigureRDP || req.EnableH264 || req.EnableAVC444 {
+		if err := winrdp.Configure(req.ConfigureRDP, req.EnableH264, req.EnableAVC444); err != nil {
+			return info, err
+		}
+	}
+
+	hostName := strings.TrimSpace(req.HostName)
+	if hostName == "" {
+		hostName, _ = os.Hostname()
+	}
+	if hostName == "" {
+		hostName = "win-host"
+	}
+
+	var existing *schema.LocalHostServiceConfig
+	if !req.RotateCredentials {
+		if prev, err := LoadConfig(); err == nil && strings.TrimSpace(prev.HostID) != "" {
+			existing = &prev
+		}
+	}
+
+	hostID, xtcpName, stcpName, secretKey, err := resolveHostIdentity(hostName, req, existing)
+	if err != nil {
+		return info, err
+	}
+	emitter.AddSecret(req.AuthToken)
+	emitter.AddSecret(secretKey)
+
+	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
+	if proto != "quic" && proto != "tcp" {
+		proto = schema.DefaultProtocol
+	}
+	stun := strings.TrimSpace(req.StunServer)
+	if stun == "" {
+		stun = schema.DefaultStunServer
+	}
+
+	rdpUser := strings.TrimSpace(req.RdpUsername)
+	if rdpUser == "" {
+		rdpUser = winrdp.Inspect().CurrentUser
+	}
+
+	svcCfg := schema.LocalHostServiceConfig{
+		Version:       schema.SchemaVersion,
+		HostID:        hostID,
+		HostName:      hostName,
+		RelayAddr:     strings.TrimSpace(req.RelayAddr),
+		RelayPort:     req.RelayPort,
+		AuthToken:     strings.TrimSpace(req.AuthToken),
+		Protocol:      proto,
+		StunServer:    stun,
+		XtcpProxyName: xtcpName,
+		StcpProxyName: stcpName,
+		SecretKey:     secretKey,
+		LocalRDPPort:  schema.DefaultRDPPort,
+		StcpLimit:     strings.TrimSpace(req.StcpLimit),
+		RdpUsername:   rdpUser,
+		UpdatedAt:     time.Now().Format(time.RFC3339),
+	}
+
+	// Validate config via embedded FRP validator before touching Windows Service.
+	if _, _, err := tunnel.BuildHostFRPConfigs(svcCfg); err != nil {
+		return info, err
+	}
+
+	emitter.Progress("save_config", 45, "正在使用 Windows DPAPI (LocalMachine) 加密保存本机被控配置...")
+	if err := SaveConfig(svcCfg); err != nil {
+		return info, err
+	}
+
+	if req.InstallService {
+		emitter.Progress("install_service", 70, "正在注册并启动原生 Windows 服务 FRDPHostService...")
+		srcExe := strings.TrimSpace(req.EngineExePath)
+		if srcExe == "" {
+			var err error
+			srcExe, err = os.Executable()
+			if err != nil {
+				return info, err
+			}
+		}
+		if err := installOrRestartService(srcExe); err != nil {
+			return info, err
+		}
+	}
+
+	info = *ConfigToHostInfo(svcCfg)
+	emitter.Progress("done", 100, "本机被控端配置与 FRDPHostService 部署完成！")
+	return info, nil
+}
+
+func Uninstall(emitter *schema.EventEmitter) error {
+	if !winrdp.IsAdmin() {
+		return errors.New("卸载本机被控服务需要管理员权限")
+	}
+	emitter.Progress("stop_service", 30, "正在停止并卸载 FRDPHostService...")
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+
+	if s, err := m.OpenService(ServiceName); err == nil {
+		stopServiceWait(s)
+		_ = s.Delete()
+		_ = s.Close()
+	}
+	_ = eventlog.Remove(ServiceName)
+
+	emitter.Progress("cleanup", 75, "正在清理本机加密配置 %ProgramData%\\FRDP\\host.dat...")
+	_ = os.Remove(ConfigFilePath())
+	_ = os.Remove(InstalledExePath())
+	emitter.Progress("done", 100, "FRDPHostService 已卸载清理完成")
+	return nil
+}
+
+func installOrRestartService(srcExe string) error {
+	if err := ensureRestrictedDataDir(); err != nil {
+		return err
+	}
+
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("连接 Windows 服务管理器失败: %w", err)
+	}
+	defer m.Disconnect()
+
+	// Stop existing service before replacing executable binary.
+	existing, openErr := m.OpenService(ServiceName)
+	if openErr == nil {
+		stopServiceWait(existing)
+	}
+
+	dstExe := InstalledExePath()
+	samePath := strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(dstExe))
+	if !samePath {
+		if err := copyFileAtomic(srcExe, dstExe); err != nil {
+			if existing != nil {
+				_ = existing.Close()
+			}
+			return fmt.Errorf("复制服务可执行文件到 %s 失败: %w", dstExe, err)
+		}
+		if err := hardenFileACL(dstExe); err != nil {
+			if existing != nil {
+				_ = existing.Close()
+			}
+			return fmt.Errorf("设置服务可执行文件权限失败: %w", err)
+		}
+	}
+
+	if openErr == nil {
+		cfg, err := existing.Config()
+		if err == nil {
+			cfg.DisplayName = ServiceDisplayName
+			cfg.Description = ServiceDescription
+			cfg.StartType = mgr.StartAutomatic
+			cfg.BinaryPathName = fmt.Sprintf(`"%s" host-service`, dstExe)
+			_ = existing.UpdateConfig(cfg)
+		}
+	} else {
+		existing, err = m.CreateService(
+			ServiceName,
+			dstExe,
+			mgr.Config{
+				DisplayName:      ServiceDisplayName,
+				Description:      ServiceDescription,
+				StartType:        mgr.StartAutomatic,
+				ServiceStartName: "", // LocalSystem
+			},
+			"host-service",
+		)
+		if err != nil {
+			return fmt.Errorf("注册 Windows 服务失败: %w", err)
+		}
+		_ = eventlog.InstallAsEventCreate(ServiceName, eventlog.Error|eventlog.Warning|eventlog.Info)
+	}
+	defer existing.Close()
+
+	// Configure automatic recovery on failure (restart after 5s, 15s, 30s).
+	_ = existing.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
+	}, 86400)
+
+	if err := existing.Start(); err != nil {
+		return fmt.Errorf("启动 FRDPHostService 失败: %w", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := existing.Query()
+		if err == nil && st.State == svc.Running {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return errors.New("等待 FRDPHostService 进入 Running 状态超时")
+}
+
+func stopServiceWait(s *mgr.Service) {
+	st, err := s.Query()
+	if err != nil || st.State == svc.Stopped {
+		return
+	}
+	_, _ = s.Control(svc.Stop)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = s.Query()
+		if err != nil || st.State == svc.Stopped {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func ensureRestrictedDataDir() error {
+	dir := DataDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return hardenDirACL(dir)
+}
+
+func hardenDirACL(dirPath string) error {
+	// Restrict directory strictly to SYSTEM and Administrators with container/object inheritance.
+	cmd := exec.Command("icacls", dirPath, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("设置目录 ACL 失败: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func hardenFileACL(filePath string) error {
+	// Files MUST NOT use (OI)(CI) flags in icacls; grant Full Control directly to SYSTEM and Administrators.
+	cmd := exec.Command("icacls", filePath, "/inheritance:r", "/grant:r", "*S-1-5-18:F", "/grant:r", "*S-1-5-32-544:F")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("设置文件 ACL 失败: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+var reSlug = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// resolveHostIdentity preserves existing HostID, proxy names, and SecretKey across routine
+// updates (e.g. toggling H.264/AVC444 or switching quic/tcp) so existing remote clients and
+// deterministic loopback credentials never break unless RotateCredentials is explicitly requested.
+func resolveHostIdentity(
+	hostName string,
+	req schema.HostSetupRequest,
+	existing *schema.LocalHostServiceConfig,
+) (hostID, xtcpName, stcpName, secretKey string, err error) {
+	hostID = strings.TrimSpace(req.HostID)
+	if hostID == "" && !req.RotateCredentials && existing != nil {
+		hostID = strings.TrimSpace(existing.HostID)
+	}
+	if hostID == "" {
+		var suffix string
+		suffix, err = deploy.GenerateRandomHex(4)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		hostID = fmt.Sprintf("%s-%s", sanitizeProxySlug(hostName), suffix)
+	}
+
+	if !req.RotateCredentials && existing != nil && existing.HostID == hostID &&
+		strings.TrimSpace(existing.XtcpProxyName) != "" && strings.TrimSpace(existing.StcpProxyName) != "" {
+		xtcpName = strings.TrimSpace(existing.XtcpProxyName)
+		stcpName = strings.TrimSpace(existing.StcpProxyName)
+	} else {
+		xtcpName = fmt.Sprintf("frdp-%s-xtcp", hostID)
+		stcpName = fmt.Sprintf("frdp-%s-stcp", hostID)
+	}
+
+	secretKey = strings.TrimSpace(req.SecretKey)
+	if secretKey == "" && !req.RotateCredentials && existing != nil {
+		secretKey = strings.TrimSpace(existing.SecretKey)
+	}
+	if secretKey == "" {
+		secretKey, err = deploy.GenerateRandomHex(32)
+		if err != nil {
+			return "", "", "", "", err
+		}
+	}
+	return hostID, xtcpName, stcpName, secretKey, nil
+}
+
+func sanitizeProxySlug(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	s = reSlug.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return "win-host"
+	}
+	if len(s) > 20 {
+		s = s[:20]
+	}
+	return s
+}
+
+// RunAsService enters the Windows SCM service dispatcher loop.
+func RunAsService() error {
+	return svc.Run(ServiceName, &frdpWindowsService{})
+}
+
+type frdpWindowsService struct{}
+
+func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
+	changes <- svc.Status{State: svc.StartPending}
+
+	elog, _ := eventlog.Open(ServiceName)
+	if elog != nil {
+		defer elog.Close()
+	}
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		if elog != nil {
+			_ = elog.Error(1, fmt.Sprintf("FRDPHostService failed to load DPAPI config: %v", err))
+		}
+		return false, 1
+	}
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	var (
+		mu        sync.Mutex
+		runCancel context.CancelFunc
+		runDone   chan struct{}
+		restartCh = make(chan struct{}, 1)
+	)
+
+	startRunner := func() {
+		mu.Lock()
+		prevCancel := runCancel
+		prevDone := runDone
+		mu.Unlock()
+
+		if prevCancel != nil {
+			prevCancel()
+			if prevDone != nil {
+				// Wait briefly so previous FRP control connection closes cleanly before re-registering proxies.
+				select {
+				case <-prevDone:
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}
+
+		ctx, cancel := context.WithCancel(rootCtx)
+		done := make(chan struct{})
+		mu.Lock()
+		runCancel = cancel
+		runDone = done
+		mu.Unlock()
+
+		go func() {
+			defer close(done)
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				err := tunnel.RunHost(ctx, cfg, nil)
+				if ctx.Err() != nil {
+					return
+				}
+				if elog != nil && err != nil {
+					_ = elog.Warning(2, fmt.Sprintf("FRDPHostService tunnel exited (%v), retrying in 5s", err))
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
+			}
+		}()
+	}
+
+	startRunner()
+	if elog != nil {
+		_ = elog.Info(1, fmt.Sprintf("FRDPHostService started for %s:%d (%s)", cfg.RelayAddr, cfg.RelayPort, cfg.XtcpProxyName))
+	}
+	changes <- svc.Status{State: svc.Running, Accepts: accepted}
+
+	for {
+		select {
+		case <-restartCh:
+			if elog != nil {
+				_ = elog.Info(1, "FRDPHostService system resume detected, reconnecting tunnel...")
+			}
+			// Wait briefly for NIC/DHCP to settle after sleep/hibernation resume.
+			select {
+			case <-rootCtx.Done():
+				return false, 0
+			case <-time.After(2 * time.Second):
+			}
+			startRunner()
+
+		case c := <-r:
+			switch c.Cmd {
+			case svc.Interrogate:
+				changes <- c.CurrentStatus
+			case svc.Stop, svc.Shutdown:
+				changes <- svc.Status{State: svc.StopPending}
+				rootCancel()
+				mu.Lock()
+				if runCancel != nil {
+					runCancel()
+				}
+				mu.Unlock()
+				time.Sleep(300 * time.Millisecond)
+				return false, 0
+			case svc.PowerEvent:
+				if c.EventType == pbtApmResumeAutomatic || c.EventType == pbtApmResumeSuspend {
+					select {
+					case restartCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}
+}

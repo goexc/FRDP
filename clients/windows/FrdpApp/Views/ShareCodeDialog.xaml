@@ -1,0 +1,53 @@
+<Window x:Class="FrdpApp.Views.ShareCodeDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource AppWindowStyle}"
+        Title="加密连接码" Height="400" Width="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
+    <Grid Margin="22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+            <TextBlock x:Name="TxtHeader" Style="{StaticResource CardTitle}" FontSize="16"/>
+            <TextBlock x:Name="TxtSub" Style="{StaticResource PageSubtitle}" TextWrapping="Wrap"/>
+        </StackPanel>
+
+        <Grid Grid.Row="1" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="分享口令（用于 AES-256-GCM 加密保护）" Style="{StaticResource FieldLabel}"/>
+                <PasswordBox x:Name="PwdPassphrase" KeyDown="OnPassphraseKeyDown"/>
+            </StackPanel>
+            <Button x:Name="BtnAction" Grid.Column="2" VerticalAlignment="Bottom" MinWidth="112"
+                    Style="{StaticResource PrimaryButton}" Click="OnActionClick"/>
+        </Grid>
+
+        <Grid Grid.Row="2" Margin="0,0,0,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <TextBlock x:Name="TxtCodeLabel" Style="{StaticResource FieldLabel}" Text="单串加密连接码（frdp://v1....）"/>
+            <TextBox x:Name="TxtCode" Grid.Row="1" TextWrapping="Wrap" AcceptsReturn="False"
+                     VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"
+                     VerticalContentAlignment="Top" Padding="10"/>
+            <TextBlock x:Name="TxtStatus" Grid.Row="2" Foreground="{StaticResource WarningText}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+        </Grid>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="BtnCopy" Content="复制连接码" Style="{StaticResource PrimaryButton}" Margin="0,0,10,0"
+                    Visibility="Collapsed" Click="OnCopyClick"/>
+            <Button Content="关闭" Style="{StaticResource SecondaryButton}" Width="88" Click="OnCloseClick"/>
+        </StackPanel>
+    </Grid>
+</Window>

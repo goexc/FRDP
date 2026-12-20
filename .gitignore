@@ -1,0 +1,43 @@
+# Secrets & local runtime state (NEVER commit)
+*.pem
+*.ppk
+*.key
+*.p12
+*.pfx
+*.dat
+.env
+.env.*
+.local/
+frps.toml
+frpc.toml
+frpc-host.toml
+frpc-visitor.toml
+*.local.toml
+*.rdp
+
+# Build outputs & binaries
+dist/
+out/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.nupkg
+clients/windows/**/bin/
+clients/windows/**/obj/
+clients/windows/.vs/
+assets/frps/frps-*
+assets/frps/manifest.json
+
+# Go
+*.test
+coverage.out
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+.idea/
+.vscode/
