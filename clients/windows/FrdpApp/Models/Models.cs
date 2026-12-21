@@ -157,12 +157,18 @@ public sealed class AppPreferences
 
     [JsonPropertyName("redirectPrinters")]
     public bool RedirectPrinters { get; set; } = true;
+
+    [JsonPropertyName("notifyRemoteControlOnUnlock")]
+    public bool NotifyRemoteControlOnUnlock { get; set; } = true;
+
+    [JsonPropertyName("lastSeenRemoteRecordId")]
+    public string LastSeenRemoteRecordId { get; set; } = string.Empty;
 }
 
 public sealed class AppStoreData
 {
     [JsonPropertyName("version")]
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     [JsonPropertyName("relays")]
     public List<RelayServerInfo> Relays { get; set; } = [];
@@ -380,6 +386,9 @@ public sealed class WindowsHostStatus
     [JsonPropertyName("serviceRunning")]
     public bool ServiceRunning { get; set; }
 
+    [JsonPropertyName("legalNoticeEnabled")]
+    public bool LegalNoticeEnabled { get; set; }
+
     [JsonPropertyName("tunProxyDetected")]
     public bool TunProxyDetected { get; set; }
 
@@ -391,6 +400,99 @@ public sealed class WindowsHostStatus
 
     [JsonPropertyName("localIps")]
     public List<string> LocalIps { get; set; } = [];
+
+    [JsonPropertyName("remoteActivity")]
+    public RemoteActivitySnapshot? RemoteActivity { get; set; }
+}
+
+public sealed class ActiveRemoteSession
+{
+    [JsonPropertyName("sessionId")]
+    public uint SessionId { get; set; }
+
+    [JsonPropertyName("clientName")]
+    public string ClientName { get; set; } = string.Empty;
+
+    [JsonPropertyName("userName")]
+    public string UserName { get; set; } = string.Empty;
+
+    [JsonPropertyName("clientAddr")]
+    public string ClientAddr { get; set; } = string.Empty;
+
+    [JsonPropertyName("accessChannel")]
+    public string AccessChannel { get; set; } = string.Empty;
+
+    [JsonPropertyName("peerAddr")]
+    public string PeerAddr { get; set; } = string.Empty;
+
+    [JsonPropertyName("connectedAt")]
+    public string ConnectedAt { get; set; } = string.Empty;
+
+    [JsonPropertyName("viaFrdp")]
+    public bool ViaFrdp { get; set; }
+}
+
+public sealed class RemoteSessionRecord
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("sessionId")]
+    public uint SessionId { get; set; }
+
+    [JsonPropertyName("clientName")]
+    public string ClientName { get; set; } = string.Empty;
+
+    [JsonPropertyName("userName")]
+    public string UserName { get; set; } = string.Empty;
+
+    [JsonPropertyName("clientAddr")]
+    public string ClientAddr { get; set; } = string.Empty;
+
+    [JsonPropertyName("accessChannel")]
+    public string AccessChannel { get; set; } = string.Empty;
+
+    [JsonPropertyName("peerAddr")]
+    public string PeerAddr { get; set; } = string.Empty;
+
+    [JsonPropertyName("connectedAt")]
+    public string ConnectedAt { get; set; } = string.Empty;
+
+    [JsonPropertyName("disconnectedAt")]
+    public string DisconnectedAt { get; set; } = string.Empty;
+
+    [JsonPropertyName("durationSec")]
+    public long DurationSec { get; set; }
+
+    [JsonPropertyName("endReason")]
+    public string EndReason { get; set; } = string.Empty;
+
+    [JsonPropertyName("viaFrdp")]
+    public bool ViaFrdp { get; set; }
+}
+
+public sealed class RemoteActivitySnapshot
+{
+    [JsonPropertyName("version")]
+    public int Version { get; set; } = 1;
+
+    [JsonPropertyName("updatedAt")]
+    public string UpdatedAt { get; set; } = string.Empty;
+
+    [JsonPropertyName("serviceRunning")]
+    public bool ServiceRunning { get; set; }
+
+    [JsonPropertyName("legalNoticeEnabled")]
+    public bool LegalNoticeEnabled { get; set; }
+
+    [JsonPropertyName("legalNoticeActive")]
+    public bool LegalNoticeActive { get; set; }
+
+    [JsonPropertyName("activeSessions")]
+    public List<ActiveRemoteSession> ActiveSessions { get; set; } = [];
+
+    [JsonPropertyName("recentSessions")]
+    public List<RemoteSessionRecord> RecentSessions { get; set; } = [];
 }
 
 public sealed class ShareEncodeResponse

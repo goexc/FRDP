@@ -80,6 +80,14 @@ public sealed class ProfileStore
             dirty = true;
         }
 
+        if (data.Version < 3)
+        {
+            data.Preferences.NotifyRemoteControlOnUnlock = true;
+            data.Preferences.LastSeenRemoteRecordId ??= string.Empty;
+            data.Version = 3;
+            dirty = true;
+        }
+
         if (dirty)
         {
             try
