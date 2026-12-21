@@ -78,14 +78,26 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _autoDisconnectCts;
 
     private Forms.NotifyIcon? _trayIcon;
+    private Forms.ToolStripMenuItem? _trayRemoteStatusItem;
     private Forms.ToolStripMenuItem? _trayDisconnectItem;
     private Forms.ToolStripMenuItem? _trayCancelUpgradeItem;
     private Icon? _trayAppIcon;
+    private Icon? _trayRemoteAlertIcon;
+    private bool _trayShowingRemoteAlert;
     private Font? _trayBoldFont;
     private bool _forceExit;
     private bool _trayHintShown;
     private bool _loadingSettings = true;
     private string _lastTrayBaseTip = "FRDP · 主动连接：未连接";
+
+    // Host remote-control awareness & LegalNotice state
+    private RemoteActivityMonitor? _remoteMonitor;
+    private RemoteActivityState _remoteState = new();
+    private bool _hostServiceInstalled;
+    private bool _hostServiceRunning;
+    private bool _syncingLegalNoticeUi;
+    private bool _lastLoggedControlledState;
+    private string _lastLoggedControlledKey = string.Empty;
 
     // Offline ZIP self-upgrade state
     private string _currentEngineVersion = "1.0.0";
@@ -142,11 +154,25 @@ public partial class MainWindow : Window
         }
         catch { }
         appIcon ??= SystemIcons.Application;
+        try
+        {
+            _trayRemoteAlertIcon = TrayIconFactory.CreateRemoteControlledTrayIcon();
+        }
+        catch { }
 
         var menu = new Forms.ContextMenuStrip();
+        _trayRemoteStatusItem = new Forms.ToolStripMenuItem("当前正被远程控制") { Visible = false };
+        _trayRemoteStatusItem.ForeColor = System.Drawing.Color.FromArgb(220, 38, 38);
+        _trayRemoteStatusItem.Click += (_, _) => RunOnUi(() =>
+        {
+            RestoreFromTray();
+            NavigateToRemoteActivityCard();
+        });
+
         var openItem = new Forms.ToolStripMenuItem("打开 FRDP 主界面");
         _trayBoldFont = new Font(openItem.Font, System.Drawing.FontStyle.Bold);
         openItem.Font = _trayBoldFont;
+        _trayRemoteStatusItem.Font = _trayBoldFont;
         openItem.Click += (_, _) => RunOnUi(RestoreFromTray);
 
         _trayDisconnectItem = new Forms.ToolStripMenuItem("断开当前隧道") { Enabled = false };
@@ -173,6 +199,7 @@ public partial class MainWindow : Window
             Close();
         });
 
+        menu.Items.Add(_trayRemoteStatusItem);
         menu.Items.Add(openItem);
         menu.Items.Add(_trayDisconnectItem);
         menu.Items.Add(_trayCancelUpgradeItem);
@@ -216,8 +243,10 @@ public partial class MainWindow : Window
         UpdateAdminIndicator();
         LoadPersistedData();
         LoadSettingsUi();
+        StartRemoteActivityMonitor();
         await CheckEngineVersionAsync();
         await RefreshLocalHostStatusAsync();
+        CheckAndNotifyAwayRemoteSessions(_remoteState, wasJustTakenOver: false, takenOverSession: null);
         CheckPostUpgradeStatus();
         await ResumePendingUpgradeFromArgsAsync();
     }
@@ -245,6 +274,8 @@ public partial class MainWindow : Window
         _prewarmCts?.Cancel();
         CancelAutoDisconnectTimer();
         StopUpgradeTimer();
+        _remoteMonitor?.Dispose();
+        _remoteMonitor = null;
         if (!_upgradeExecuting && _stagedUpgrade is not null)
         {
             SelfUpdateService.CleanupStagingDir(_stagedUpgrade.StagingDir);
@@ -260,6 +291,8 @@ public partial class MainWindow : Window
         }
         _trayBoldFont?.Dispose();
         _trayBoldFont = null;
+        _trayRemoteAlertIcon?.Dispose();
+        _trayRemoteAlertIcon = null;
         _trayAppIcon?.Dispose();
         _trayAppIcon = null;
     }
@@ -1051,10 +1084,7 @@ public partial class MainWindow : Window
                 ? $"FRDP · {statusText}"
                 : $"FRDP · {statusText} → {targetHostName}";
             _lastTrayBaseTip = tip;
-            if (!_upgradeCountdownActive)
-            {
-                _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-            }
+            RefreshTrayAppearance();
         }
         if (_trayDisconnectItem is not null)
         {
@@ -1066,6 +1096,475 @@ public partial class MainWindow : Window
     {
         TxtSidebarHostSvc.Text = statusText;
         DotSidebarHostSvc.Fill = dotBrush;
+    }
+
+    // ========================== REMOTE CONTROL AWARENESS & TRAY ICON ==========================
+
+    private void StartRemoteActivityMonitor()
+    {
+        if (_remoteMonitor is not null) return;
+        _remoteMonitor = new RemoteActivityMonitor(Dispatcher);
+        _remoteMonitor.StateChanged += state => RunOnUi(() => ApplyRemoteActivityState(state));
+        _remoteMonitor.LocalConsoleReturned += args => RunOnUi(() =>
+        {
+            ApplyRemoteActivityState(args.LatestState);
+            CheckAndNotifyAwayRemoteSessions(args.LatestState, args.WasJustTakenOver, args.TakenOverSession);
+        });
+        _remoteMonitor.Start(this);
+    }
+
+    private void ApplyRemoteActivityState(RemoteActivityState state)
+    {
+        _remoteState = state;
+        bool isControlled = state.IsBeingControlled;
+        var primary = state.PrimaryActiveSession;
+
+        // 1. Log transitions cleanly
+        if (isControlled && primary is not null)
+        {
+            string key = $"{primary.SessionId}|{primary.ClientName}|{primary.AccessChannel}|{primary.PeerAddr}";
+            if (!_lastLoggedControlledState || !string.Equals(key, _lastLoggedControlledKey, StringComparison.Ordinal))
+            {
+                _lastLoggedControlledState = true;
+                _lastLoggedControlledKey = key;
+                string ch = RemoteActivityMonitor.FormatAccessChannel(primary.AccessChannel);
+                string peerPart = string.IsNullOrWhiteSpace(primary.PeerAddr) ? "" : $" ({primary.PeerAddr})";
+                AppendLog("warn", $"[被控提醒] 当前主机正被「{primary.ClientName}」（账号：{primary.UserName}，方式：{ch}{peerPart}）远程控制。");
+            }
+        }
+        else if (_lastLoggedControlledState)
+        {
+            _lastLoggedControlledState = false;
+            _lastLoggedControlledKey = string.Empty;
+            AppendLog("info", "[被控提醒] 远程控制会话已结束，当前主机已恢复空闲待命状态。");
+        }
+
+        // 2. Sidebar status indicator
+        UpdateSidebarHostControlUi();
+
+        // 3. Top global alert banner
+        if (isControlled && primary is not null)
+        {
+            string extraCount = state.ActiveSessions.Count > 1 ? $"（共 {state.ActiveSessions.Count} 个远程会话）" : string.Empty;
+            TxtBannerBeingControlledTitle.Text = $"当前主机正被「{primary.ClientName}」远程控制{extraCount}";
+            TxtBannerBeingControlledDetail.Text = FormatActiveSessionMeta(primary);
+            BannerBeingControlled.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            BannerBeingControlled.Visibility = Visibility.Collapsed;
+        }
+
+        // 4. Remote Activity card inside PageSetup
+        if (isControlled && primary is not null)
+        {
+            TxtPillRemoteControlState.Text = "正被远控";
+            PillRemoteControlState.Background = (Brush)FindResource("DangerBg");
+            TxtPillRemoteControlState.Foreground = (Brush)FindResource("DangerText");
+
+            string extraCount = state.ActiveSessions.Count > 1 ? $"（共 {state.ActiveSessions.Count} 个活动远程会话）" : string.Empty;
+            TxtRemoteActiveTitle.Text = $"正被「{primary.ClientName}」远程控制{extraCount}";
+            TxtRemoteActiveMeta.Text = FormatActiveSessionMeta(primary);
+            PanelRemoteControlActive.Visibility = Visibility.Visible;
+            PanelRemoteControlIdle.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            TxtPillRemoteControlState.Text = "空闲待命";
+            PillRemoteControlState.Background = (Brush)FindResource("NeutralPillBg");
+            TxtPillRemoteControlState.Foreground = (Brush)FindResource("TextSecondary");
+
+            PanelRemoteControlActive.Visibility = Visibility.Collapsed;
+            PanelRemoteControlIdle.Visibility = Visibility.Visible;
+        }
+
+        // 5. LegalNotice state pill & checkbox sync (only overwrite checkbox when snapshot comes from host service)
+        if (state.ServiceSnapshotAvailable)
+        {
+            SyncLegalNoticeCheckboxUi(state.LegalNoticeEnabled, state.LegalNoticeActive);
+        }
+        else
+        {
+            UpdateLegalNoticePill(ChkLegalNoticeOnRemote.IsChecked == true, state.LegalNoticeActive);
+        }
+
+        // 6. Recent remote sessions audit list
+        RenderRecentRemoteSessions(state.RecentSessions);
+
+        // 7. System Tray icon & tooltip (explicitly ONLY switches NotifyIcon, never Window.Icon or TaskbarItemInfo)
+        RefreshTrayAppearance();
+    }
+
+    private void UpdateSidebarHostControlUi()
+    {
+        if (_remoteState.IsBeingControlled && _remoteState.PrimaryActiveSession is { } primary)
+        {
+            SetSidebarHostSvc("被动连接：正被远控", DotDanger);
+            TxtSidebarHostSvc.Foreground = (Brush)FindResource("DangerText");
+            string shortChan = primary.AccessChannel switch
+            {
+                "frdp_p2p" => "P2P",
+                "frdp_relay" => "中转",
+                "frdp_tunnel" => "FRDP",
+                "direct_rdp" => "直连 RDP",
+                _ => "RDP"
+            };
+            TxtSidebarRemoteClient.Text = $"← {primary.ClientName} · {shortChan}";
+            TxtSidebarRemoteClient.ToolTip = $"当前正被「{primary.ClientName}」远程控制\n{FormatActiveSessionMeta(primary)}";
+            TxtSidebarRemoteClient.Visibility = Visibility.Visible;
+            return;
+        }
+
+        TxtSidebarHostSvc.Foreground = (Brush)FindResource("TextSecondary");
+        TxtSidebarRemoteClient.Visibility = Visibility.Collapsed;
+        TxtSidebarRemoteClient.Text = string.Empty;
+        TxtSidebarRemoteClient.ToolTip = null;
+
+        if (_hostServiceRunning || _remoteState.ServiceRunning)
+        {
+            SetSidebarHostSvc("被动连接：已开启", DotSuccess);
+        }
+        else if (_hostServiceInstalled)
+        {
+            SetSidebarHostSvc("被动连接：已停止", DotWarning);
+        }
+        else
+        {
+            SetSidebarHostSvc("被动连接：未开启", DotNeutral);
+        }
+    }
+
+    private void RefreshTrayAppearance()
+    {
+        if (_trayIcon is null) return;
+
+        bool isControlled = _remoteState.IsBeingControlled;
+        var primary = _remoteState.PrimaryActiveSession;
+
+        if (isControlled != _trayShowingRemoteAlert)
+        {
+            _trayShowingRemoteAlert = isControlled;
+            Icon? targetIcon = isControlled
+                ? (_trayRemoteAlertIcon ?? _trayAppIcon)
+                : _trayAppIcon;
+            if (targetIcon is not null)
+            {
+                _trayIcon.Icon = targetIcon;
+            }
+        }
+
+        if (_trayRemoteStatusItem is not null)
+        {
+            if (isControlled && primary is not null)
+            {
+                string ch = RemoteActivityMonitor.FormatAccessChannel(primary.AccessChannel);
+                _trayRemoteStatusItem.Text = $"正被 {primary.ClientName} 远程控制 ({ch})";
+                _trayRemoteStatusItem.Visible = true;
+            }
+            else
+            {
+                _trayRemoteStatusItem.Visible = false;
+            }
+        }
+
+        string tip;
+        if (_upgradeCountdownActive)
+        {
+            string clock = FormatCountdown(_upgradeRemaining);
+            string baseUpgrade = _upgradeCountdownPaused ? $"升级已暂停 {clock}" : $"升级倒计时 {clock}";
+            tip = isControlled && primary is not null
+                ? $"FRDP · 被控:{primary.ClientName} · {baseUpgrade}"
+                : $"FRDP · {baseUpgrade}";
+        }
+        else if (isControlled && primary is not null)
+        {
+            tip = _engine.IsVisitorRunning && _connectingHost is not null
+                ? $"FRDP · 正被 {primary.ClientName} 远控 | 连向 {_connectingHost.Name}"
+                : $"FRDP · 正被 {primary.ClientName} 远程控制";
+        }
+        else
+        {
+            tip = _lastTrayBaseTip;
+        }
+        _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+    }
+
+    private void SyncLegalNoticeCheckboxUi(bool enabled, bool active)
+    {
+        _syncingLegalNoticeUi = true;
+        try
+        {
+            ChkLegalNoticeOnRemote.IsChecked = enabled;
+        }
+        finally
+        {
+            _syncingLegalNoticeUi = false;
+        }
+        UpdateLegalNoticePill(enabled, active);
+    }
+
+    private void UpdateLegalNoticePill(bool enabled, bool active)
+    {
+        if (active)
+        {
+            TxtPillLegalNoticeState.Text = "拦截生效中";
+            PillLegalNoticeState.Background = (Brush)FindResource("DangerBg");
+            TxtPillLegalNoticeState.Foreground = (Brush)FindResource("DangerText");
+        }
+        else if (enabled)
+        {
+            TxtPillLegalNoticeState.Text = "已开启（远控时自动生效）";
+            PillLegalNoticeState.Background = (Brush)FindResource("SuccessBg");
+            TxtPillLegalNoticeState.Foreground = (Brush)FindResource("SuccessText");
+        }
+        else
+        {
+            TxtPillLegalNoticeState.Text = "未开启";
+            PillLegalNoticeState.Background = (Brush)FindResource("NeutralPillBg");
+            TxtPillLegalNoticeState.Foreground = (Brush)FindResource("TextSecondary");
+        }
+    }
+
+    private void RenderRecentRemoteSessions(List<RemoteSessionRecord> records)
+    {
+        if (records.Count == 0)
+        {
+            TxtRecentRemoteCount.Text = "0 条";
+            TxtRecentRemoteEmpty.Visibility = Visibility.Visible;
+            ScrollRecentRemote.Visibility = Visibility.Collapsed;
+            LstRecentRemoteSessions.ItemsSource = null;
+            return;
+        }
+
+        TxtRecentRemoteCount.Text = $"近 {records.Count} 条";
+        TxtRecentRemoteEmpty.Visibility = Visibility.Collapsed;
+        ScrollRecentRemote.Visibility = Visibility.Visible;
+
+        var items = new List<RemoteSessionDisplayItem>(Math.Min(records.Count, 15));
+        var activeBg = (Brush)FindResource("DangerBg");
+        var activeFg = (Brush)FindResource("DangerText");
+        var takeoverBg = (Brush)FindResource("WarningBg");
+        var takeoverFg = (Brush)FindResource("WarningText");
+        var neutralBg = (Brush)FindResource("NeutralPillBg");
+        var neutralFg = (Brush)FindResource("TextSecondary");
+
+        foreach (var r in records.Take(15))
+        {
+            bool isActive = string.IsNullOrWhiteSpace(r.DisconnectedAt);
+            bool isTakeover = string.Equals(r.EndReason, "local_takeover", StringComparison.OrdinalIgnoreCase);
+
+            string client = string.IsNullOrWhiteSpace(r.ClientName) ? "远端主机" : r.ClientName;
+            string userPart = string.IsNullOrWhiteSpace(r.UserName) ? string.Empty : $" · 账号 {r.UserName}";
+            string channel = RemoteActivityMonitor.FormatAccessChannel(r.AccessChannel);
+            string peerPart = string.IsNullOrWhiteSpace(r.PeerAddr) ? string.Empty : $" · 来源 {r.PeerAddr}";
+            string durPart = isActive ? string.Empty : $" · 持续 {FormatDurationCN(r.DurationSec)}";
+
+            items.Add(new RemoteSessionDisplayItem
+            {
+                PrimaryLine = $"{client}{userPart}",
+                DetailLine = $"{channel}{peerPart}{durPart}",
+                TimeRangeLine = FormatSessionTimeRange(r.ConnectedAt, r.DisconnectedAt),
+                StatusText = RemoteActivityMonitor.FormatEndReason(r.EndReason),
+                StatusBg = isActive ? activeBg : (isTakeover ? takeoverBg : neutralBg),
+                StatusFg = isActive ? activeFg : (isTakeover ? takeoverFg : neutralFg)
+            });
+        }
+        LstRecentRemoteSessions.ItemsSource = items;
+    }
+
+    private void CheckAndNotifyAwayRemoteSessions(RemoteActivityState state, bool wasJustTakenOver, ActiveRemoteSession? takenOverSession)
+    {
+        // Never consume or show local-owner unlock alerts while the current desktop session is itself remote RDP.
+        if (state.IsCurrentSessionRemote) return;
+
+        _data.Preferences ??= new AppPreferences();
+        bool notifyEnabled = _data.Preferences.NotifyRemoteControlOnUnlock;
+
+        var completed = state.RecentSessions
+            .Where(r => !string.IsNullOrWhiteSpace(r.DisconnectedAt) && !string.IsNullOrWhiteSpace(r.Id))
+            .ToList();
+
+        string lastSeenId = _data.Preferences.LastSeenRemoteRecordId ?? string.Empty;
+        var unseen = new List<RemoteSessionRecord>();
+        foreach (var rec in completed)
+        {
+            if (!string.IsNullOrEmpty(lastSeenId) && string.Equals(rec.Id, lastSeenId, StringComparison.Ordinal))
+            {
+                break;
+            }
+            if (string.IsNullOrEmpty(lastSeenId))
+            {
+                // On first run before any record has been acknowledged, only alert sessions ended within the last 12 hours.
+                if (DateTimeOffset.TryParse(rec.DisconnectedAt, out var endedAt) &&
+                    DateTimeOffset.Now - endedAt > TimeSpan.FromHours(12))
+                {
+                    break;
+                }
+            }
+            unseen.Add(rec);
+        }
+
+        if (notifyEnabled && _trayIcon is not null)
+        {
+            if (wasJustTakenOver)
+            {
+                var latestTakeover = unseen.FirstOrDefault(r => string.Equals(r.EndReason, "local_takeover", StringComparison.OrdinalIgnoreCase))
+                    ?? unseen.FirstOrDefault();
+                string who = takenOverSession?.ClientName
+                    ?? latestTakeover?.ClientName
+                    ?? "远端主机";
+                string ch = RemoteActivityMonitor.FormatAccessChannel(takenOverSession?.AccessChannel ?? latestTakeover?.AccessChannel);
+                string body = $"刚才正被「{who}」（{ch}）远程控制，您接管本地桌面后已自动中断远端会话。";
+                _trayIcon.ShowBalloonTip(5500, "已接管本地桌面 · 远控已断开", body, Forms.ToolTipIcon.Warning);
+                AppendLog("warn", $"[本地接管] {body}");
+            }
+            else if (unseen.Count > 0)
+            {
+                var latest = unseen[0];
+                string who = string.IsNullOrWhiteSpace(latest.ClientName) ? "远端主机" : latest.ClientName;
+                string range = FormatSessionTimeRange(latest.ConnectedAt, latest.DisconnectedAt);
+                string ch = RemoteActivityMonitor.FormatAccessChannel(latest.AccessChannel);
+                string title = unseen.Count == 1
+                    ? "离席期间本机曾被远程控制"
+                    : $"离席期间本机曾被远程控制（共 {unseen.Count} 次）";
+                string body = unseen.Count == 1
+                    ? $"「{who}」曾于 {range} 远程控制本机（{ch}）。双击托盘图标可查看记录。"
+                    : $"最近一次来自「{who}」（{range} · {ch}），双击托盘图标可查看完整被控记录。";
+                _trayIcon.ShowBalloonTip(6000, title, body, Forms.ToolTipIcon.Warning);
+                AppendLog("info", $"[离席被控提醒] {title}：{body}");
+            }
+        }
+
+        if (completed.Count > 0 && !string.Equals(lastSeenId, completed[0].Id, StringComparison.Ordinal))
+        {
+            _data.Preferences.LastSeenRemoteRecordId = completed[0].Id;
+            try { _store.Save(_data); } catch { }
+        }
+    }
+
+    private void OnGoRemoteActivityClick(object sender, RoutedEventArgs e)
+    {
+        NavigateToRemoteActivityCard();
+    }
+
+    private void NavigateToRemoteActivityCard()
+    {
+        NavSetup.IsChecked = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            try { CardRemoteActivity.BringIntoView(); } catch { }
+        });
+    }
+
+    private async void OnLegalNoticeToggleChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncingLegalNoticeUi || ChkLegalNoticeOnRemote is null) return;
+
+        bool desired = ChkLegalNoticeOnRemote.IsChecked == true;
+        if (!EngineClient.IsCurrentProcessAdmin())
+        {
+            SyncLegalNoticeCheckboxUi(!desired, _remoteState.LegalNoticeActive);
+            if (MessageBox.Show(this,
+                    "开关 Windows 登录前提示（LegalNoticeText）需要管理员权限。\n是否立即以管理员身份重启 FRDP？",
+                    "需要管理员权限", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes &&
+                EngineClient.RestartElevated())
+            {
+                PrepareForceExit();
+                Close();
+            }
+            return;
+        }
+
+        if (!_hostServiceInstalled && _localHostInfo is null)
+        {
+            SyncLegalNoticeCheckboxUi(false, false);
+            TxtLegalNoticeFeedback.Visibility = Visibility.Visible;
+            TxtLegalNoticeFeedback.Foreground = (Brush)FindResource("WarningText");
+            TxtLegalNoticeFeedback.Text = "请先完成上方第 2 步「一键开启本机远程访问」安装后台服务，再启用登录前提示。";
+            return;
+        }
+
+        ChkLegalNoticeOnRemote.IsEnabled = false;
+        TxtLegalNoticeFeedback.Visibility = Visibility.Visible;
+        TxtLegalNoticeFeedback.Foreground = (Brush)FindResource("TextSecondary");
+        TxtLegalNoticeFeedback.Text = desired
+            ? "正在开启被控期间登录前提示（不断开当前隧道）..."
+            : "正在关闭登录前提示并还原系统原策略...";
+
+        try
+        {
+            var res = await _engine.RunCommandAsync("host-legal-notice", new { enabled = desired });
+            if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
+            {
+                var snap = JsonSerializer.Deserialize<RemoteActivitySnapshot>(el.GetRawText(), JsonOptions);
+                _remoteMonitor?.ApplyExternalSnapshot(snap);
+                SyncLegalNoticeCheckboxUi(desired, snap?.LegalNoticeActive ?? false);
+                TxtLegalNoticeFeedback.Foreground = (Brush)FindResource("SuccessText");
+                TxtLegalNoticeFeedback.Text = res.ResultEvent?.Message ?? (desired ? "已开启登录前提示。" : "已关闭并还原原策略。");
+                AppendLog("info", TxtLegalNoticeFeedback.Text);
+            }
+            else
+            {
+                SyncLegalNoticeCheckboxUi(!desired, _remoteState.LegalNoticeActive);
+                string errMsg = res.ErrorEvent?.Message ?? "更新登录前提示策略失败";
+                TxtLegalNoticeFeedback.Foreground = (Brush)FindResource("DangerText");
+                TxtLegalNoticeFeedback.Text = errMsg;
+                AppendLog("error", errMsg);
+            }
+        }
+        finally
+        {
+            ChkLegalNoticeOnRemote.IsEnabled = true;
+        }
+    }
+
+    private static string FormatActiveSessionMeta(ActiveRemoteSession s)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(s.UserName)) parts.Add($"账号：{s.UserName}");
+        parts.Add($"方式：{RemoteActivityMonitor.FormatAccessChannel(s.AccessChannel)}");
+        if (!string.IsNullOrWhiteSpace(s.PeerAddr)) parts.Add($"来源：{s.PeerAddr}");
+        if (DateTimeOffset.TryParse(s.ConnectedAt, out var dt))
+        {
+            parts.Add($"开始于 {dt.ToLocalTime():HH:mm:ss}");
+        }
+        return string.Join(" · ", parts);
+    }
+
+    private static string FormatSessionTimeRange(string startIso, string endIso)
+    {
+        string start = DateTimeOffset.TryParse(startIso, out var s)
+            ? (s.ToLocalTime().Date == DateTime.Today ? s.ToLocalTime().ToString("HH:mm") : s.ToLocalTime().ToString("MM-dd HH:mm"))
+            : "-";
+        if (string.IsNullOrWhiteSpace(endIso))
+        {
+            return $"{start} 至今";
+        }
+        string end = DateTimeOffset.TryParse(endIso, out var e)
+            ? e.ToLocalTime().ToString("HH:mm")
+            : "-";
+        return $"{start} – {end}";
+    }
+
+    private static string FormatDurationCN(long seconds)
+    {
+        if (seconds < 60) return $"{Math.Max(1, seconds)} 秒";
+        long mins = seconds / 60;
+        long remSec = seconds % 60;
+        if (mins < 60) return remSec > 0 ? $"{mins} 分 {remSec} 秒" : $"{mins} 分钟";
+        long hours = mins / 60;
+        long remMin = mins % 60;
+        return remMin > 0 ? $"{hours} 小时 {remMin} 分" : $"{hours} 小时";
+    }
+
+    private sealed class RemoteSessionDisplayItem
+    {
+        public string PrimaryLine { get; init; } = string.Empty;
+        public string DetailLine { get; init; } = string.Empty;
+        public string TimeRangeLine { get; init; } = string.Empty;
+        public string StatusText { get; init; } = string.Empty;
+        public Brush StatusBg { get; init; } = System.Windows.Media.Brushes.Transparent;
+        public Brush StatusFg { get; init; } = System.Windows.Media.Brushes.Black;
     }
 
     // ========================== VIEW 2: THIS PC & DEPLOYMENT ==========================
@@ -1467,17 +1966,16 @@ public partial class MainWindow : Window
         }
         SetPill(PillSvc, TxtPillSvc, st.ServiceRunning ? "后台服务运行中" : "后台服务未启动", st.ServiceRunning);
 
-        if (st.ServiceRunning)
+        _hostServiceInstalled = st.ServiceInstalled;
+        _hostServiceRunning = st.ServiceRunning;
+        SyncLegalNoticeCheckboxUi(st.LegalNoticeEnabled, st.RemoteActivity?.LegalNoticeActive ?? _remoteState.LegalNoticeActive);
+        if (st.RemoteActivity is not null)
         {
-            SetSidebarHostSvc("被动连接：已开启", DotSuccess);
-        }
-        else if (st.ServiceInstalled)
-        {
-            SetSidebarHostSvc("被动连接：已停止", DotWarning);
+            _remoteMonitor?.ApplyExternalSnapshot(st.RemoteActivity);
         }
         else
         {
-            SetSidebarHostSvc("被动连接：未开启", DotNeutral);
+            UpdateSidebarHostControlUi();
         }
 
         if (rdpReady && st.ServiceRunning)
@@ -1621,6 +2119,7 @@ public partial class MainWindow : Window
                 enableH264 = ChkEnableH264.IsChecked == true,
                 enableAvc444 = ChkEnableAvc444.IsChecked == true,
                 installService = ChkInstallSvc.IsChecked == true,
+                legalNoticeEnabled = ChkLegalNoticeOnRemote.IsChecked == true,
                 engineExePath = _engine.EnginePath
             }, ev => RunOnUi(() =>
             {
@@ -1734,6 +2233,7 @@ public partial class MainWindow : Window
             ChkStartMinimized.IsChecked = enabled ? startMin : _data.Preferences.StartMinimizedOnBoot;
             ChkStartMinimized.IsEnabled = enabled;
             ChkMinimizeToTray.IsChecked = _data.Preferences.MinimizeToTrayOnClose;
+            ChkNotifyRemoteOnUnlock.IsChecked = _data.Preferences.NotifyRemoteControlOnUnlock;
             ChkAutoDisconnectOnMstscExit.IsChecked = _data.Preferences.AutoDisconnectOnMstscExit;
             ChkRedirectClipboard.IsChecked = _data.Preferences.RedirectClipboard;
             ChkRedirectPrinters.IsChecked = _data.Preferences.RedirectPrinters;
@@ -1793,10 +2293,12 @@ public partial class MainWindow : Window
 
     private void OnPreferenceChanged(object sender, RoutedEventArgs e)
     {
-        if (_loadingSettings || ChkMinimizeToTray is null || ChkAutoDisconnectOnMstscExit is null ||
-            ChkRedirectClipboard is null || ChkRedirectPrinters is null || TxtSettingsFeedback is null) return;
+        if (_loadingSettings || ChkMinimizeToTray is null || ChkNotifyRemoteOnUnlock is null ||
+            ChkAutoDisconnectOnMstscExit is null || ChkRedirectClipboard is null ||
+            ChkRedirectPrinters is null || TxtSettingsFeedback is null) return;
         _data.Preferences ??= new AppPreferences();
         _data.Preferences.MinimizeToTrayOnClose = ChkMinimizeToTray.IsChecked == true;
+        _data.Preferences.NotifyRemoteControlOnUnlock = ChkNotifyRemoteOnUnlock.IsChecked == true;
         _data.Preferences.AutoDisconnectOnMstscExit = ChkAutoDisconnectOnMstscExit.IsChecked == true;
         _data.Preferences.RedirectClipboard = ChkRedirectClipboard.IsChecked == true;
         _data.Preferences.RedirectPrinters = ChkRedirectPrinters.IsChecked == true;
@@ -1809,7 +2311,13 @@ public partial class MainWindow : Window
 
         TxtSettingsFeedback.Visibility = Visibility.Visible;
         TxtSettingsFeedback.Foreground = (Brush)FindResource("SuccessText");
-        if (ReferenceEquals(sender, ChkAutoDisconnectOnMstscExit))
+        if (ReferenceEquals(sender, ChkNotifyRemoteOnUnlock))
+        {
+            TxtSettingsFeedback.Text = _data.Preferences.NotifyRemoteControlOnUnlock
+                ? "已启用：本地解锁或接管桌面时，将通过系统通知提醒离席期间的被控记录。"
+                : "已关闭：本地解锁时不再弹出离席被控提醒（仍可在「本机与部署」查看记录）。";
+        }
+        else if (ReferenceEquals(sender, ChkAutoDisconnectOnMstscExit))
         {
             TxtSettingsFeedback.Text = _data.Preferences.AutoDisconnectOnMstscExit
                 ? $"已启用：关闭远程桌面窗口后将在 {AutoDisconnectGraceSeconds} 秒内自动断开隧道。"
@@ -2314,10 +2822,7 @@ public partial class MainWindow : Window
         {
             _trayCancelUpgradeItem.Visible = false;
         }
-        if (_trayIcon is not null)
-        {
-            _trayIcon.Text = _lastTrayBaseTip.Length > 63 ? _lastTrayBaseTip[..63] : _lastTrayBaseTip;
-        }
+        RefreshTrayAppearance();
 
         SetUpgradePill($"当前 v{_currentEngineVersion}", "NeutralPillBg", "TextSecondary");
 
@@ -2417,11 +2922,7 @@ public partial class MainWindow : Window
             BtnSidebarUpgradeCountdown.Foreground = (Brush)FindResource("WarningText");
             BtnSidebarUpgradeCountdown.Visibility = Visibility.Visible;
 
-            if (_trayIcon is not null)
-            {
-                string tip = $"FRDP · 升级已暂停 {clock}";
-                _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-            }
+            RefreshTrayAppearance();
         }
         else
         {
@@ -2446,11 +2947,7 @@ public partial class MainWindow : Window
             BtnSidebarUpgradeCountdown.Foreground = (Brush)FindResource("BrandPrimary");
             BtnSidebarUpgradeCountdown.Visibility = Visibility.Visible;
 
-            if (_trayIcon is not null)
-            {
-                string tip = $"FRDP · 升级倒计时 {clock}";
-                _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
-            }
+            RefreshTrayAppearance();
         }
     }
 

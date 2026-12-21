@@ -89,6 +89,8 @@
                                 <TextBlock x:Name="TxtSidebarHostSvc" Grid.Column="1" Text="被动连接：检测中" FontSize="11.5" FontWeight="Medium"
                                            Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
                             </Grid>
+                            <TextBlock x:Name="TxtSidebarRemoteClient" Visibility="Collapsed" FontSize="10.5" FontWeight="Medium"
+                                       Foreground="{StaticResource DangerText}" Margin="13,2,0,0" TextTrimming="CharacterEllipsis"/>
                             <TextBlock x:Name="TxtEngineVersion" Text="引擎就绪" FontSize="10.5" Foreground="{StaticResource TextMuted}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
                             <Button x:Name="BtnSidebarUpgradeCountdown" Content="升级倒计时 05:00" Style="{StaticResource GhostButton}"
                                     HorizontalAlignment="Left" Padding="4,3" FontSize="11.5" Margin="0,4,0,0"
@@ -105,9 +107,43 @@
 
         <!-- Main Workspace -->
         <Grid Grid.Column="1" Margin="28,24,28,24">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Global Live Banner When This PC Is Currently Being Remotely Controlled -->
+            <Border x:Name="BannerBeingControlled" Grid.Row="0" Visibility="Collapsed"
+                    Background="{StaticResource DangerBg}" BorderBrush="{StaticResource DangerBorder}"
+                    BorderThickness="1" CornerRadius="10" Padding="14,10" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Width="30" Height="30" CornerRadius="8" Background="#FEE2E2"
+                            Margin="0,0,11,0" VerticalAlignment="Center">
+                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="15"
+                                   Foreground="{StaticResource DangerText}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock x:Name="TxtBannerBeingControlledTitle" Text="当前主机正被远程控制"
+                                   FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource DangerText}"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TxtBannerBeingControlledDetail" Text=""
+                                   FontSize="11.5" Foreground="#991B1B" Margin="0,2,0,0"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                    <Button Grid.Column="3" Content="查看被控详情" Style="{StaticResource GhostButton}"
+                            Foreground="{StaticResource DangerText}" VerticalAlignment="Center"
+                            Click="OnGoRemoteActivityClick"/>
+                </Grid>
+            </Border>
 
             <!-- ==================== VIEW 1: REMOTE CONNECT (DEFAULT HOME) ==================== -->
-            <Grid x:Name="PageConnect">
+            <Grid x:Name="PageConnect" Grid.Row="1">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -447,7 +483,7 @@
             </Grid>
 
             <!-- ==================== VIEW 2: THIS PC & DEPLOYMENT (2-STEP GUIDED FLOW) ==================== -->
-            <ScrollViewer x:Name="PageSetup" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+            <ScrollViewer x:Name="PageSetup" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                 <StackPanel MaxWidth="760" HorizontalAlignment="Left" Margin="0,0,12,0">
                     <!-- Header -->
                     <Grid Margin="0,0,0,16">
@@ -827,11 +863,119 @@
                             </Border>
                         </StackPanel>
                     </Border>
+
+                    <!-- REMOTE CONTROL AWARENESS, LEGAL NOTICE & RECENT AUDIT CARD -->
+                    <Border x:Name="CardRemoteActivity" Style="{StaticResource CardBorder}">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                    <TextBlock Text="被控状态与安全提醒" Style="{StaticResource CardTitle}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="实时感知当前主机是否正被远程控制，并记录历史远控来源以便安全核查"
+                                               FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Border x:Name="PillRemoteControlState" Grid.Column="2" Background="{StaticResource NeutralPillBg}"
+                                        CornerRadius="12" Padding="11,4" VerticalAlignment="Center">
+                                    <TextBlock x:Name="TxtPillRemoteControlState" Text="空闲待命" FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextSecondary}"/>
+                                </Border>
+                            </Grid>
+
+                            <!-- Live Active Remote Control Box -->
+                            <Border x:Name="PanelRemoteControlActive" Visibility="Collapsed" Background="{StaticResource DangerBg}"
+                                    BorderBrush="{StaticResource DangerBorder}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,12">
+                                <StackPanel>
+                                    <TextBlock x:Name="TxtRemoteActiveTitle" FontSize="13" FontWeight="SemiBold"
+                                               Foreground="{StaticResource DangerText}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="TxtRemoteActiveMeta" FontSize="11.5" Foreground="#991B1B"
+                                               Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Idle Summary -->
+                            <Border x:Name="PanelRemoteControlIdle" Background="{StaticResource BgSurfaceSubtle}"
+                                    BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,12">
+                                <TextBlock x:Name="TxtRemoteControlIdle" FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
+                                           Text="当前无活动远程桌面会话；本机后台服务将在远控接入、断开或本地接管时自动记录，并在本地解锁后提醒离席期间的被控情况。"/>
+                            </Border>
+
+                            <!-- Opt-in LegalNoticeText Interception Toggle -->
+                            <Border Height="1" Background="{StaticResource BorderSubtle}" Margin="0,2,0,12"/>
+                            <Grid Margin="0,0,0,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <CheckBox x:Name="ChkLegalNoticeOnRemote" Grid.Column="0"
+                                          Content="被远控期间启用 Windows 登录前提示（LegalNoticeText）"
+                                          FontWeight="Medium" VerticalAlignment="Center"
+                                          Checked="OnLegalNoticeToggleChanged" Unchecked="OnLegalNoticeToggleChanged"/>
+                                <Border x:Name="PillLegalNoticeState" Grid.Column="2" Background="{StaticResource NeutralPillBg}"
+                                        CornerRadius="10" Padding="9,3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="TxtPillLegalNoticeState" Text="未开启" FontSize="11" FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextSecondary}"/>
+                                </Border>
+                            </Grid>
+                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="22,0,0,4" LineHeight="18"
+                                       Text="开启后，当本机被远控时自动写入系统登录前提示，本地人员点击解锁/登录时先弹窗告知「正被某主机远控，继续登录将中断远端」；远控断开、服务停止或系统重启后自动备份并还原原策略（会打断 Windows Hello 无感解锁，需要管理员权限）。"/>
+                            <TextBlock x:Name="TxtLegalNoticeFeedback" Visibility="Collapsed" FontSize="11.5" Margin="22,4,0,4" TextWrapping="Wrap"/>
+
+                            <!-- Recent Remote Sessions Audit List -->
+                            <Border Height="1" Background="{StaticResource BorderSubtle}" Margin="0,10,0,12"/>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="最近被控记录" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                                <TextBlock x:Name="TxtRecentRemoteCount" Grid.Column="1" Text="0 条" FontSize="11.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                            </Grid>
+                            <TextBlock x:Name="TxtRecentRemoteEmpty" FontSize="12" Foreground="{StaticResource TextMuted}"
+                                       Text="暂无被控记录（开启本机后台服务后会自动记录每次远控接入与断开）。"/>
+                            <ScrollViewer x:Name="ScrollRecentRemote" Visibility="Collapsed" MaxHeight="220" VerticalScrollBarVisibility="Auto">
+                                <ItemsControl x:Name="LstRecentRemoteSessions">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
+                                                    BorderThickness="1" CornerRadius="7" Padding="11,8" Margin="0,0,0,6">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="10"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding PrimaryLine}" FontSize="12.5" FontWeight="SemiBold"
+                                                                   Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="{Binding DetailLine}" FontSize="11" Foreground="{StaticResource TextSecondary}"
+                                                                   Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding TimeRangeLine}" FontFamily="Consolas" FontSize="11"
+                                                                   Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Right"/>
+                                                        <Border Background="{Binding StatusBg}" CornerRadius="8" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Right">
+                                                            <TextBlock Text="{Binding StatusText}" FontSize="10.5" FontWeight="SemiBold"
+                                                                       Foreground="{Binding StatusFg}"/>
+                                                        </Border>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
             </ScrollViewer>
 
             <!-- ==================== VIEW 3: SETTINGS ==================== -->
-            <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+            <ScrollViewer x:Name="PageSettings" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                 <StackPanel MaxWidth="760" HorizontalAlignment="Left" Margin="0,0,12,0">
                     <StackPanel Margin="0,0,0,18">
                         <TextBlock Text="设置" Style="{StaticResource PageTitle}"/>
@@ -868,6 +1012,10 @@
 
                             <CheckBox x:Name="ChkMinimizeToTray" Content="点击窗口关闭按钮 (×) 时最小化到托盘继续运行（推荐，防止误断远程隧道）"
                                       IsChecked="True" Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
+
+                            <CheckBox x:Name="ChkNotifyRemoteOnUnlock" Content="本地解锁或接管桌面时，通过系统通知提醒离席期间的被控记录（推荐）"
+                                      IsChecked="True" Margin="0,4,0,4"
+                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
 
                             <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
                                     BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,12,0,0">
@@ -1085,7 +1233,7 @@
             </ScrollViewer>
 
             <!-- ==================== VIEW 4: LOGS (QUIET DIAGNOSTIC VIEW) ==================== -->
-            <Grid x:Name="PageLogs" Visibility="Collapsed">
+            <Grid x:Name="PageLogs" Grid.Row="1" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
