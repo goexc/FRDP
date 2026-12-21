@@ -118,3 +118,20 @@ func TestLoopbackBindHelpers(t *testing.T) {
 		t.Fatalf("expected preferred port %d, got %d (err=%v)", freePort, resolved, err)
 	}
 }
+
+func TestLogHookJoinConnAndNilEmitter(t *testing.T) {
+	hook := NewLogHook(nil, "127.0.0.1:3389")
+	var gotP2P, gotJoin string
+	hook.SetOnP2P(func(remoteAddr string) { gotP2P = remoteAddr })
+	hook.SetOnJoinConn(func(workRemoteAddr string) { gotJoin = workRemoteAddr })
+
+	hook.ProcessLine("2026-12-21 08:20:01.000 [I] [proxy/xtcp.go:118] establishing nat hole connection successful, sid [s9], remoteAddr [203.0.113.9:51234]")
+	hook.ProcessLine("2026-12-21 08:20:02.000 [D] [proxy/proxy.go:239] join connections, localConn(l[127.0.0.1:54321] r[127.0.0.1:3389]) workConn(l[192.168.1.2:40000] r[203.0.113.9:51234])")
+
+	if gotP2P != "203.0.113.9:51234" {
+		t.Fatalf("expected onP2P=203.0.113.9:51234, got %q", gotP2P)
+	}
+	if gotJoin != "203.0.113.9:51234" {
+		t.Fatalf("expected onJoinConn=203.0.113.9:51234, got %q", gotJoin)
+	}
+}

@@ -22,21 +22,23 @@ var (
 	reLoginOK    = regexp.MustCompile(`login to server success`)
 	reMakeHoleEr = regexp.MustCompile(`(?:make hole error|nathole precheck error|nathole prepare error|nathole exchange info error):\s*(.+)$`)
 	reLoginErr   = regexp.MustCompile(`connect to server error:\s*(.+)$`)
+	reJoinConn   = regexp.MustCompile(`join connections, localConn\(l\[[^\]]+\] r\[[^\]]+\]\) workConn\(l\[[^\]]+\] r\[([^\]]+)\]\)`)
 )
 
 // LogHook implements io.Writer to intercept FRP v0.72.0 internal logs and emit
 // structured state transitions for the native desktop UI.
 type LogHook struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	emitter   *schema.EventEmitter
-	localAddr string
-	natType   string
-	mode      string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
-	remote    string
-	onReady   func()
-	readyOnce sync.Once
-	onP2P     func(remoteAddr string)
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	emitter    *schema.EventEmitter
+	localAddr  string
+	natType    string
+	mode       string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
+	remote     string
+	onReady    func()
+	readyOnce  sync.Once
+	onP2P      func(remoteAddr string)
+	onJoinConn func(workRemoteAddr string)
 }
 
 func NewLogHook(emitter *schema.EventEmitter, localAddr string) *LogHook {
@@ -57,6 +59,24 @@ func (h *LogHook) SetOnP2P(fn func(remoteAddr string)) {
 	h.mu.Lock()
 	h.onP2P = fn
 	h.mu.Unlock()
+}
+
+func (h *LogHook) SetOnJoinConn(fn func(workRemoteAddr string)) {
+	h.mu.Lock()
+	h.onJoinConn = fn
+	h.mu.Unlock()
+}
+
+func (h *LogHook) emitLog(level, msg string) {
+	if h.emitter != nil {
+		h.emitter.Log(level, msg)
+	}
+}
+
+func (h *LogHook) emitState(state, localAddr, remoteAddr, natType, msg string) {
+	if h.emitter != nil {
+		h.emitter.State(state, localAddr, remoteAddr, natType, msg)
+	}
 }
 
 // Install redirects FRP's package-global logger into this LogHook at debug level.
@@ -96,7 +116,18 @@ func (h *LogHook) Write(p []byte) (int, error) {
 // ProcessLine parses a single FRP log line and emits structured state/log events.
 func (h *LogHook) ProcessLine(line string) {
 	level := detectLevel(line)
-	h.emitter.Log(level, line)
+	h.emitLog(level, line)
+
+	if m := reJoinConn.FindStringSubmatch(line); len(m) >= 2 {
+		workRemote := strings.TrimSpace(m[1])
+		h.mu.Lock()
+		onJoin := h.onJoinConn
+		h.mu.Unlock()
+		if onJoin != nil && workRemote != "" {
+			onJoin(workRemote)
+		}
+		return
+	}
 
 	if reLoginOK.MatchString(line) {
 		h.mu.Lock()
@@ -109,7 +140,7 @@ func (h *LogHook) ProcessLine(line string) {
 		remote := h.remote
 		onReady := h.onReady
 		h.mu.Unlock()
-		h.emitter.State(mode, local, remote, nat, "已登录公网中转服务器，隧道准备就绪")
+		h.emitState(mode, local, remote, nat, "已登录公网中转服务器，隧道准备就绪")
 		if onReady != nil {
 			h.readyOnce.Do(onReady)
 		}
@@ -124,7 +155,7 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		remote := h.remote
 		h.mu.Unlock()
-		h.emitter.State(mode, local, remote, nat, "本机 NAT 类型探测完成: "+nat)
+		h.emitState(mode, local, remote, nat, "本机 NAT 类型探测完成: "+nat)
 		return
 	}
 
@@ -137,7 +168,7 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		onP2P := h.onP2P
 		h.mu.Unlock()
-		h.emitter.State("p2p_xtcp", local, remoteAddr, nat, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
+		h.emitState("p2p_xtcp", local, remoteAddr, nat, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
 		if onP2P != nil {
 			onP2P(remoteAddr)
 		}
@@ -150,7 +181,7 @@ func (h *LogHook) ProcessLine(line string) {
 		nat := h.natType
 		local := h.localAddr
 		h.mu.Unlock()
-		h.emitter.State("relay_stcp", local, "", nat, "xtcp 打洞超时，已自动回退到加密中转 (stcp): "+m[1])
+		h.emitState("relay_stcp", local, "", nat, "xtcp 打洞超时，已自动回退到加密中转 (stcp): "+m[1])
 		return
 	}
 
@@ -160,7 +191,7 @@ func (h *LogHook) ProcessLine(line string) {
 		nat := h.natType
 		local := h.localAddr
 		h.mu.Unlock()
-		h.emitter.State("relay_stcp", local, "", nat, "当前会话正在通过公网加密中转 (stcp) 传输")
+		h.emitState("relay_stcp", local, "", nat, "当前会话正在通过公网加密中转 (stcp) 传输")
 		return
 	}
 
@@ -174,7 +205,7 @@ func (h *LogHook) ProcessLine(line string) {
 		remote := h.remote
 		nat := h.natType
 		h.mu.Unlock()
-		h.emitter.State(mode, local, remote, nat, "被控代理已上线: "+m[1])
+		h.emitState(mode, local, remote, nat, "被控代理已上线: "+m[1])
 		return
 	}
 
@@ -189,7 +220,7 @@ func (h *LogHook) ProcessLine(line string) {
 		nat := h.natType
 		onReady := h.onReady
 		h.mu.Unlock()
-		h.emitter.State(mode, local, remote, nat, "本地访客入口已监听: "+local+" ("+m[1]+")")
+		h.emitState(mode, local, remote, nat, "本地访客入口已监听: "+local+" ("+m[1]+")")
 		if onReady != nil {
 			h.readyOnce.Do(onReady)
 		}
@@ -197,7 +228,7 @@ func (h *LogHook) ProcessLine(line string) {
 	}
 
 	if m := reMakeHoleEr.FindStringSubmatch(line); len(m) >= 2 {
-		h.emitter.Log("warn", "P2P 打洞尝试未成功，将在连接时自动回退 stcp: "+strings.TrimSpace(m[1]))
+		h.emitLog("warn", "P2P 打洞尝试未成功，将在连接时自动回退 stcp: "+strings.TrimSpace(m[1]))
 		return
 	}
 
@@ -206,7 +237,7 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		nat := h.natType
 		h.mu.Unlock()
-		h.emitter.State("connecting", local, "", nat, "连接中转服务器重试中: "+strings.TrimSpace(m[1]))
+		h.emitState("connecting", local, "", nat, "连接中转服务器重试中: "+strings.TrimSpace(m[1]))
 	}
 }
 

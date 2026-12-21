@@ -3,8 +3,11 @@ package tunnel
 import (
 	"context"
 	"fmt"
+	"net"
 	"runtime/debug"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/fatedier/frp/client"
 	"github.com/fatedier/frp/pkg/config"
@@ -12,10 +15,17 @@ import (
 	"github.com/fatedier/frp/pkg/config/types"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/config/v1/validation"
+	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/policy/security"
 
 	"github.com/frdp/core/internal/schema"
 )
+
+// HostRuntimeHooks receives lightweight non-sensitive inbound connection telemetry from the host tunnel.
+type HostRuntimeHooks struct {
+	// OnInboundConn is called when an inbound P2P ("frdp_p2p") or relay ("frdp_relay") connection is observed.
+	OnInboundConn func(channel, peerAddr string)
+}
 
 func boolPtr(v bool) *bool { return &v }
 
@@ -123,6 +133,11 @@ func BuildHostFRPConfigs(cfg schema.LocalHostServiceConfig) (*v1.ClientCommonCon
 
 // RunHost runs the embedded FRP host client until ctx is canceled.
 func RunHost(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *schema.EventEmitter) error {
+	return RunHostWithHooks(ctx, cfg, emitter, HostRuntimeHooks{})
+}
+
+// RunHostWithHooks runs the embedded FRP host client and optionally reports inbound P2P/relay peer telemetry.
+func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *schema.EventEmitter, hooks HostRuntimeHooks) error {
 	debug.SetMemoryLimit(64 * 1024 * 1024)
 
 	common, proxies, err := BuildHostFRPConfigs(cfg)
@@ -130,12 +145,50 @@ func RunHost(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *sc
 		return err
 	}
 
-	if emitter != nil {
-		emitter.AddSecret(cfg.AuthToken)
-		emitter.AddSecret(cfg.SecretKey)
-		hook := NewLogHook(emitter, fmt.Sprintf("127.0.0.1:%d", cfg.LocalRDPPort))
+	rdpPort := cfg.LocalRDPPort
+	if rdpPort <= 0 {
+		rdpPort = schema.DefaultRDPPort
+	}
+	localTarget := fmt.Sprintf("127.0.0.1:%d", rdpPort)
+
+	var (
+		relayMu      sync.RWMutex
+		relayRemotes = map[string]struct{}{}
+	)
+	relayConfigured := net.JoinHostPort(strings.TrimSpace(cfg.RelayAddr), strconv.Itoa(cfg.RelayPort))
+
+	isKnownRelayRemote := func(addr string) bool {
+		if strings.EqualFold(strings.TrimSpace(addr), relayConfigured) {
+			return true
+		}
+		relayMu.RLock()
+		_, ok := relayRemotes[addr]
+		relayMu.RUnlock()
+		return ok
+	}
+
+	if emitter != nil || hooks.OnInboundConn != nil {
+		if emitter != nil {
+			emitter.AddSecret(cfg.AuthToken)
+			emitter.AddSecret(cfg.SecretKey)
+		}
+		hook := NewLogHook(emitter, localTarget)
+		if hooks.OnInboundConn != nil {
+			hook.SetOnP2P(func(remoteAddr string) {
+				hooks.OnInboundConn("frdp_p2p", strings.TrimSpace(remoteAddr))
+			})
+			hook.SetOnJoinConn(func(workRemoteAddr string) {
+				addr := strings.TrimSpace(workRemoteAddr)
+				if addr == "" || isKnownRelayRemote(addr) {
+					return
+				}
+				hooks.OnInboundConn("frdp_p2p", addr)
+			})
+		}
 		hook.Install()
-		emitter.State("connecting", fmt.Sprintf("127.0.0.1:%d", cfg.LocalRDPPort), "", "", "正在连接公网中转服务器并注册被控代理...")
+		if emitter != nil {
+			emitter.State("connecting", localTarget, "", "", "正在连接公网中转服务器并注册被控代理...")
+		}
 	}
 
 	cfgSource := source.NewConfigSource()
@@ -144,10 +197,37 @@ func RunHost(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *sc
 	}
 	aggregator := source.NewAggregator(cfgSource)
 
+	var workConnCb func(*v1.ProxyBaseConfig, net.Conn, *msg.StartWorkConn) bool
+	if hooks.OnInboundConn != nil {
+		workConnCb = func(baseCfg *v1.ProxyBaseConfig, conn net.Conn, m *msg.StartWorkConn) bool {
+			if baseCfg != nil && strings.EqualFold(baseCfg.Type, string(v1.ProxyTypeSTCP)) {
+				if conn != nil && conn.RemoteAddr() != nil {
+					ra := strings.TrimSpace(conn.RemoteAddr().String())
+					if ra != "" {
+						relayMu.Lock()
+						relayRemotes[ra] = struct{}{}
+						relayMu.Unlock()
+					}
+				}
+				peer := ""
+				if m != nil && strings.TrimSpace(m.SrcAddr) != "" {
+					if m.SrcPort > 0 {
+						peer = net.JoinHostPort(strings.TrimSpace(m.SrcAddr), strconv.Itoa(int(m.SrcPort)))
+					} else {
+						peer = strings.TrimSpace(m.SrcAddr)
+					}
+				}
+				hooks.OnInboundConn("frdp_relay", peer)
+			}
+			return true
+		}
+	}
+
 	svr, err := client.NewService(client.ServiceOptions{
 		Common:                 common,
 		ConfigSourceAggregator: aggregator,
 		UnsafeFeatures:         security.NewUnsafeFeatures(nil),
+		HandleWorkConnCb:       workConnCb,
 	})
 	if err != nil {
 		return err
