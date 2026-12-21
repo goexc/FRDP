@@ -10,6 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using FrdpApp.Models;
+using FrdpApp.Native;
 using FrdpApp.Services;
 using Forms = System.Windows.Forms;
 using Brush = System.Windows.Media.Brush;
@@ -42,9 +43,30 @@ public partial class MainWindow : Window
         return b;
     }
 
+    private enum HostConfigIssue
+    {
+        None,
+        ForceGuestNlaConflict,
+        RdpDisabled,
+        ClassicNlaDisabled
+    }
+
+    private enum TrayBalloonAction
+    {
+        None,
+        OpenSetup,
+        OpenRemoteActivity
+    }
+
     private readonly ProfileStore _store = new();
     private readonly EngineClient _engine = new();
+    private readonly HostConfigWatcher _hostConfigWatcher = new();
     private AppStoreData _data = new();
+    private bool _hostConfigMutationInProgress;
+    private bool _hostAlertDialogOpen;
+    private HostConfigIssue _currentHostConfigIssue = HostConfigIssue.None;
+    private HostConfigIssue _lastPromptedHostIssue = HostConfigIssue.None;
+    private TrayBalloonAction _balloonAction = TrayBalloonAction.None;
 
     private readonly ObservableCollection<RelayServerInfo> _relays = [];
     private readonly ObservableCollection<HostConnectionInfo> _hosts = [];
@@ -216,6 +238,20 @@ public partial class MainWindow : Window
             ContextMenuStrip = menu
         };
         _trayIcon.DoubleClick += (_, _) => RunOnUi(RestoreFromTray);
+        _trayIcon.BalloonTipClicked += (_, _) => RunOnUi(() =>
+        {
+            var action = _balloonAction;
+            _balloonAction = TrayBalloonAction.None;
+            RestoreFromTray();
+            if (action == TrayBalloonAction.OpenSetup)
+            {
+                NavSetup.IsChecked = true;
+            }
+            else if (action == TrayBalloonAction.OpenRemoteActivity)
+            {
+                NavigateToRemoteActivityCard();
+            }
+        });
     }
 
     public void RestoreFromTray()
@@ -247,10 +283,17 @@ public partial class MainWindow : Window
         LoadSettingsUi();
         StartRemoteActivityMonitor();
         await CheckEngineVersionAsync();
-        await RefreshLocalHostStatusAsync();
+        await RefreshLocalHostStatusAsync(allowConflictPrompt: !App.PendingAutoFixHostRdp);
+        StartHostConfigWatcher();
         CheckAndNotifyAwayRemoteSessions(_remoteState, wasJustTakenOver: false, takenOverSession: null);
         CheckPostUpgradeStatus();
         await ResumePendingUpgradeFromArgsAsync();
+        if (App.PendingAutoFixHostRdp)
+        {
+            RestoreFromTray();
+            NavSetup.IsChecked = true;
+            await FixHostRdpConfigAsync(showSuccessToast: true);
+        }
     }
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
@@ -264,6 +307,7 @@ public partial class MainWindow : Window
             if (!_trayHintShown && _trayIcon is not null)
             {
                 _trayHintShown = true;
+                _balloonAction = TrayBalloonAction.None;
                 _trayIcon.ShowBalloonTip(
                     2500,
                     "FRDP 已最小化到托盘",
@@ -283,6 +327,7 @@ public partial class MainWindow : Window
             SelfUpdateService.CleanupStagingDir(_stagedUpgrade.StagingDir);
             _stagedUpgrade = null;
         }
+        _hostConfigWatcher.Dispose();
         _engine.Dispose();
         if (_trayIcon is not null)
         {
@@ -1228,7 +1273,18 @@ public partial class MainWindow : Window
 
         if (_hostServiceRunning || _remoteState.ServiceRunning)
         {
-            SetSidebarHostSvc("被动连接：已开启", DotSuccess);
+            if (_currentHostConfigIssue == HostConfigIssue.ForceGuestNlaConflict)
+            {
+                SetSidebarHostSvc("被动连接：配置冲突", DotWarning);
+            }
+            else if (_currentHostConfigIssue == HostConfigIssue.RdpDisabled)
+            {
+                SetSidebarHostSvc("被动连接：RDP 异常", DotWarning);
+            }
+            else
+            {
+                SetSidebarHostSvc("被动连接：已开启", DotSuccess);
+            }
         }
         else if (_hostServiceInstalled)
         {
@@ -1421,6 +1477,7 @@ public partial class MainWindow : Window
                     ?? "远端主机";
                 string ch = RemoteActivityMonitor.FormatAccessChannel(takenOverSession?.AccessChannel ?? latestTakeover?.AccessChannel);
                 string body = $"刚才正被「{who}」（{ch}）远程控制，您接管本地桌面后已自动中断远端会话。";
+                _balloonAction = TrayBalloonAction.OpenRemoteActivity;
                 _trayIcon.ShowBalloonTip(5500, "已接管本地桌面 · 远控已断开", body, Forms.ToolTipIcon.Warning);
                 AppendLog("warn", $"[本地接管] {body}");
             }
@@ -1436,6 +1493,7 @@ public partial class MainWindow : Window
                 string body = unseen.Count == 1
                     ? $"「{who}」曾于 {range} 远程控制本机（{ch}）。双击托盘图标可查看记录。"
                     : $"最近一次来自「{who}」（{range} · {ch}），双击托盘图标可查看完整被控记录。";
+                _balloonAction = TrayBalloonAction.OpenRemoteActivity;
                 _trayIcon.ShowBalloonTip(6000, title, body, Forms.ToolTipIcon.Warning);
                 AppendLog("info", $"[离席被控提醒] {title}：{body}");
             }
@@ -2044,7 +2102,20 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task RefreshLocalHostStatusAsync()
+    private void StartHostConfigWatcher()
+    {
+        _hostConfigWatcher.ConfigChanged += snapshot => RunOnUi(() => _ = OnHostRegistryChangedAsync(snapshot));
+        _hostConfigWatcher.Start();
+    }
+
+    private async Task OnHostRegistryChangedAsync(HostRegistrySnapshot snapshot)
+    {
+        if (_hostConfigMutationInProgress || _upgradeExecuting) return;
+        AppendLog("info", $"检测到系统共享或远程桌面注册表变化（forceguest={snapshot.ForceGuest?.ToString() ?? "未设"}，UserAuthentication={snapshot.UserAuthentication?.ToString() ?? "未设"}，fDenyTSConnections={snapshot.DenyTsConnections?.ToString() ?? "未设"}），正在复核本机被控状态...");
+        await RefreshLocalHostStatusAsync(allowConflictPrompt: true);
+    }
+
+    private async Task RefreshLocalHostStatusAsync(bool allowConflictPrompt = false)
     {
         var res = await _engine.RunCommandAsync("host-status", null);
         if (res.ExitCode != 0 || res.ResultEvent?.Data is null)
@@ -2056,27 +2127,61 @@ public partial class MainWindow : Window
         var st = JsonSerializer.Deserialize<WindowsHostStatus>(res.ResultEvent.Data.Value.GetRawText(), JsonOptions);
         if (st is null) return;
 
-        bool nlaConflict = st.RdpEnabled && st.ForceGuestEnabled && st.NlaEnabled;
+        bool isHostModeActive = st.ServiceInstalled || st.ServiceRunning || st.ConfiguredHost is not null;
+        HostConfigIssue issue = HostConfigIssue.None;
+        if (isHostModeActive && (!st.RdpEnabled || !st.TermServiceRunning))
+        {
+            issue = HostConfigIssue.RdpDisabled;
+        }
+        else if (st.RdpEnabled && st.ForceGuestEnabled && st.NlaEnabled)
+        {
+            issue = HostConfigIssue.ForceGuestNlaConflict;
+        }
+        else if (isHostModeActive && st.RdpEnabled && st.TermServiceRunning && !st.ForceGuestEnabled && !st.NlaEnabled)
+        {
+            issue = HostConfigIssue.ClassicNlaDisabled;
+        }
+
         bool rdpReady = st.RdpEnabled && st.TermServiceRunning && (st.ForceGuestEnabled ? !st.NlaEnabled : st.NlaEnabled);
 
-        if (nlaConflict)
+        if (issue == HostConfigIssue.ForceGuestNlaConflict)
         {
             SetPillWarning(PillRdp, TxtPillRdp, "NLA 与共享冲突");
             BannerForceGuestConflict.Visibility = Visibility.Visible;
-            TxtForceGuestConflict.Text = "检测到本机 LSA 处于「仅来宾」局域网共享模式 (forceguest=1)，与强制 NLA 冲突会导致远程连接报「无法连接到本地安全机构 (0x80090304)」。点击下方按钮将自动关闭 NLA（仍保留 TLS 与 FRP 端到端加密），兼顾局域网免密共享与远程访问。";
+            TxtForceGuestConflict.Text = "检测到本机 LSA 处于「仅来宾」局域网共享模式 (forceguest=1)，与强制 NLA 冲突会导致远程连接报「无法连接到本地安全机构 (0x80090304)」。点击右侧按钮将自动关闭 NLA（仍保留 TLS 与 FRP 端到端加密），兼顾局域网免密共享与远程访问。";
+            BtnFixHostRdpQuick.Content = "立即自动修复";
+        }
+        else if (issue == HostConfigIssue.RdpDisabled)
+        {
+            SetPillWarning(PillRdp, TxtPillRdp, !st.RdpEnabled ? "RDP 已被关闭" : "RDP 服务已停止");
+            BannerForceGuestConflict.Visibility = Visibility.Visible;
+            TxtForceGuestConflict.Text = !st.RdpEnabled
+                ? "检测到本机 Windows 远程桌面已被关闭 (fDenyTSConnections=1)，其他电脑当前无法连入本机。点击右侧按钮可立即重新开启（不中断 FRDPHostService 隧道）。"
+                : "检测到 Windows 远程桌面服务 (TermService) 未运行，其他电脑当前无法连入本机。点击右侧按钮可立即修复并启动。";
+            BtnFixHostRdpQuick.Content = "立即自动修复";
+        }
+        else if (issue == HostConfigIssue.ClassicNlaDisabled)
+        {
+            SetPillWarning(PillRdp, TxtPillRdp, "建议开启 NLA");
+            BannerForceGuestConflict.Visibility = Visibility.Visible;
+            TxtForceGuestConflict.Text = "检测到本机已切回经典共享模式 (forceguest=0)，但远程桌面 NLA 尚未开启。建议点击右侧按钮恢复强制 NLA，以获得更强安全防护与凭据直通体验。";
+            BtnFixHostRdpQuick.Content = "恢复 NLA";
         }
         else if (rdpReady)
         {
             SetPill(PillRdp, TxtPillRdp, st.ForceGuestEnabled ? "RDP 已就绪（共享兼容）" : "RDP + NLA 已就绪", true);
             BannerForceGuestConflict.Visibility = Visibility.Collapsed;
+            _lastPromptedHostIssue = HostConfigIssue.None;
         }
         else
         {
             SetPill(PillRdp, TxtPillRdp, "RDP 未开启", false);
             BannerForceGuestConflict.Visibility = Visibility.Collapsed;
+            _lastPromptedHostIssue = HostConfigIssue.None;
         }
         SetPill(PillSvc, TxtPillSvc, st.ServiceRunning ? "后台服务运行中" : "后台服务未启动", st.ServiceRunning);
 
+        _currentHostConfigIssue = issue;
         _hostServiceInstalled = st.ServiceInstalled;
         _hostServiceRunning = st.ServiceRunning;
         SyncLegalNoticeCheckboxUi(st.LegalNoticeEnabled, st.RemoteActivity?.LegalNoticeActive ?? _remoteState.LegalNoticeActive);
@@ -2084,10 +2189,7 @@ public partial class MainWindow : Window
         {
             _remoteMonitor?.ApplyExternalSnapshot(st.RemoteActivity);
         }
-        else
-        {
-            UpdateSidebarHostControlUi();
-        }
+        UpdateSidebarHostControlUi();
 
         if (rdpReady && st.ServiceRunning)
         {
@@ -2177,6 +2279,168 @@ public partial class MainWindow : Window
             UpdateRelayStepView();
         }
         UpdateShareCard();
+
+        if (allowConflictPrompt && isHostModeActive && !_hostConfigMutationInProgress && !_upgradeExecuting &&
+            issue is HostConfigIssue.ForceGuestNlaConflict or HostConfigIssue.RdpDisabled &&
+            issue != _lastPromptedHostIssue && !_hostAlertDialogOpen)
+        {
+            await NotifyAndPromptHostConfigIssueAsync(issue, st);
+        }
+    }
+
+    private async Task NotifyAndPromptHostConfigIssueAsync(HostConfigIssue issue, WindowsHostStatus st)
+    {
+        _lastPromptedHostIssue = issue;
+
+        string balloonTitle;
+        string balloonText;
+        string dlgTitle;
+        string dlgSubtitle;
+        string dlgDetail;
+        string dlgRepairNote;
+
+        if (issue == HostConfigIssue.ForceGuestNlaConflict)
+        {
+            balloonTitle = "FRDP 检测到 NLA 与共享配置冲突";
+            balloonText = "本机「仅来宾」共享 (forceguest=1) 与强制 NLA 冲突，将导致远端连入报 0x80090304，点击查看并一键修复。";
+            dlgTitle = "系统共享策略与远程桌面 NLA 发生冲突";
+            dlgSubtitle = "本机配置已变动，将影响其他电脑通过 FRDP 远程连入本机";
+            dlgDetail = "检测到 Windows LSA 当前处于「仅来宾」局域网共享模式 (forceguest=1)，同时远程桌面开启了强制 NLA (UserAuthentication=1)。在此组合下，其他电脑远程连入本机将直接报错「出现身份验证错误。无法连接到本地安全机构 (0x80090304)」。";
+            dlgRepairNote = "点击「立即自动修复」将保留局域网仅来宾免密共享不变，自动关闭 NLA 并保持 TLS 协商与 FRP 端到端加密（不开放公网 3389，不中断后台服务）。";
+        }
+        else
+        {
+            balloonTitle = "FRDP 检测到本机远程桌面异常";
+            balloonText = !st.RdpEnabled
+                ? "本机 Windows 远程桌面已被关闭，其他电脑将无法连入本机，点击立即修复。"
+                : "本机 TermService 服务已停止，其他电脑将无法连入本机，点击立即修复。";
+            dlgTitle = !st.RdpEnabled ? "本机 Windows 远程桌面已被关闭" : "本机远程桌面服务 (TermService) 已停止";
+            dlgSubtitle = "检测到系统配置变动，将导致其他电脑无法通过 FRDP 连入本机";
+            dlgDetail = !st.RdpEnabled
+                ? "本机已启用 FRDP 被控服务 (FRDPHostService)，但系统远程桌面开关 (fDenyTSConnections) 已被改为关闭状态，远端连接请求将被直接拒绝。"
+                : "本机已启用 FRDP 被控服务 (FRDPHostService)，但 Windows 原生远程桌面服务 (TermService) 当前未运行，远端将无法建立桌面会话。";
+            dlgRepairNote = "点击「立即自动修复」将重新开启本机 Windows 远程桌面并按当前共享模式自动适配 NLA（不开放公网 3389，不中断后台隧道）。";
+        }
+
+        AppendLog("warn", $"[配置监控告警] {dlgTitle}：{dlgDetail}");
+
+        if (_trayIcon is not null)
+        {
+            _balloonAction = TrayBalloonAction.OpenSetup;
+            _trayIcon.ShowBalloonTip(6000, balloonTitle, balloonText, Forms.ToolTipIcon.Warning);
+        }
+
+        _hostAlertDialogOpen = true;
+        HostConfigAlertAction action;
+        try
+        {
+            bool mainVisible = IsVisible && WindowState != WindowState.Minimized;
+            var dlg = new HostConfigAlertDialog(
+                dlgTitle,
+                dlgSubtitle,
+                dlgDetail,
+                dlgRepairNote,
+                EngineClient.IsCurrentProcessAdmin() ? "立即自动修复" : "提权并自动修复");
+
+            if (mainVisible)
+            {
+                dlg.Owner = this;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                dlg.Topmost = true;
+                dlg.ShowInTaskbar = true;
+            }
+
+            dlg.ShowDialog();
+            action = dlg.SelectedAction;
+        }
+        finally
+        {
+            _hostAlertDialogOpen = false;
+        }
+
+        if (action == HostConfigAlertAction.FixNow)
+        {
+            RestoreFromTray();
+            NavSetup.IsChecked = true;
+            await FixHostRdpConfigAsync(showSuccessToast: true);
+        }
+        else if (action == HostConfigAlertAction.OpenSetup)
+        {
+            RestoreFromTray();
+            NavSetup.IsChecked = true;
+        }
+    }
+
+    private async void OnFixHostRdpQuickClick(object sender, RoutedEventArgs e)
+    {
+        await FixHostRdpConfigAsync(showSuccessToast: false);
+    }
+
+    private async Task FixHostRdpConfigAsync(bool showSuccessToast)
+    {
+        if (!EngineClient.IsCurrentProcessAdmin())
+        {
+            if (EngineClient.RestartElevated("--auto-fix-host-rdp"))
+            {
+                PrepareForceExit();
+                Close();
+            }
+            return;
+        }
+
+        if (_hostConfigMutationInProgress) return;
+        _hostConfigMutationInProgress = true;
+        BtnFixHostRdpQuick.IsEnabled = false;
+        BtnSetupHost.IsEnabled = false;
+        TxtHostActionStatus.Visibility = Visibility.Visible;
+        TxtHostActionStatus.Text = "正在按当前共享模式自动修复本机 RDP / NLA 配置...";
+
+        try
+        {
+            var res = await _engine.RunCommandAsync("host-fix-rdp", new
+            {
+                enableH264 = ChkEnableH264.IsChecked == true,
+                enableAvc444 = ChkEnableAvc444.IsChecked == true
+            }, ev => RunOnUi(() =>
+            {
+                if (!string.IsNullOrWhiteSpace(ev.Message))
+                {
+                    TxtHostActionStatus.Text = ev.Message;
+                    AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
+                }
+            }));
+
+            _hostConfigWatcher.SyncBaseline();
+
+            if (res.ExitCode == 0)
+            {
+                string okMsg = res.ResultEvent?.Message ?? "已自动修复本机远程桌面配置。";
+                await RefreshLocalHostStatusAsync(allowConflictPrompt: false);
+                TxtHostActionStatus.Text = okMsg;
+                if (showSuccessToast && _trayIcon is not null)
+                {
+                    _balloonAction = TrayBalloonAction.None;
+                    _trayIcon.ShowBalloonTip(3500, "FRDP 配置已自动修复", okMsg, Forms.ToolTipIcon.Info);
+                }
+            }
+            else
+            {
+                string errMsg = res.ErrorEvent?.Message ?? "自动修复失败，请检查管理员权限或查看运行日志。";
+                TxtHostActionStatus.Text = errMsg;
+                MessageBox.Show(this, errMsg, "自动修复失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            _hostConfigWatcher.SyncBaseline();
+            _hostConfigMutationInProgress = false;
+            BtnFixHostRdpQuick.IsEnabled = true;
+            BtnSetupHost.IsEnabled = true;
+        }
     }
 
     private void SetPill(Border pill, TextBlock tb, string text, bool ok)
@@ -2216,6 +2480,8 @@ public partial class MainWindow : Window
         }
 
         BtnSetupHost.IsEnabled = false;
+        BtnFixHostRdpQuick.IsEnabled = false;
+        _hostConfigMutationInProgress = true;
         TxtHostActionStatus.Visibility = Visibility.Visible;
         TxtHostActionStatus.Text = "正在配置本机 RDP 并启动后台服务...";
 
@@ -2245,10 +2511,12 @@ public partial class MainWindow : Window
                 AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
             }));
 
+            _hostConfigWatcher.SyncBaseline();
+
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
             {
                 _localHostInfo = JsonSerializer.Deserialize<HostConnectionInfo>(el.GetRawText(), JsonOptions);
-                await RefreshLocalHostStatusAsync();
+                await RefreshLocalHostStatusAsync(allowConflictPrompt: false);
                 TxtHostActionStatus.Text = "配置完成！请点击下方「生成加密连接码」分享给其他 Windows 电脑。";
             }
             else
@@ -2260,7 +2528,10 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _hostConfigWatcher.SyncBaseline();
+            _hostConfigMutationInProgress = false;
             BtnSetupHost.IsEnabled = true;
+            BtnFixHostRdpQuick.IsEnabled = true;
         }
     }
 
@@ -2543,6 +2814,7 @@ public partial class MainWindow : Window
 
         if (App.StartMinimized)
         {
+            _balloonAction = TrayBalloonAction.None;
             _trayIcon?.ShowBalloonTip(
                 4000,
                 isSuccess ? "FRDP 离线升级完成" : "FRDP 离线升级异常",

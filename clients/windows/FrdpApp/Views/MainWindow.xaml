@@ -725,7 +725,16 @@
 
                             <Border x:Name="BannerForceGuestConflict" Visibility="Collapsed" Background="{StaticResource WarningBg}"
                                     BorderBrush="{StaticResource WarningBorder}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,12">
-                                <TextBlock x:Name="TxtForceGuestConflict" Foreground="{StaticResource WarningText}" FontSize="12" TextWrapping="Wrap"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="TxtForceGuestConflict" Grid.Column="0" Foreground="{StaticResource WarningText}" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                    <Button x:Name="BtnFixHostRdpQuick" Grid.Column="2" Content="立即自动修复" Style="{StaticResource SecondaryButton}"
+                                            VerticalAlignment="Center" Click="OnFixHostRdpQuickClick"/>
+                                </Grid>
                             </Border>
 
                             <Grid Margin="0,0,0,12">

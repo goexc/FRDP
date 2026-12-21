@@ -56,6 +56,8 @@ func main() {
 		err = cmdHostSetup(emitter)
 	case "host-legal-notice":
 		err = cmdHostLegalNotice(emitter)
+	case "host-fix-rdp":
+		err = cmdHostFixRdp(emitter)
 	case "host-uninstall":
 		err = cmdHostUninstall(emitter)
 	case "host-service":
@@ -265,6 +267,32 @@ func cmdHostSetup(emitter *schema.EventEmitter) error {
 	return nil
 }
 
+func cmdHostFixRdp(emitter *schema.EventEmitter) error {
+	var req schema.HostFixRdpRequest
+	if err := readStdinJSON(&req); err != nil {
+		// Allow empty stdin fallback using current H.264/AVC444 flags.
+		st := winrdp.Inspect()
+		req.EnableH264 = st.H264HardwareEnabled
+		req.EnableAVC444 = st.AVC444Enabled
+	}
+	emitter.Progress("rdp_fix", 30, "正在检测共享模式并修复本机 Windows 远程桌面配置...")
+	cfgRes, err := winrdp.Configure(true, req.EnableH264, req.EnableAVC444)
+	if err != nil {
+		return err
+	}
+	msg := "已修复本机远程桌面配置并启用强制 NLA。"
+	if cfgRes.ForceGuestEnabled && !cfgRes.NLAEnforced {
+		msg = "检测到「仅来宾」局域网共享模式 (forceguest=1)，已自动关闭 NLA 以恢复远程桌面兼容（保留 TLS 与 FRP 端到端加密）。"
+	}
+	emitter.Progress("done", 100, msg)
+	emitter.Result(schema.HostFixRdpResult{
+		ForceGuestEnabled: cfgRes.ForceGuestEnabled,
+		NLAEnforced:       cfgRes.NLAEnforced,
+		Message:           msg,
+	}, msg)
+	return nil
+}
+
 func cmdHostUninstall(emitter *schema.EventEmitter) error {
 	if err := hostsvc.Uninstall(emitter); err != nil {
 		return err
@@ -411,5 +439,5 @@ func cmdSelfUpdate(emitter *schema.EventEmitter) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: frdp-engine <version|inspect|deploy|undeploy|probe|host-status|host-setup|host-legal-notice|host-uninstall|host-service|host-run|visitor|share-encode|share-decode|update-inspect|self-update>")
+	fmt.Fprintln(os.Stderr, "Usage: frdp-engine <version|inspect|deploy|undeploy|probe|host-status|host-setup|host-fix-rdp|host-legal-notice|host-uninstall|host-service|host-run|visitor|share-encode|share-decode|update-inspect|self-update>")
 }

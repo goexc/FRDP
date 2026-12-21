@@ -12,6 +12,7 @@ public partial class App : System.Windows.Application
     public static bool StartMinimized { get; private set; }
     public static string? PendingUpgradeZip { get; private set; }
     public static int? PendingUpgradeSeconds { get; private set; }
+    public static bool PendingAutoFixHostRdp { get; private set; }
 
     private Mutex? _instanceMutex;
     private EventWaitHandle? _activateEvent;
@@ -34,6 +35,10 @@ public partial class App : System.Windows.Application
             else if (string.Equals(arg, "--upgrade-zip", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
             {
                 PendingUpgradeZip = e.Args[++i];
+            }
+            else if (string.Equals(arg, "--auto-fix-host-rdp", StringComparison.OrdinalIgnoreCase))
+            {
+                PendingAutoFixHostRdp = true;
             }
             else if (string.Equals(arg, "--upgrade-seconds", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
             {

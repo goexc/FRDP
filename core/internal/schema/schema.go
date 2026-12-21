@@ -235,6 +235,19 @@ type HostSetupRequest struct {
 	EngineExePath      string `json:"engineExePath,omitempty"`
 }
 
+// HostFixRdpRequest re-applies Windows RDP/NLA adaptive settings without restarting FRDPHostService.
+type HostFixRdpRequest struct {
+	EnableH264   bool `json:"enableH264"`
+	EnableAVC444 bool `json:"enableAvc444"`
+}
+
+// HostFixRdpResult reports the resulting RDP/NLA compatibility state after repair.
+type HostFixRdpResult struct {
+	ForceGuestEnabled bool   `json:"forceGuestEnabled"`
+	NLAEnforced       bool   `json:"nlaEnforced"`
+	Message           string `json:"message"`
+}
+
 // HostLegalNoticeRequest toggles dynamic LegalNoticeText protection on the local host without dropping tunnels.
 type HostLegalNoticeRequest struct {
 	Enabled bool `json:"enabled"`

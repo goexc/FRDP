@@ -564,6 +564,18 @@ public sealed class RemoteActivitySnapshot
     public List<RemoteSessionRecord> RecentSessions { get; set; } = [];
 }
 
+public sealed class HostFixRdpResult
+{
+    [JsonPropertyName("forceGuestEnabled")]
+    public bool ForceGuestEnabled { get; set; }
+
+    [JsonPropertyName("nlaEnforced")]
+    public bool NlaEnforced { get; set; }
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = string.Empty;
+}
+
 public sealed class ShareEncodeResponse
 {
     [JsonPropertyName("code")]
