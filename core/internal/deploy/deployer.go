@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -150,14 +151,14 @@ func ValidateBindPort(port int) error {
 	return nil
 }
 
-// allConflictsOwnedByFrpsRdp returns true only if frps-rdp is active with a known PID
-// and EVERY conflict on the target port belongs to that exact frps-rdp process.
-func allConflictsOwnedByFrpsRdp(insp schema.ServerInspection) bool {
-	if !insp.FrpsRdpActive || insp.FrpsRdpPID <= 0 || len(insp.PortConflicts) == 0 {
+// allConflictsOwnedByPID returns true only if the service is active with a known PID
+// and EVERY conflict line belongs to that exact PID.
+func allConflictsOwnedByPID(conflicts []string, active bool, pid int) bool {
+	if !active || pid <= 0 || len(conflicts) == 0 {
 		return false
 	}
-	pidToken := fmt.Sprintf("pid=%d", insp.FrpsRdpPID)
-	for _, c := range insp.PortConflicts {
+	pidToken := fmt.Sprintf("pid=%d", pid)
+	for _, c := range conflicts {
 		// Ensure exact integer match (e.g. pid=123 must not match pid=1234).
 		idx := strings.Index(c, pidToken)
 		if idx < 0 {
@@ -171,8 +172,18 @@ func allConflictsOwnedByFrpsRdp(insp schema.ServerInspection) bool {
 	return true
 }
 
-// DeployRelay executes the full isolated deployment of frps-rdp on a Linux server using the
-// 3-tier acquisition strategy (reuse existing compatible frps -> server-side download -> optional SFTP upload).
+// allConflictsOwnedByFrpsRdp returns true only if frps-rdp is active with a known PID
+// and EVERY conflict on the target port belongs to that exact frps-rdp process.
+func allConflictsOwnedByFrpsRdp(insp schema.ServerInspection) bool {
+	return allConflictsOwnedByPID(insp.PortConflicts, insp.FrpsRdpActive, insp.FrpsRdpPID)
+}
+
+func allStunConflictsOwnedByFrdpStun(insp schema.ServerInspection) bool {
+	return allConflictsOwnedByPID(insp.StunPortConflicts, insp.FrdpStunActive, insp.FrdpStunPID)
+}
+
+// DeployRelay executes the full isolated deployment of frps-rdp (and optional self-hosted frdp-stun)
+// on a Linux server using the 3-tier frps acquisition strategy.
 func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema.DeployResult, error) {
 	var res schema.DeployResult
 
@@ -182,6 +193,15 @@ func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema
 	}
 	if err := ValidateBindPort(bindPort); err != nil {
 		return res, err
+	}
+
+	wantStun := ShouldDeployStun(req)
+	var stunPort, stunAltPort int
+	if wantStun {
+		stunPort, stunAltPort = ResolveStunPorts(bindPort, req.StunPort, req.StunAltPort)
+		if err := ValidateStunPorts(bindPort, stunPort, stunAltPort); err != nil {
+			return res, err
+		}
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(req.FrpsSourceMode))
@@ -203,7 +223,12 @@ func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema
 	defer sess.Close()
 	emitter.Progress("inspect", 15, "SSH 连接与主机指纹校验通过，正在执行只读环境巡检...")
 
-	insp, err := InspectServer(sess, req.SSH.Host, bindPort)
+	var insp schema.ServerInspection
+	if wantStun {
+		insp, err = InspectServer(sess, req.SSH.Host, bindPort, stunPort, stunAltPort)
+	} else {
+		insp, err = InspectServer(sess, req.SSH.Host, bindPort)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -211,6 +236,9 @@ func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema
 
 	if len(insp.PortConflicts) > 0 && !(req.ForceReplace && allConflictsOwnedByFrpsRdp(insp)) {
 		return res, fmt.Errorf("端口 %d 已被其他服务占用：%s；请更换空闲端口（严禁覆盖现网其他业务端口）", bindPort, strings.Join(insp.PortConflicts, "; "))
+	}
+	if wantStun && len(insp.StunPortConflicts) > 0 && !(req.ForceReplace && allStunConflictsOwnedByFrdpStun(insp)) {
+		return res, fmt.Errorf("自建 STUN 端口 %d/%d 已被其他 UDP 服务占用：%s；请在高级部署选项中更换空闲 UDP 端口，或关闭自建 STUN", stunPort, stunAltPort, strings.Join(insp.StunPortConflicts, "; "))
 	}
 
 	if insp.Arch != "amd64" && insp.Arch != "arm64" {
@@ -292,19 +320,28 @@ ss -tulpn | grep ':%d' || true
 	}
 	emitter.Log("info", "服务端启动与监听校验:\n"+strings.TrimSpace(actOut))
 
-	emitter.Progress("probe", 92, fmt.Sprintf("正在从本机实测外网连通性 (%s:%d TCP + QUIC)...", req.SSH.Host, bindPort))
+	if wantStun {
+		deploySelfHostedStun(sess, insp, req.SSH.Host, stunPort, stunAltPort, &res, emitter)
+	}
+
+	effectiveStun := strings.TrimSpace(req.StunServer)
+	if res.StunDeployed && strings.TrimSpace(res.StunServer) != "" {
+		effectiveStun = res.StunServer
+	}
+	if effectiveStun == "" {
+		effectiveStun = schema.DefaultStunServer
+	}
+
+	emitter.Progress("probe", 92, fmt.Sprintf("正在从本机实测外网连通性 (%s:%d TCP/QUIC + STUN %s)...", req.SSH.Host, bindPort, effectiveStun))
 	probe := ProbeRelay(schema.ProbeRequest{
 		ServerAddr: req.SSH.Host,
 		ServerPort: bindPort,
 		AuthToken:  token,
+		StunServer: effectiveStun,
 		TimeoutSec: 5,
 	})
 	res.Probe = probe
 
-	stun := strings.TrimSpace(req.StunServer)
-	if stun == "" {
-		stun = schema.DefaultStunServer
-	}
 	srvName := strings.TrimSpace(req.ServerName)
 	if srvName == "" {
 		srvName = req.SSH.Host
@@ -321,22 +358,117 @@ ss -tulpn | grep ':%d' || true
 		ServerPort:      bindPort,
 		AuthToken:       token,
 		Protocol:        proto,
-		StunServer:      stun,
+		StunServer:      effectiveStun,
+		SelfHostedStun:  res.StunDeployed,
+		StunPort:        res.StunPort,
+		StunAltPort:     res.StunAltPort,
 		HostFingerprint: sess.Fingerprint,
 		StcpLimit:       strings.TrimSpace(req.StcpLimit),
 		DeployedAt:      time.Now().Format(time.RFC3339),
 	}
 	res.Success = true
-	if probe.TCPOK && probe.QUICOK {
-		res.Message = fmt.Sprintf("frps-rdp 部署成功（来源：%s），且外网 TCP/QUIC (%d) 均已联通！", binSource, bindPort)
-	} else if probe.TCPOK || probe.QUICOK {
-		res.Message = fmt.Sprintf("frps-rdp 已部署运行（来源：%s）；部分协议未联通（%s），请核对云安全组 %d/tcp 与 %d/udp", binSource, probe.Summary, bindPort, bindPort)
-	} else {
-		res.Message = fmt.Sprintf("frps-rdp 已在公网机隔离启动（来源：%s），但外网端口 %d/tcp 与 %d/udp 探测超时，请在云厂商安全组放行 %d/tcp 和 %d/udp 后重试自检", binSource, bindPort, bindPort, bindPort, bindPort)
-	}
+	res.Message = buildDeploySummaryMessage(binSource, bindPort, res, probe)
 
 	emitter.Progress("done", 100, res.Message)
 	return res, nil
+}
+
+func deploySelfHostedStun(
+	sess *SSHSession,
+	insp schema.ServerInspection,
+	sshHost string,
+	stunPort, stunAltPort int,
+	res *schema.DeployResult,
+	emitter *schema.EventEmitter,
+) {
+	if strings.TrimSpace(insp.Python3Path) == "" {
+		res.StunMessage = "目标服务器未检测到 python3，已跳过自建 STUN 并沿用外部 STUN"
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
+	publicIP, err := ResolvePublicIPv4(sshHost, sess)
+	if err != nil {
+		res.StunMessage = "已跳过自建 STUN：" + err.Error()
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
+
+	unitContent, err := RenderStunSystemdUnit(insp.Python3Path, publicIP, stunPort, stunAltPort)
+	if err != nil {
+		res.StunMessage = "生成自建 STUN 单元失败，已沿用外部 STUN：" + err.Error()
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
+
+	emitter.Progress("deploy_stun", 87, fmt.Sprintf("正在部署隔离自建 STUN 服务（UDP %d / %d）...", stunPort, stunAltPort))
+	if err := sess.WriteBytesSFTP([]byte(RenderStunScript()), RemoteStunScript, 0o750); err != nil {
+		res.StunMessage = "写入自建 STUN 脚本失败，已沿用外部 STUN：" + err.Error()
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
+	if err := sess.WriteBytesSFTP([]byte(unitContent), RemoteStunSystemdUnit, 0o644); err != nil {
+		res.StunMessage = "写入 frdp-stun.service 失败，已沿用外部 STUN：" + err.Error()
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
+
+	stunActivateScript := fmt.Sprintf(`
+set -eu
+chown root:%s %s
+chmod 0750 %s
+su -s /bin/sh %s -c '%s %s --self-test --public-ip %s --port %d --alt-port %d'
+systemctl daemon-reload
+systemctl enable frdp-stun.service
+systemctl restart frdp-stun.service
+sleep 1
+systemctl is-active frdp-stun.service
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port=%d/udp --add-port=%d/udp >/dev/null
+  firewall-cmd --reload >/dev/null
+elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  ufw allow %d/udp >/dev/null
+  ufw allow %d/udp >/dev/null
+fi
+ss -ulpn | grep -E ':(%d|%d)([[:space:]]|$)' || true
+`, RemoteSystemUser, RemoteStunScript, RemoteStunScript,
+		RemoteSystemUser, insp.Python3Path, RemoteStunScript, publicIP, stunPort, stunAltPort,
+		stunPort, stunAltPort, stunPort, stunAltPort, stunPort, stunAltPort)
+
+	stunOut, stunErr, err := sess.RunScript(stunActivateScript)
+	if err != nil {
+		res.StunMessage = fmt.Sprintf("启动自建 STUN 服务失败，已沿用外部 STUN：%v (%s)", err, strings.TrimSpace(stunErr))
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
+
+	res.StunDeployed = true
+	res.StunPort = stunPort
+	res.StunAltPort = stunAltPort
+	res.StunServer = net.JoinHostPort(strings.TrimSpace(sshHost), strconv.Itoa(stunPort))
+	res.StunMessage = fmt.Sprintf("自建 STUN 已隔离启动：%s（UDP %d / %d）", res.StunServer, stunPort, stunAltPort)
+	emitter.Log("info", res.StunMessage+"\n"+strings.TrimSpace(stunOut))
+}
+
+func buildDeploySummaryMessage(binSource string, bindPort int, res schema.DeployResult, probe schema.ProbeResult) string {
+	var parts []string
+	if probe.TCPOK && probe.QUICOK {
+		parts = append(parts, fmt.Sprintf("frps-rdp 部署成功（来源：%s），外网 TCP/QUIC (%d) 均已联通", binSource, bindPort))
+	} else if probe.TCPOK || probe.QUICOK {
+		parts = append(parts, fmt.Sprintf("frps-rdp 已部署运行（来源：%s），部分协议未联通，请核对云安全组 %d/tcp 与 %d/udp", binSource, bindPort, bindPort))
+	} else {
+		parts = append(parts, fmt.Sprintf("frps-rdp 已在公网机隔离启动（来源：%s），但外网端口 %d/tcp 与 %d/udp 探测超时，请在云厂商安全组放行 %d/tcp 和 %d/udp", binSource, bindPort, bindPort, bindPort, bindPort))
+	}
+
+	if res.StunDeployed {
+		if probe.StunTested && probe.StunOK {
+			parts = append(parts, fmt.Sprintf("自建 STUN (%s，双端口 %d/%d UDP) 探测通过 (%dms)", res.StunServer, res.StunPort, res.StunAltPort, probe.StunLatency))
+		} else {
+			parts = append(parts, fmt.Sprintf("自建 STUN 已在公网机启动，但外网探测超时，请在云厂商安全组放行 %d/udp 与 %d/udp 后点击「检测连通性」复测", res.StunPort, res.StunAltPort))
+		}
+	} else if res.StunMessage != "" {
+		parts = append(parts, res.StunMessage)
+	}
+	return strings.Join(parts, "；") + "。"
 }
 
 func installFrpsBinary(
@@ -568,7 +700,7 @@ func parseResultKV(stdout string) (sha string, ver string) {
 	return sha, ver
 }
 
-// UndeployRelay cleanly removes frps-rdp, /opt/frp-rdp, /etc/frp-rdp, frp-rdp user, and firewall rules
+// UndeployRelay cleanly removes frps-rdp, frdp-stun, /opt/frp-rdp, /etc/frp-rdp, frp-rdp user, and firewall rules
 // without touching /usr/local/bin/frps, /etc/frp, or any other server workloads.
 func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) error {
 	bindPort := req.BindPort
@@ -578,6 +710,15 @@ func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) err
 	if err := ValidateBindPort(bindPort); err != nil {
 		return fmt.Errorf("拒绝卸载受保护或无效端口的防火墙规则: %w", err)
 	}
+	hintStunPort := 0
+	hintStunAltPort := 0
+	if req.StunPort > 0 && ValidateBindPort(req.StunPort) == nil {
+		hintStunPort = req.StunPort
+	}
+	if req.StunAltPort > 0 && ValidateBindPort(req.StunAltPort) == nil {
+		hintStunAltPort = req.StunAltPort
+	}
+
 	emitter.Progress("ssh_connect", 10, fmt.Sprintf("正在连接 %s 执行隔离清理...", req.SSH.Host))
 	sess, err := DialSSH(req.SSH)
 	if err != nil {
@@ -585,10 +726,12 @@ func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) err
 	}
 	defer sess.Close()
 
-	emitter.Progress("cleanup", 50, "正在停止 frps-rdp.service 并清理隔离目录与防火墙规则...")
+	emitter.Progress("cleanup", 50, "正在停止 frps-rdp 与 frdp-stun 服务并清理隔离目录与防火墙规则...")
 	script := fmt.Sprintf(`
 set -u
 FW_PORT=%d
+STUN_PORT=%d
+STUN_ALT_PORT=%d
 if [ -f %s ]; then
   CFG_PORT=$(grep -E '^[[:space:]]*bindPort[[:space:]]*=' %s 2>/dev/null | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/' || true)
   case "$CFG_PORT" in
@@ -603,8 +746,35 @@ if [ -f %s ]; then
       ;;
   esac
 fi
+if [ -f %s ]; then
+  UNIT_P1=$(grep -E '^ExecStart=' %s 2>/dev/null | head -n1 | sed -nE 's/.*--port[[:space:]]+([0-9]+).*/\1/p' || true)
+  UNIT_P2=$(grep -E '^ExecStart=' %s 2>/dev/null | head -n1 | sed -nE 's/.*--alt-port[[:space:]]+([0-9]+).*/\1/p' || true)
+  case "$UNIT_P1" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$UNIT_P1" -ge 1024 ] && [ "$UNIT_P1" -le 65535 ]; then
+        case "$UNIT_P1" in
+          1443|3389|8080|8443|8444) ;;
+          *) STUN_PORT="$UNIT_P1" ;;
+        esac
+      fi
+      ;;
+  esac
+  case "$UNIT_P2" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$UNIT_P2" -ge 1024 ] && [ "$UNIT_P2" -le 65535 ]; then
+        case "$UNIT_P2" in
+          1443|3389|8080|8443|8444) ;;
+          *) STUN_ALT_PORT="$UNIT_P2" ;;
+        esac
+      fi
+      ;;
+  esac
+fi
 systemctl disable --now frps-rdp.service 2>/dev/null || true
-rm -f %s
+systemctl disable --now frdp-stun.service 2>/dev/null || true
+rm -f %s %s
 systemctl daemon-reload
 rm -rf %s %s
 if id -u %s >/dev/null 2>&1; then
@@ -612,23 +782,40 @@ if id -u %s >/dev/null 2>&1; then
 fi
 if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
   firewall-cmd --permanent --remove-port="${FW_PORT}/tcp" --remove-port="${FW_PORT}/udp" 2>/dev/null || true
+  if [ "$STUN_PORT" -ge 1024 ] 2>/dev/null; then
+    firewall-cmd --permanent --remove-port="${STUN_PORT}/udp" 2>/dev/null || true
+  fi
+  if [ "$STUN_ALT_PORT" -ge 1024 ] 2>/dev/null; then
+    firewall-cmd --permanent --remove-port="${STUN_ALT_PORT}/udp" 2>/dev/null || true
+  fi
   firewall-cmd --reload 2>/dev/null || true
 elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
   ufw delete allow "${FW_PORT}/tcp" 2>/dev/null || true
   ufw delete allow "${FW_PORT}/udp" 2>/dev/null || true
+  if [ "$STUN_PORT" -ge 1024 ] 2>/dev/null; then
+    ufw delete allow "${STUN_PORT}/udp" 2>/dev/null || true
+  fi
+  if [ "$STUN_ALT_PORT" -ge 1024 ] 2>/dev/null; then
+    ufw delete allow "${STUN_ALT_PORT}/udp" 2>/dev/null || true
+  fi
 fi
 echo "CLEANED_OK"
-`, bindPort, RemoteConfigFile, RemoteConfigFile, RemoteSystemdUnit, RemoteConfigDir, RemoteFrpsDir, RemoteSystemUser, RemoteSystemUser)
+`, bindPort, hintStunPort, hintStunAltPort,
+		RemoteConfigFile, RemoteConfigFile,
+		RemoteStunSystemdUnit, RemoteStunSystemdUnit, RemoteStunSystemdUnit,
+		RemoteSystemdUnit, RemoteStunSystemdUnit,
+		RemoteConfigDir, RemoteFrpsDir, RemoteSystemUser, RemoteSystemUser)
 
 	stdout, stderr, err := sess.RunScript(script)
 	if err != nil || !strings.Contains(stdout, "CLEANED_OK") {
-		return fmt.Errorf("清理远端 frps-rdp 失败: %w (%s)", err, strings.TrimSpace(stderr))
+		return fmt.Errorf("清理远端 frps-rdp / frdp-stun 失败: %w (%s)", err, strings.TrimSpace(stderr))
 	}
-	emitter.Progress("done", 100, "远端 frps-rdp 已彻底清理（现网其他服务未受影响）")
+	emitter.Progress("done", 100, "远端 frps-rdp 与自建 frdp-stun 已彻底清理（现网其他服务未受影响）")
 	return nil
 }
 
-// ProbeRelay tests genuine FRP TLS+Token login over both TCP and QUIC from this host.
+// ProbeRelay tests genuine FRP TLS+Token login over both TCP and QUIC from this host,
+// plus optional two-step STUN discovery when req.StunServer is provided.
 func ProbeRelay(req schema.ProbeRequest) schema.ProbeResult {
 	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 {
@@ -639,15 +826,33 @@ func ProbeRelay(req schema.ProbeRequest) schema.ProbeResult {
 	out.TCPOK, out.TCPLatency, out.TCPError = probeProtocol(req.ServerAddr, req.ServerPort, req.AuthToken, "tcp", timeoutSec)
 	out.QUICOK, out.QUICLatency, out.QUICError = probeProtocol(req.ServerAddr, req.ServerPort, req.AuthToken, "quic", timeoutSec)
 
+	if stunAddr := strings.TrimSpace(req.StunServer); stunAddr != "" {
+		out.StunTested = true
+		out.StunServer = stunAddr
+		stunTimeout := time.Duration(minInt(timeoutSec, 4)) * time.Second
+		out.StunOK, out.StunLatency, out.StunMappedAddr, out.StunOtherAddr, out.StunError = ProbeStun(stunAddr, stunTimeout)
+	}
+
+	var baseSummary string
 	switch {
 	case out.TCPOK && out.QUICOK:
-		out.Summary = fmt.Sprintf("TCP (%dms) 与 QUIC (%dms) 均认证通过", out.TCPLatency, out.QUICLatency)
+		baseSummary = fmt.Sprintf("TCP (%dms) 与 QUIC (%dms) 均认证通过", out.TCPLatency, out.QUICLatency)
 	case out.TCPOK:
-		out.Summary = fmt.Sprintf("TCP (%dms) 已通，QUIC UDP 不通（请检查云安全组 UDP %d 或运营商 UDP 策略）", out.TCPLatency, req.ServerPort)
+		baseSummary = fmt.Sprintf("TCP (%dms) 已通，QUIC UDP 不通（请检查云安全组 UDP %d 或运营商 UDP 策略）", out.TCPLatency, req.ServerPort)
 	case out.QUICOK:
-		out.Summary = fmt.Sprintf("QUIC (%dms) 已通，TCP 不通（请检查云安全组 TCP %d）", out.QUICLatency, req.ServerPort)
+		baseSummary = fmt.Sprintf("QUIC (%dms) 已通，TCP 不通（请检查云安全组 TCP %d）", out.QUICLatency, req.ServerPort)
 	default:
-		out.Summary = fmt.Sprintf("TCP 与 QUIC 均不可达（请确认云安全组已放行 %d/tcp 与 %d/udp）", req.ServerPort, req.ServerPort)
+		baseSummary = fmt.Sprintf("TCP 与 QUIC 均不可达（请确认云安全组已放行 %d/tcp 与 %d/udp）", req.ServerPort, req.ServerPort)
+	}
+
+	if out.StunTested {
+		if out.StunOK {
+			out.Summary = fmt.Sprintf("%s；STUN 双端口探测通过 (%dms)", baseSummary, out.StunLatency)
+		} else {
+			out.Summary = fmt.Sprintf("%s；STUN (%s) 不通：%s", baseSummary, out.StunServer, out.StunError)
+		}
+	} else {
+		out.Summary = baseSummary
 	}
 	return out
 }

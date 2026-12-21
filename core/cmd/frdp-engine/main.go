@@ -138,8 +138,14 @@ func cmdInspect(emitter *schema.EventEmitter) error {
 	if port <= 0 {
 		port = schema.DefaultBindPort
 	}
-	emitter.Progress("inspect", 60, "正在读取系统信息、监听端口、防火墙与内核状态...")
-	insp, err := deploy.InspectServer(sess, req.SSH.Host, port)
+	emitter.Progress("inspect", 60, "正在读取系统信息、监听端口、Python3、防火墙与内核状态...")
+	var insp schema.ServerInspection
+	if deploy.ShouldDeployStun(req) {
+		p1, p2 := deploy.ResolveStunPorts(port, req.StunPort, req.StunAltPort)
+		insp, err = deploy.InspectServer(sess, req.SSH.Host, port, p1, p2)
+	} else {
+		insp, err = deploy.InspectServer(sess, req.SSH.Host, port)
+	}
 	if err != nil {
 		return err
 	}
@@ -188,7 +194,11 @@ func cmdProbe(emitter *schema.EventEmitter) error {
 		return err
 	}
 	emitter.AddSecret(req.AuthToken)
-	emitter.Progress("probe", 30, fmt.Sprintf("正在测试 %s:%d 的 TCP 与 QUIC 连通性...", req.ServerAddr, req.ServerPort))
+	probeDesc := fmt.Sprintf("正在测试 %s:%d 的 TCP 与 QUIC 连通性...", req.ServerAddr, req.ServerPort)
+	if strings.TrimSpace(req.StunServer) != "" {
+		probeDesc = fmt.Sprintf("正在测试 %s:%d 的 TCP/QUIC 及 STUN (%s) 连通性...", req.ServerAddr, req.ServerPort, strings.TrimSpace(req.StunServer))
+	}
+	emitter.Progress("probe", 30, probeDesc)
 	res := deploy.ProbeRelay(req)
 	emitter.Progress("done", 100, res.Summary)
 	emitter.Result(res, res.Summary)

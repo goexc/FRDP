@@ -188,6 +188,26 @@ func (s *SSHSession) Close() error {
 	return nil
 }
 
+// RemoteIPv4 returns the connected SSH peer IPv4 address, or empty if unavailable or IPv6-only.
+func (s *SSHSession) RemoteIPv4() string {
+	if s == nil || s.Client == nil || s.Client.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(s.Client.RemoteAddr().String())
+	if err != nil {
+		host = s.Client.RemoteAddr().String()
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return ""
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return ""
+	}
+	return v4.String()
+}
+
 // RunScript runs a POSIX shell script cleanly via `sh -s` regardless of the remote user's login shell (zsh/bash/dash).
 func (s *SSHSession) RunScript(script string) (stdout string, stderr string, err error) {
 	sess, err := s.Client.NewSession()

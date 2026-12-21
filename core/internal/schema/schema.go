@@ -29,6 +29,9 @@ type RelayServerInfo struct {
 	AuthToken       string `json:"authToken"`
 	Protocol        string `json:"protocol"` // "quic" or "tcp"
 	StunServer      string `json:"stunServer"`
+	SelfHostedStun  bool   `json:"selfHostedStun,omitempty"`
+	StunPort        int    `json:"stunPort,omitempty"`
+	StunAltPort     int    `json:"stunAltPort,omitempty"`
 	HostFingerprint string `json:"hostFingerprint,omitempty"`
 	StcpLimit       string `json:"stcpBandwidthLimit,omitempty"`
 	DeployedAt      string `json:"deployedAt,omitempty"`
@@ -107,60 +110,82 @@ type DeployRequest struct {
 	FrpsExpectedSHA256 string         `json:"frpsExpectedSha256,omitempty"` // optional SHA-256 verification for download
 	FrpsLocalFilePath  string         `json:"frpsLocalFilePath,omitempty"`  // optional user-chosen local .tar.gz or frps for SFTP upload
 	StunServer         string         `json:"stunServer,omitempty"`
+	DeployStun         *bool          `json:"deployStun,omitempty"`  // nil/true = deploy lightweight self-hosted STUN alongside frps-rdp
+	StunPort           int            `json:"stunPort,omitempty"`    // primary UDP STUN port (0 = bindPort+1)
+	StunAltPort        int            `json:"stunAltPort,omitempty"` // secondary UDP STUN port for OTHER-ADDRESS (0 = stunPort+1)
 	StcpLimit          string         `json:"stcpBandwidthLimit,omitempty"`
 	ServerName         string         `json:"serverName,omitempty"`
 	ForceReplace       bool           `json:"forceReplace,omitempty"`
 }
 
-// UndeployRequest cleanly removes frps-rdp from a remote server.
+// UndeployRequest cleanly removes frps-rdp (and self-hosted frdp-stun if installed) from a remote server.
 type UndeployRequest struct {
-	SSH      SSHCredentials `json:"ssh"`
-	BindPort int            `json:"bindPort"`
+	SSH         SSHCredentials `json:"ssh"`
+	BindPort    int            `json:"bindPort"`
+	StunPort    int            `json:"stunPort,omitempty"`
+	StunAltPort int            `json:"stunAltPort,omitempty"`
 }
 
-// ProbeRequest tests external TCP and QUIC reachability + token authentication against frps-rdp.
+// ProbeRequest tests external TCP and QUIC reachability + token authentication against frps-rdp,
+// and optionally performs a two-step RFC 5780 STUN reachability check.
 type ProbeRequest struct {
 	ServerAddr string `json:"serverAddr"`
 	ServerPort int    `json:"serverPort"`
 	AuthToken  string `json:"authToken"`
+	StunServer string `json:"stunServer,omitempty"`
 	TimeoutSec int    `json:"timeoutSec,omitempty"`
 }
 
-// ProbeResult reports reachability of both TCP and QUIC control planes.
+// ProbeResult reports reachability of TCP, QUIC, and optional two-step STUN discovery.
 type ProbeResult struct {
-	TCPOK       bool   `json:"tcpOk"`
-	TCPLatency  int64  `json:"tcpLatencyMs"`
-	TCPError    string `json:"tcpError,omitempty"`
-	QUICOK      bool   `json:"quicOk"`
-	QUICLatency int64  `json:"quicLatencyMs"`
-	QUICError   string `json:"quicError,omitempty"`
-	Summary     string `json:"summary"`
+	TCPOK          bool   `json:"tcpOk"`
+	TCPLatency     int64  `json:"tcpLatencyMs"`
+	TCPError       string `json:"tcpError,omitempty"`
+	QUICOK         bool   `json:"quicOk"`
+	QUICLatency    int64  `json:"quicLatencyMs"`
+	QUICError      string `json:"quicError,omitempty"`
+	StunTested     bool   `json:"stunTested,omitempty"`
+	StunOK         bool   `json:"stunOk,omitempty"`
+	StunLatency    int64  `json:"stunLatencyMs,omitempty"`
+	StunServer     string `json:"stunServer,omitempty"`
+	StunMappedAddr string `json:"stunMappedAddr,omitempty"`
+	StunOtherAddr  string `json:"stunOtherAddr,omitempty"`
+	StunError      string `json:"stunError,omitempty"`
+	Summary        string `json:"summary"`
 }
 
 // ServerInspection captures read-only remote server pre-flight status.
 type ServerInspection struct {
-	Host              string   `json:"host"`
-	HostFingerprint   string   `json:"hostFingerprint"`
-	OSPrettyName      string   `json:"osPrettyName"`
-	Kernel            string   `json:"kernel"`
-	Arch              string   `json:"arch"` // "amd64" or "arm64"
-	MemTotalMB        int64    `json:"memTotalMb"`
-	MemAvailableMB    int64    `json:"memAvailableMb"`
-	DiskAvailableGB   string   `json:"diskAvailableGb"`
-	CongestionControl string   `json:"congestionControl"`
-	DefaultQdisc      string   `json:"defaultQdisc"`
-	TCPWmem           string   `json:"tcpWmem"`
-	FirewallType      string   `json:"firewallType"` // "firewalld", "ufw", "none"
-	FirewallPorts     string   `json:"firewallPorts"`
+	Host                string   `json:"host"`
+	HostFingerprint     string   `json:"hostFingerprint"`
+	OSPrettyName        string   `json:"osPrettyName"`
+	Kernel              string   `json:"kernel"`
+	Arch                string   `json:"arch"` // "amd64" or "arm64"
+	MemTotalMB          int64    `json:"memTotalMb"`
+	MemAvailableMB      int64    `json:"memAvailableMb"`
+	DiskAvailableGB     string   `json:"diskAvailableGb"`
+	CongestionControl   string   `json:"congestionControl"`
+	DefaultQdisc        string   `json:"defaultQdisc"`
+	TCPWmem             string   `json:"tcpWmem"`
+	FirewallType        string   `json:"firewallType"` // "firewalld", "ufw", "none"
+	FirewallPorts       string   `json:"firewallPorts"`
 	FrpsRdpInstalled    bool     `json:"frpsRdpInstalled"`
 	FrpsRdpActive       bool     `json:"frpsRdpActive"`
 	FrpsRdpPID          int      `json:"frpsRdpPid,omitempty"`
 	FrpsRdpVersion      string   `json:"frpsRdpVersion,omitempty"`
 	ExistingFrpsPath    string   `json:"existingFrpsPath,omitempty"`
 	ExistingFrpsVersion string   `json:"existingFrpsVersion,omitempty"`
+	Python3Path         string   `json:"python3Path,omitempty"`
+	Python3Version      string   `json:"python3Version,omitempty"`
+	FrdpStunInstalled   bool     `json:"frdpStunInstalled,omitempty"`
+	FrdpStunActive      bool     `json:"frdpStunActive,omitempty"`
+	FrdpStunPID         int      `json:"frdpStunPid,omitempty"`
+	FrdpStunPort        int      `json:"frdpStunPort,omitempty"`
+	FrdpStunAltPort     int      `json:"frdpStunAltPort,omitempty"`
 	ListeningPorts      []int    `json:"listeningPorts"`
 	ExistingServices    []string `json:"existingServices"`
 	PortConflicts       []string `json:"portConflicts,omitempty"`
+	StunPortConflicts   []string `json:"stunPortConflicts,omitempty"`
 }
 
 // DeployResult returns deployment outcome + connection details for the relay server.
@@ -172,6 +197,11 @@ type DeployResult struct {
 	BinaryPath   string           `json:"binaryPath"`
 	BinarySource string           `json:"binarySource"`
 	BinarySHA    string           `json:"binarySha256"`
+	StunDeployed bool             `json:"stunDeployed,omitempty"`
+	StunServer   string           `json:"stunServer,omitempty"`
+	StunPort     int              `json:"stunPort,omitempty"`
+	StunAltPort  int              `json:"stunAltPort,omitempty"`
+	StunMessage  string           `json:"stunMessage,omitempty"`
 	Message      string           `json:"message"`
 }
 

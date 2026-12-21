@@ -59,15 +59,39 @@ if [ -n "$EXISTING_FRPS" ]; then
 else
   echo "KEY:EXISTING_FRPS_VER="
 fi
+PY3_PATH=$(command -v python3 2>/dev/null || true)
+echo "KEY:PYTHON3_PATH=$PY3_PATH"
+if [ -n "$PY3_PATH" ]; then
+  echo "KEY:PYTHON3_VER=$("$PY3_PATH" --version 2>&1 | head -n1 || true)"
+else
+  echo "KEY:PYTHON3_VER="
+fi
+if [ -f /etc/systemd/system/frdp-stun.service ]; then
+  echo "KEY:FRDPSTUN_INSTALLED=1"
+  echo "KEY:FRDPSTUN_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-stun.service 2>/dev/null | head -n1 | sed -nE 's/.*--port[[:space:]]+([0-9]+).*/\1/p' || true)"
+  echo "KEY:FRDPSTUN_ALT_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-stun.service 2>/dev/null | head -n1 | sed -nE 's/.*--alt-port[[:space:]]+([0-9]+).*/\1/p' || true)"
+else
+  echo "KEY:FRDPSTUN_INSTALLED=0"
+  echo "KEY:FRDPSTUN_PORT=0"
+  echo "KEY:FRDPSTUN_ALT_PORT=0"
+fi
+if systemctl is-active frdp-stun.service >/dev/null 2>&1; then
+  echo "KEY:FRDPSTUN_ACTIVE=1"
+  echo "KEY:FRDPSTUN_PID=$(systemctl show -p MainPID --value frdp-stun.service 2>/dev/null || true)"
+else
+  echo "KEY:FRDPSTUN_ACTIVE=0"
+  echo "KEY:FRDPSTUN_PID=0"
+fi
 echo "SECTION:PORTS"
 ss -tulpn 2>/dev/null || true
 echo "SECTION:SERVICES"
-systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE 'frp|photo|caddy|nginx|mongo|redis|mysql|postgres|docker' || true
+systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE 'frp|stun|photo|caddy|nginx|mongo|redis|mysql|postgres|docker' || true
 echo "SECTION:END"
 `
 
 // InspectServer performs a strictly read-only preflight audit of the remote Linux server.
-func InspectServer(sess *SSHSession, host string, desiredPort int) (schema.ServerInspection, error) {
+// Optional stunPorts checks UDP port conflicts for self-hosted STUN deployment.
+func InspectServer(sess *SSHSession, host string, desiredPort int, stunPorts ...int) (schema.ServerInspection, error) {
 	insp := schema.ServerInspection{
 		Host:            host,
 		HostFingerprint: sess.Fingerprint,
@@ -142,12 +166,29 @@ func InspectServer(sess *SSHSession, host string, desiredPort int) (schema.Serve
 				insp.ExistingFrpsPath = v
 			case "EXISTING_FRPS_VER":
 				insp.ExistingFrpsVersion = v
+			case "PYTHON3_PATH":
+				insp.Python3Path = v
+			case "PYTHON3_VER":
+				insp.Python3Version = v
+			case "FRDPSTUN_INSTALLED":
+				insp.FrdpStunInstalled = (v == "1")
+			case "FRDPSTUN_ACTIVE":
+				insp.FrdpStunActive = (v == "1")
+			case "FRDPSTUN_PID":
+				insp.FrdpStunPID, _ = strconv.Atoi(v)
+			case "FRDPSTUN_PORT":
+				insp.FrdpStunPort, _ = strconv.Atoi(v)
+			case "FRDPSTUN_ALT_PORT":
+				insp.FrdpStunAltPort, _ = strconv.Atoi(v)
 			}
 		}
 	}
 
 	insp.ExistingServices = serviceLines
 	insp.ListeningPorts, insp.PortConflicts = parseSSPorts(portLines, desiredPort)
+	if len(stunPorts) > 0 {
+		insp.StunPortConflicts = parseSSUDPConflicts(portLines, stunPorts...)
+	}
 	return insp, nil
 }
 
@@ -192,4 +233,40 @@ func parseSSPorts(lines []string, desiredPort int) (ports []int, conflicts []str
 	}
 	sort.Ints(ports)
 	return ports, conflicts
+}
+
+func parseSSUDPConflicts(lines []string, targetPorts ...int) []string {
+	targets := make(map[int]bool, len(targetPorts))
+	for _, tp := range targetPorts {
+		if tp > 0 {
+			targets[tp] = true
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	var conflicts []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Netid") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(fields[0]), "udp") {
+			continue
+		}
+		localAddr := fields[4]
+		idx := strings.LastIndex(localAddr, ":")
+		if idx < 0 || idx+1 >= len(localAddr) {
+			continue
+		}
+		p, err := strconv.Atoi(localAddr[idx+1:])
+		if err != nil || !targets[p] {
+			continue
+		}
+		conflicts = append(conflicts, fmt.Sprintf("%s %s (%s)", fields[0], localAddr, strings.Join(fields[5:], " ")))
+	}
+	return conflicts
 }
