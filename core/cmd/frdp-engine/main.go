@@ -54,6 +54,8 @@ func main() {
 		err = cmdHostStatus(emitter)
 	case "host-setup":
 		err = cmdHostSetup(emitter)
+	case "host-legal-notice":
+		err = cmdHostLegalNotice(emitter)
 	case "host-uninstall":
 		err = cmdHostUninstall(emitter)
 	case "host-service":
@@ -209,12 +211,31 @@ func cmdHostStatus(emitter *schema.EventEmitter) error {
 		LockoutThreshold:    st.LockoutThreshold,
 		ServiceInstalled:    svcState.Installed,
 		ServiceRunning:      svcState.Running,
+		LegalNoticeEnabled:  hostsvc.QueryLegalNoticeEnabled(),
 		TunProxyDetected:    st.TunProxyDetected,
 		TunProxyAdapters:    st.TunProxyAdapters,
 		ConfiguredHost:      hostsvc.LoadConfiguredHostInfo(),
 		LocalIPs:            st.LocalIPs,
+		RemoteActivity:      hostsvc.LoadRemoteActivitySnapshot(),
 	}
 	emitter.Result(resp, "ok")
+	return nil
+}
+
+func cmdHostLegalNotice(emitter *schema.EventEmitter) error {
+	var req schema.HostLegalNoticeRequest
+	if err := readStdinJSON(&req); err != nil {
+		return err
+	}
+	snap, err := hostsvc.SetLegalNoticeEnabled(req.Enabled)
+	if err != nil {
+		return err
+	}
+	msg := "已关闭被控期间 Windows 登录前提示并还原系统原策略"
+	if req.Enabled {
+		msg = "已开启被控期间 Windows 登录前提示（LegalNoticeText）"
+	}
+	emitter.Result(snap, msg)
 	return nil
 }
 
@@ -380,5 +401,5 @@ func cmdSelfUpdate(emitter *schema.EventEmitter) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: frdp-engine <version|inspect|deploy|undeploy|probe|host-status|host-setup|host-uninstall|host-service|host-run|visitor|share-encode|share-decode|update-inspect|self-update>")
+	fmt.Fprintln(os.Stderr, "Usage: frdp-engine <version|inspect|deploy|undeploy|probe|host-status|host-setup|host-legal-notice|host-uninstall|host-service|host-run|visitor|share-encode|share-decode|update-inspect|self-update>")
 }

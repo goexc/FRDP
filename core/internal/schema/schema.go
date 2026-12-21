@@ -75,10 +75,11 @@ type LocalHostServiceConfig struct {
 	XtcpProxyName string `json:"xtcpProxyName"`
 	StcpProxyName string `json:"stcpProxyName"`
 	SecretKey     string `json:"secretKey"`
-	LocalRDPPort  int    `json:"localRdpPort"`
-	StcpLimit     string `json:"stcpBandwidthLimit,omitempty"`
-	RdpUsername   string `json:"rdpUsername,omitempty"`
-	UpdatedAt     string `json:"updatedAt,omitempty"`
+	LocalRDPPort       int    `json:"localRdpPort"`
+	StcpLimit          string `json:"stcpBandwidthLimit,omitempty"`
+	RdpUsername        string `json:"rdpUsername,omitempty"`
+	LegalNoticeEnabled bool   `json:"legalNoticeEnabled,omitempty"`
+	UpdatedAt          string `json:"updatedAt,omitempty"`
 }
 
 // SSHCredentials holds SSH authentication inputs passed via stdin (never logged or saved to Git).
@@ -196,31 +197,78 @@ type HostSetupRequest struct {
 	RotateCredentials bool   `json:"rotateCredentials,omitempty"` // explicitly regenerate HostID/proxy names/SecretKey
 	RdpUsername       string `json:"rdpUsername,omitempty"`
 	StcpLimit       string `json:"stcpBandwidthLimit,omitempty"`
-	ConfigureRDP    bool   `json:"configureRdp"`
-	EnableH264      bool   `json:"enableH264"`
-	EnableAVC444    bool   `json:"enableAvc444"`
-	InstallService  bool   `json:"installService"`
-	EngineExePath   string `json:"engineExePath,omitempty"`
+	ConfigureRDP       bool   `json:"configureRdp"`
+	EnableH264         bool   `json:"enableH264"`
+	EnableAVC444       bool   `json:"enableAvc444"`
+	InstallService     bool   `json:"installService"`
+	LegalNoticeEnabled *bool  `json:"legalNoticeEnabled,omitempty"`
+	EngineExePath      string `json:"engineExePath,omitempty"`
 }
 
-// WindowsHostStatus reports live Windows RDP + FRDPHostService + TUN status.
+// HostLegalNoticeRequest toggles dynamic LegalNoticeText protection on the local host without dropping tunnels.
+type HostLegalNoticeRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+// ActiveRemoteSession describes an active inbound RDP session currently controlling this Windows host.
+type ActiveRemoteSession struct {
+	SessionID     uint32 `json:"sessionId"`
+	ClientName    string `json:"clientName"`
+	UserName      string `json:"userName"`
+	ClientAddr    string `json:"clientAddr,omitempty"`
+	AccessChannel string `json:"accessChannel"` // "frdp_p2p", "frdp_relay", "frdp_tunnel", "direct_rdp"
+	PeerAddr      string `json:"peerAddr,omitempty"`
+	ConnectedAt   string `json:"connectedAt"`
+	ViaFrdp       bool   `json:"viaFrdp"`
+}
+
+// RemoteSessionRecord records one remote control session (active or completed) for user transparency & audit.
+type RemoteSessionRecord struct {
+	ID             string `json:"id"`
+	SessionID      uint32 `json:"sessionId"`
+	ClientName     string `json:"clientName"`
+	UserName       string `json:"userName"`
+	ClientAddr     string `json:"clientAddr,omitempty"`
+	AccessChannel  string `json:"accessChannel"`
+	PeerAddr       string `json:"peerAddr,omitempty"`
+	ConnectedAt    string `json:"connectedAt"`
+	DisconnectedAt string `json:"disconnectedAt,omitempty"`
+	DurationSec    int64  `json:"durationSec,omitempty"`
+	EndReason      string `json:"endReason,omitempty"` // "remote_disconnect", "local_takeover", "logoff", "service_stop"
+	ViaFrdp        bool   `json:"viaFrdp"`
+}
+
+// RemoteActivitySnapshot is the non-sensitive, read-only runtime status written by FRDPHostService.
+type RemoteActivitySnapshot struct {
+	Version            int                   `json:"version"`
+	UpdatedAt          string                `json:"updatedAt"`
+	ServiceRunning     bool                  `json:"serviceRunning"`
+	LegalNoticeEnabled bool                  `json:"legalNoticeEnabled"`
+	LegalNoticeActive  bool                  `json:"legalNoticeActive"`
+	ActiveSessions     []ActiveRemoteSession `json:"activeSessions,omitempty"`
+	RecentSessions     []RemoteSessionRecord `json:"recentSessions,omitempty"`
+}
+
+// WindowsHostStatus reports live Windows RDP + FRDPHostService + TUN + remote-activity status.
 type WindowsHostStatus struct {
-	IsAdmin             bool                   `json:"isAdmin"`
-	MachineName         string                 `json:"machineName"`
-	CurrentUser         string                 `json:"currentUser"`
-	RDPEnabled          bool                   `json:"rdpEnabled"`
-	NLAEnabled          bool                   `json:"nlaEnabled"`
-	ForceGuestEnabled   bool                   `json:"forceGuestEnabled"`
-	H264HardwareEnabled bool                   `json:"h264HardwareEnabled"`
-	AVC444Enabled       bool                   `json:"avc444Enabled"`
-	TermServiceRunning  bool                   `json:"termServiceRunning"`
-	LockoutThreshold    int                    `json:"lockoutThreshold"`
-	ServiceInstalled    bool                   `json:"serviceInstalled"`
-	ServiceRunning      bool                   `json:"serviceRunning"`
-	TunProxyDetected    bool                   `json:"tunProxyDetected"`
-	TunProxyAdapters    []string               `json:"tunProxyAdapters,omitempty"`
-	ConfiguredHost      *HostConnectionInfo    `json:"configuredHost,omitempty"`
-	LocalIPs            []string               `json:"localIps,omitempty"`
+	IsAdmin             bool                    `json:"isAdmin"`
+	MachineName         string                  `json:"machineName"`
+	CurrentUser         string                  `json:"currentUser"`
+	RDPEnabled          bool                    `json:"rdpEnabled"`
+	NLAEnabled          bool                    `json:"nlaEnabled"`
+	ForceGuestEnabled   bool                    `json:"forceGuestEnabled"`
+	H264HardwareEnabled bool                    `json:"h264HardwareEnabled"`
+	AVC444Enabled       bool                    `json:"avc444Enabled"`
+	TermServiceRunning  bool                    `json:"termServiceRunning"`
+	LockoutThreshold    int                     `json:"lockoutThreshold"`
+	ServiceInstalled    bool                    `json:"serviceInstalled"`
+	ServiceRunning      bool                    `json:"serviceRunning"`
+	LegalNoticeEnabled  bool                    `json:"legalNoticeEnabled"`
+	TunProxyDetected    bool                    `json:"tunProxyDetected"`
+	TunProxyAdapters    []string                `json:"tunProxyAdapters,omitempty"`
+	ConfiguredHost      *HostConnectionInfo     `json:"configuredHost,omitempty"`
+	LocalIPs            []string                `json:"localIps,omitempty"`
+	RemoteActivity      *RemoteActivitySnapshot `json:"remoteActivity,omitempty"`
 }
 
 // ShareEncodeRequest / ShareDecodeRequest handle encrypted frdp://v1.<payload> codes via stdin.

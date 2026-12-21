@@ -23,6 +23,13 @@ func SyncServiceBinary(_ string, _ time.Duration) (bool, bool, error) {
 	return false, false, errors.New("Windows service sync is only supported on Windows")
 }
 func LoadConfiguredHostInfo() *schema.HostConnectionInfo { return nil }
+func QueryLegalNoticeEnabled() bool                      { return false }
+func LoadRemoteActivitySnapshot() *schema.RemoteActivitySnapshot {
+	return &schema.RemoteActivitySnapshot{Version: 1}
+}
+func SetLegalNoticeEnabled(_ bool) (schema.RemoteActivitySnapshot, error) {
+	return schema.RemoteActivitySnapshot{}, errors.New("Windows LegalNotice policy is only supported on Windows")
+}
 func Setup(_ schema.HostSetupRequest, _ *schema.EventEmitter) (schema.HostConnectionInfo, error) {
 	return schema.HostConnectionInfo{}, errors.New("Windows service setup is only supported on Windows")
 }

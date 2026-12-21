@@ -350,22 +350,31 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		rdpUser = winrdp.Inspect().CurrentUser
 	}
 
+	legalNoticeEnabled := false
+	if existing != nil {
+		legalNoticeEnabled = existing.LegalNoticeEnabled
+	}
+	if req.LegalNoticeEnabled != nil {
+		legalNoticeEnabled = *req.LegalNoticeEnabled
+	}
+
 	svcCfg := schema.LocalHostServiceConfig{
-		Version:       schema.SchemaVersion,
-		HostID:        hostID,
-		HostName:      hostName,
-		RelayAddr:     strings.TrimSpace(req.RelayAddr),
-		RelayPort:     req.RelayPort,
-		AuthToken:     strings.TrimSpace(req.AuthToken),
-		Protocol:      proto,
-		StunServer:    stun,
-		XtcpProxyName: xtcpName,
-		StcpProxyName: stcpName,
-		SecretKey:     secretKey,
-		LocalRDPPort:  schema.DefaultRDPPort,
-		StcpLimit:     strings.TrimSpace(req.StcpLimit),
-		RdpUsername:   rdpUser,
-		UpdatedAt:     time.Now().Format(time.RFC3339),
+		Version:            schema.SchemaVersion,
+		HostID:             hostID,
+		HostName:           hostName,
+		RelayAddr:          strings.TrimSpace(req.RelayAddr),
+		RelayPort:          req.RelayPort,
+		AuthToken:          strings.TrimSpace(req.AuthToken),
+		Protocol:           proto,
+		StunServer:         stun,
+		XtcpProxyName:      xtcpName,
+		StcpProxyName:      stcpName,
+		SecretKey:          secretKey,
+		LocalRDPPort:       schema.DefaultRDPPort,
+		StcpLimit:          strings.TrimSpace(req.StcpLimit),
+		RdpUsername:        rdpUser,
+		LegalNoticeEnabled: legalNoticeEnabled,
+		UpdatedAt:          time.Now().Format(time.RFC3339),
 	}
 
 	// Validate config via embedded FRP validator before touching Windows Service.
@@ -376,6 +385,10 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 	emitter.Progress("save_config", 45, "正在使用 Windows DPAPI (LocalMachine) 加密保存本机被控配置...")
 	if err := SaveConfig(svcCfg); err != nil {
 		return info, err
+	}
+	_ = ensurePublicStatusDir()
+	if !legalNoticeEnabled {
+		_ = RestoreLegalNoticeIfBackedUp()
 	}
 
 	if req.InstallService {
@@ -398,6 +411,69 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 	return info, nil
 }
 
+// QueryLegalNoticeEnabled reads the configured LegalNotice toggle for both admin and standard users.
+func QueryLegalNoticeEnabled() bool {
+	if cfg, err := LoadConfig(); err == nil {
+		return cfg.LegalNoticeEnabled
+	}
+	if raw, err := os.ReadFile(RemoteActivityFilePath()); err == nil {
+		var snap schema.RemoteActivitySnapshot
+		if json.Unmarshal(raw, &snap) == nil {
+			return snap.LegalNoticeEnabled
+		}
+	}
+	return false
+}
+
+// SetLegalNoticeEnabled toggles dynamic LegalNotice protection in host.dat and hot-reloads
+// FRDPHostService via SERVICE_CONTROL_PARAMCHANGE without interrupting active FRP tunnels.
+func SetLegalNoticeEnabled(enabled bool) (schema.RemoteActivitySnapshot, error) {
+	if !winrdp.IsAdmin() {
+		return schema.RemoteActivitySnapshot{}, errors.New("开关 Windows 登录前提示策略需要管理员权限")
+	}
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		return schema.RemoteActivitySnapshot{}, fmt.Errorf("请先完成第 2 步「开启本机远程访问」后再配置登录前提示（读取本机配置失败: %w）", err)
+	}
+	cfg.LegalNoticeEnabled = enabled
+	cfg.UpdatedAt = time.Now().Format(time.RFC3339)
+	if err := SaveConfig(cfg); err != nil {
+		return schema.RemoteActivitySnapshot{}, fmt.Errorf("保存本机配置失败: %w", err)
+	}
+	_ = ensurePublicStatusDir()
+
+	if !enabled {
+		if rerr := RestoreLegalNoticeIfBackedUp(); rerr != nil {
+			return schema.RemoteActivitySnapshot{}, rerr
+		}
+	}
+
+	notified := false
+	if m, merr := mgr.Connect(); merr == nil {
+		defer m.Disconnect()
+		if s, serr := m.OpenService(ServiceName); serr == nil {
+			defer s.Close()
+			if st, qerr := s.Query(); qerr == nil && st.State == svc.Running {
+				if _, cerr := s.Control(svc.ParamChange); cerr == nil {
+					notified = true
+					time.Sleep(250 * time.Millisecond)
+				}
+			}
+		}
+	}
+
+	if !notified {
+		// Service is not currently running (or older service binary does not yet accept ParamChange):
+		// reconcile LegalNotice & public snapshot directly so the toggle still takes effect immediately.
+		tracker := newRemoteActivityTracker(enabled, nil)
+		svcState := QueryState()
+		tracker.Reconcile(0, svcState.Running)
+	}
+
+	return *LoadRemoteActivitySnapshot(), nil
+}
+
 func Uninstall(emitter *schema.EventEmitter) error {
 	if !winrdp.IsAdmin() {
 		return errors.New("卸载本机被控服务需要管理员权限")
@@ -416,7 +492,11 @@ func Uninstall(emitter *schema.EventEmitter) error {
 	}
 	_ = eventlog.Remove(ServiceName)
 
-	emitter.Progress("cleanup", 75, "正在清理本机加密配置 %ProgramData%\\FRDP\\host.dat...")
+	emitter.Progress("cleanup", 75, "正在还原登录提示并清理本机加密配置 %ProgramData%\\FRDP\\host.dat...")
+	_ = RestoreLegalNoticeIfBackedUp()
+	_ = os.Remove(LegalNoticeBackupPath())
+	_ = os.Remove(RemoteActivityFilePath())
+	_ = os.Remove(PublicStatusDir())
 	_ = os.Remove(ConfigFilePath())
 	_ = os.Remove(InstalledExePath())
 	emitter.Progress("done", 100, "FRDPHostService 已卸载清理完成")
@@ -638,7 +718,7 @@ func RunAsService() error {
 type frdpWindowsService struct{}
 
 func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent | svc.AcceptSessionChange | svc.AcceptParamChange
 	changes <- svc.Status{State: svc.StartPending}
 
 	elog, _ := eventlog.Open(ServiceName)
@@ -656,6 +736,10 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
+
+	tracker := newRemoteActivityTracker(cfg.LegalNoticeEnabled, elog)
+	// Initial reconcile immediately recovers/restores any stale LegalNotice left by an unclean shutdown.
+	tracker.Reconcile(0, true)
 
 	var (
 		mu        sync.Mutex
@@ -690,11 +774,14 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 
 		go func() {
 			defer close(done)
+			hooks := tunnel.HostRuntimeHooks{
+				OnInboundConn: tracker.RecordInboundTunnel,
+			}
 			for {
 				if ctx.Err() != nil {
 					return
 				}
-				err := tunnel.RunHost(ctx, cfg, nil)
+				err := tunnel.RunHostWithHooks(ctx, cfg, nil, hooks)
 				if ctx.Err() != nil {
 					return
 				}
@@ -716,8 +803,14 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	}
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
 
+	reconcileTicker := time.NewTicker(5 * time.Second)
+	defer reconcileTicker.Stop()
+
 	for {
 		select {
+		case <-reconcileTicker.C:
+			tracker.Reconcile(0, true)
+
 		case <-restartCh:
 			if elog != nil {
 				_ = elog.Info(1, "FRDPHostService system resume detected, reconnecting tunnel...")
@@ -729,6 +822,7 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 			case <-time.After(2 * time.Second):
 			}
 			startRunner()
+			tracker.Reconcile(0, true)
 
 		case c := <-r:
 			switch c.Cmd {
@@ -736,6 +830,7 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
+				tracker.OnServiceStop()
 				rootCancel()
 				mu.Lock()
 				if runCancel != nil {
@@ -750,6 +845,24 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 					case restartCh <- struct{}{}:
 					default:
 					}
+				}
+			case svc.SessionChange:
+				evType := c.EventType
+				tracker.Reconcile(evType, true)
+				if evType == wtsEventRemoteConnect || evType == wtsEventConsoleConnect || evType == wtsEventRemoteDisconnect {
+					// Follow-up reconcile after 1.2s in case WTS ClientName or FRP tunnel metadata settles slightly later.
+					go func(et uint32) {
+						select {
+						case <-rootCtx.Done():
+							return
+						case <-time.After(1200 * time.Millisecond):
+							tracker.Reconcile(et, true)
+						}
+					}(evType)
+				}
+			case svc.ParamChange:
+				if updatedCfg, lerr := LoadConfig(); lerr == nil {
+					tracker.SetLegalNoticeEnabled(updatedCfg.LegalNoticeEnabled)
 				}
 			}
 		}
