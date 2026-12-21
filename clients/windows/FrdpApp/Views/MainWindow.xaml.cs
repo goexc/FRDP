@@ -56,6 +56,8 @@ public partial class MainWindow : Window
     private bool _editingRelayForm;
     private bool _syncingHostSelection;
     private bool _hostFormInitialized;
+    private string _pinnedSshHost = string.Empty;
+    private string _pinnedSshFingerprint = string.Empty;
 
     private const int PrewarmP2PDelayMs = 4000;
     private const int AutoDisconnectGraceSeconds = 15;
@@ -551,6 +553,8 @@ public partial class MainWindow : Window
             return;
         }
 
+        string reuseStun = string.IsNullOrWhiteSpace(h.StunServer) ? "stun.miwifi.com:3478" : h.StunServer;
+        bool reuseSelfHosted = IsStunOnRelayHost(h.RelayAddr, reuseStun, out int reuseStunPort);
         var relay = new RelayServerInfo
         {
             Id = $"relay-{h.RelayAddr.Replace('.', '-')}-{h.RelayPort}",
@@ -559,7 +563,9 @@ public partial class MainWindow : Window
             ServerPort = h.RelayPort,
             AuthToken = h.AuthToken,
             Protocol = string.IsNullOrWhiteSpace(h.Protocol) ? "quic" : h.Protocol,
-            StunServer = string.IsNullOrWhiteSpace(h.StunServer) ? "stun.miwifi.com:3478" : h.StunServer,
+            StunServer = reuseStun,
+            SelfHostedStun = reuseSelfHosted,
+            StunPort = reuseStunPort,
             StcpBandwidthLimit = h.StcpBandwidthLimit,
             DeployedAt = DateTime.Now.ToString("O")
         };
@@ -1577,7 +1583,10 @@ public partial class MainWindow : Window
             Step1Badge.Background = (Brush)FindResource("SuccessText");
             Step1BadgeText.Text = "✓";
             TxtRelayReadyTitle.Text = $"已就绪 · {_activeRelayInfo!.ServerAddr}:{_activeRelayInfo.ServerPort}";
-            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()}（强制 TLS 加密） · STUN：{_activeRelayInfo.StunServer}";
+            string stunLabel = _activeRelayInfo.SelfHostedStun && _activeRelayInfo.StunPort > 0 && _activeRelayInfo.StunAltPort > 0
+                ? $"{_activeRelayInfo.StunServer}（自建 {_activeRelayInfo.StunPort}/{_activeRelayInfo.StunAltPort} UDP）"
+                : (_activeRelayInfo.SelfHostedStun ? $"{_activeRelayInfo.StunServer}（自建）" : _activeRelayInfo.StunServer);
+            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()}（强制 TLS 加密） · STUN：{stunLabel}";
             BtnCancelRelayEdit.Visibility = Visibility.Visible;
         }
         else
@@ -1608,11 +1617,17 @@ public partial class MainWindow : Window
         if (CmbSavedRelaysDeploy.SelectedItem is not RelayServerInfo relay) return;
         _activeRelayInfo = relay;
         TxtDeployHost.Text = relay.ServerAddr;
-        TxtDeployBindPort.Text = relay.ServerPort.ToString();
+        int port = relay.ServerPort > 0 ? relay.ServerPort : 7100;
+        TxtDeployBindPort.Text = port.ToString();
         TxtDeploySshPort.Text = (relay.SshPort > 0 ? relay.SshPort : 22).ToString();
         TxtDeployUser.Text = string.IsNullOrWhiteSpace(relay.SshUsername) ? "root" : relay.SshUsername;
-        TxtExpectedFingerprint.Text = relay.HostFingerprint;
-        if (!string.IsNullOrWhiteSpace(relay.StunServer)) TxtDeployStun.Text = relay.StunServer;
+        _pinnedSshHost = relay.ServerAddr;
+        _pinnedSshFingerprint = relay.HostFingerprint;
+        if (!string.IsNullOrWhiteSpace(relay.StunServer))
+        {
+            TxtManualRelayStun.Text = relay.StunServer;
+        }
+        UpdateDeployPortHint(port);
         if (!string.IsNullOrWhiteSpace(relay.SshKeyPath)) TxtKeyPath.Text = relay.SshKeyPath;
         if (string.Equals(relay.SshAuthType, "password", StringComparison.OrdinalIgnoreCase))
             RadAuthPassword.IsChecked = true;
@@ -1620,6 +1635,42 @@ public partial class MainWindow : Window
             RadAuthKey.IsChecked = true;
 
         UpdateRelayStepView();
+    }
+
+    private static (int Port1, int Port2) ComputeDefaultStunPorts(int bindPort)
+    {
+        if (bindPort < 1024 || bindPort > 65535) bindPort = 7100;
+        HashSet<int> reserved = [22, 80, 443, 1443, 3389, 8080, 8443, 8444];
+        int Pick(int start, params int[] exclude)
+        {
+            for (int p = start; p <= 65535; p++)
+            {
+                if (p >= 1024 && !reserved.Contains(p) && !exclude.Contains(p)) return p;
+            }
+            for (int p = start - 1; p >= 1024; p--)
+            {
+                if (!reserved.Contains(p) && !exclude.Contains(p)) return p;
+            }
+            return start;
+        }
+        int p1 = Pick(bindPort + 1, bindPort);
+        int p2 = Pick(p1 + 1, bindPort, p1);
+        return (p1, p2);
+    }
+
+    private void UpdateDeployPortHint(int bindPort)
+    {
+        if (TxtDeployPortHint is null) return;
+        var (p1, p2) = ComputeDefaultStunPorts(bindPort);
+        TxtDeployPortHint.Text = $"将自动部署中转 {bindPort} (TCP/QUIC) + 自建 STUN {p1}/{p2} (UDP)，重部署自动保留原 Token。";
+    }
+
+    private void OnDeployBindPortChanged(object sender, TextChangedEventArgs e)
+    {
+        if (int.TryParse(TxtDeployBindPort.Text, out int newBind) && newBind is >= 1024 and <= 65535)
+        {
+            UpdateDeployPortHint(newBind);
+        }
     }
 
     private void OnAuthTypeChanged(object sender, RoutedEventArgs e)
@@ -1632,6 +1683,14 @@ public partial class MainWindow : Window
         PanelAuthKey.Visibility = isKey ? Visibility.Visible : Visibility.Collapsed;
         PanelAuthPassword.Visibility = isPwd ? Visibility.Visible : Visibility.Collapsed;
         PanelManualRelay.Visibility = isManual ? Visibility.Visible : Visibility.Collapsed;
+        if (PanelKeyPassphrase is not null)
+        {
+            PanelKeyPassphrase.Visibility = isKey ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (TxtDeployPortHint is not null)
+        {
+            TxtDeployPortHint.Visibility = isManual ? Visibility.Collapsed : Visibility.Visible;
+        }
 
         BtnDeployRelay.Visibility = isManual ? Visibility.Collapsed : Visibility.Visible;
         BtnSaveManualRelay.Visibility = isManual ? Visibility.Visible : Visibility.Collapsed;
@@ -1648,23 +1707,14 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog(this) == true) TxtKeyPath.Text = dlg.FileName;
     }
 
-    private void OnFrpsSourceModeChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (PanelFrpsDownload is null || PanelFrpsSftpUpload is null) return;
-        string mode = (CmbFrpsSourceMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
-        bool isSftp = string.Equals(mode, "sftp_upload", StringComparison.OrdinalIgnoreCase);
-        PanelFrpsDownload.Visibility = isSftp ? Visibility.Collapsed : Visibility.Visible;
-        PanelFrpsSftpUpload.Visibility = isSftp ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private void OnBrowseFrpsLocalClick(object sender, RoutedEventArgs e)
+    private void OnBrowseFrpsCustomSourceClick(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog
         {
             Title = "选择本地 Linux frps 离线包 (.tar.gz) 或二进制",
             Filter = "FRP 离线包 (*.tar.gz;*.tgz;*)|*.tar.gz;*.tgz;*"
         };
-        if (dlg.ShowDialog(this) == true) TxtFrpsLocalFile.Text = dlg.FileName;
+        if (dlg.ShowDialog(this) == true) TxtFrpsCustomSource.Text = dlg.FileName;
     }
 
     private void OnSaveManualRelayClick(object sender, RoutedEventArgs e)
@@ -1678,6 +1728,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        string manualStun = TxtManualRelayStun.Text.Trim();
+        if (string.IsNullOrWhiteSpace(manualStun))
+        {
+            manualStun = "stun.miwifi.com:3478";
+        }
+        bool looksSelfHosted = IsStunOnRelayHost(addr, manualStun, out int parsedStunPort);
+
         var relay = new RelayServerInfo
         {
             Id = $"relay-{addr.Replace('.', '-')}-{port}",
@@ -1686,7 +1743,9 @@ public partial class MainWindow : Window
             ServerPort = port,
             AuthToken = PwdManualRelayToken.Password.Trim(),
             Protocol = "quic",
-            StunServer = TxtDeployStun.Text.Trim(),
+            StunServer = manualStun,
+            SelfHostedStun = looksSelfHosted,
+            StunPort = parsedStunPort,
             DeployedAt = DateTime.Now.ToString("O")
         };
         _store.UpsertRelay(_data, relay);
@@ -1698,18 +1757,22 @@ public partial class MainWindow : Window
 
     private object BuildSshPayload(bool trustOnFirstUse)
     {
+        string host = TxtDeployHost.Text.Trim();
         int sshPort = int.TryParse(TxtDeploySshPort.Text, out int sp) && sp is >= 1 and <= 65535 ? sp : 22;
         bool isKey = RadAuthKey.IsChecked == true;
+        string pinnedFp = string.Equals(host, _pinnedSshHost, StringComparison.OrdinalIgnoreCase)
+            ? _pinnedSshFingerprint
+            : string.Empty;
         return new
         {
-            host = TxtDeployHost.Text.Trim(),
+            host,
             port = sshPort,
             username = string.IsNullOrWhiteSpace(TxtDeployUser.Text) ? "root" : TxtDeployUser.Text.Trim(),
             authType = isKey ? "key" : "password",
             password = isKey ? "" : PwdSshPassword.Password,
             privateKeyPath = isKey ? TxtKeyPath.Text.Trim() : "",
             keyPassphrase = isKey ? PwdKeyPassphrase.Password : "",
-            expectedFingerprint = TxtExpectedFingerprint.Text.Trim(),
+            expectedFingerprint = pinnedFp,
             trustOnFirstUse
         };
     }
@@ -1722,7 +1785,8 @@ public partial class MainWindow : Window
             var dlg = new HostKeyDialog(res.UntrustedHostKey) { Owner = this };
             if (dlg.ShowDialog() == true)
             {
-                TxtExpectedFingerprint.Text = res.UntrustedHostKey.Fingerprint;
+                _pinnedSshHost = TxtDeployHost.Text.Trim();
+                _pinnedSshFingerprint = res.UntrustedHostKey.Fingerprint;
                 AppendLog("info", $"已确认并钉住 SSH 指纹: {res.UntrustedHostKey.Fingerprint}");
                 res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent);
             }
@@ -1749,7 +1813,6 @@ public partial class MainWindow : Window
         BtnDeployRelay.IsEnabled = !busy;
         BtnSaveManualRelay.IsEnabled = !busy;
         BtnInspectServer.IsEnabled = !busy;
-        BtnProbeRelay.IsEnabled = !busy;
         BtnProbeRelayQuick.IsEnabled = !busy;
         BtnUndeployRelay.IsEnabled = !busy;
     }
@@ -1757,6 +1820,8 @@ public partial class MainWindow : Window
     private async void OnInspectServerClick(object sender, RoutedEventArgs e)
     {
         int bindPort = int.TryParse(TxtDeployBindPort.Text, out int bp) && bp is >= 1024 and <= 65535 ? bp : 7100;
+        var (stunPort, stunAltPort) = ComputeDefaultStunPorts(bindPort);
+
         SetDeployBusy(true);
         PanelDeployFeedback.Visibility = Visibility.Visible;
         PrgDeploy.Value = 10;
@@ -1766,7 +1831,8 @@ public partial class MainWindow : Window
             var res = await RunSshCommandWithTofuAsync("inspect", tofu => new
             {
                 ssh = BuildSshPayload(tofu),
-                bindPort
+                bindPort,
+                deployStun = true
             });
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
             {
@@ -1774,8 +1840,12 @@ public partial class MainWindow : Window
                 if (insp is not null)
                 {
                     TxtInspectSummary.Visibility = Visibility.Visible;
-                    TxtInspectSummary.Text = FormatInspection(insp, bindPort);
-                    if (!string.IsNullOrWhiteSpace(insp.HostFingerprint)) TxtExpectedFingerprint.Text = insp.HostFingerprint;
+                    TxtInspectSummary.Text = FormatInspection(insp, bindPort, stunPort, stunAltPort);
+                    if (!string.IsNullOrWhiteSpace(insp.HostFingerprint))
+                    {
+                        _pinnedSshHost = TxtDeployHost.Text.Trim();
+                        _pinnedSshFingerprint = insp.HostFingerprint;
+                    }
                 }
             }
             else if (res.ExitCode != 10)
@@ -1795,30 +1865,60 @@ public partial class MainWindow : Window
     {
         if (!int.TryParse(TxtDeployBindPort.Text, out int bindPort) || bindPort < 1024 || bindPort > 65535)
         {
-            MessageBox.Show(this, "控制端口无效，请输入 1024–65535 范围内的空闲端口（推荐 7100）。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "中转端口无效，请输入 1024–65535 范围内的空闲端口（推荐 7100）。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        string limitTag = (CmbDeployLimit.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? string.Empty;
-        string sourceMode = (CmbFrpsSourceMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
+
+        string customSource = TxtFrpsCustomSource.Text.Trim();
+        string sourceMode = "auto";
+        string downloadUrl = string.Empty;
+        string localFilePath = string.Empty;
+        if (!string.IsNullOrEmpty(customSource))
+        {
+            if (customSource.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                customSource.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                sourceMode = "download";
+                downloadUrl = customSource;
+            }
+            else
+            {
+                sourceMode = "sftp_upload";
+                localFilePath = customSource;
+            }
+        }
+
+        string targetHost = TxtDeployHost.Text.Trim();
+
+        // Preserve existing relay auth token when safely re-deploying to the same server:port,
+        // so already-connected remote hosts stay online without manual re-pairing.
+        string reuseToken = string.Empty;
+        if (_activeRelayInfo is not null &&
+            !string.IsNullOrWhiteSpace(_activeRelayInfo.AuthToken) &&
+            string.Equals(_activeRelayInfo.ServerAddr, targetHost, StringComparison.OrdinalIgnoreCase) &&
+            _activeRelayInfo.ServerPort == bindPort)
+        {
+            reuseToken = _activeRelayInfo.AuthToken;
+            AppendLog("info", $"覆盖更新同一中转节点 ({targetHost}:{bindPort})，自动保留原有认证 Token 以免已接入主机掉线。");
+        }
 
         SetDeployBusy(true);
         PanelDeployFeedback.Visibility = Visibility.Visible;
         PrgDeploy.Value = 5;
-        TxtDeployStatus.Text = "正在巡检并隔离部署中转服务...";
+        TxtDeployStatus.Text = "正在巡检并同步部署中转与自建 STUN 服务...";
         try
         {
             var res = await RunSshCommandWithTofuAsync("deploy", tofu => new
             {
                 ssh = BuildSshPayload(tofu),
                 bindPort,
+                authToken = reuseToken,
                 frpsSourceMode = sourceMode,
                 frpsVersion = "0.72.0",
-                frpsDownloadUrl = TxtFrpsDownloadUrl.Text.Trim(),
-                frpsExpectedSha256 = TxtFrpsExpectedSha.Text.Trim(),
-                frpsLocalFilePath = TxtFrpsLocalFile.Text.Trim(),
-                stunServer = TxtDeployStun.Text.Trim(),
-                stcpBandwidthLimit = limitTag,
-                forceReplace = ChkForceReplace.IsChecked == true
+                frpsDownloadUrl = downloadUrl,
+                frpsLocalFilePath = localFilePath,
+                deployStun = true,
+                forceReplace = true
             });
 
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
@@ -1834,16 +1934,22 @@ public partial class MainWindow : Window
                     _store.UpsertRelay(_data, deployRes.Relay);
                     RefreshRelayBindings();
                     _activeRelayInfo = deployRes.Relay;
+                    _pinnedSshHost = deployRes.Relay.ServerAddr;
+                    _pinnedSshFingerprint = deployRes.Relay.HostFingerprint;
                     _editingRelayForm = false;
                     UpdateRelayStepView();
 
                     TxtInspectSummary.Visibility = Visibility.Visible;
-                    TxtInspectSummary.Text = FormatInspection(deployRes.Inspection, bindPort)
+                    string stunLine = deployRes.StunDeployed
+                        ? $"\n自建 STUN：{deployRes.StunServer}（UDP {deployRes.StunPort} / {deployRes.StunAltPort}）"
+                        : (!string.IsNullOrWhiteSpace(deployRes.StunMessage) ? $"\nSTUN 状态：{deployRes.StunMessage}" : "");
+                    TxtInspectSummary.Text = FormatInspection(deployRes.Inspection, bindPort, deployRes.StunPort, deployRes.StunAltPort)
                         + "\n--- 外网探测 ---\n" + FormatProbe(deployRes.Probe, bindPort)
-                        + $"\n二进制来源：{deployRes.BinarySource}";
+                        + $"\n二进制来源：{deployRes.BinarySource}{stunLine}";
 
+                    bool allOk = (deployRes.Probe.TcpOk || deployRes.Probe.QuicOk) && (!deployRes.StunDeployed || deployRes.Probe.StunOk);
                     MessageBox.Show(this, deployRes.Message, "第 1 步完成", MessageBoxButton.OK,
-                        (deployRes.Probe.TcpOk || deployRes.Probe.QuicOk) ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                        allOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
                 }
             }
             else if (res.ExitCode != 10)
@@ -1874,6 +1980,7 @@ public partial class MainWindow : Window
                 serverAddr = _activeRelayInfo.ServerAddr,
                 serverPort = _activeRelayInfo.ServerPort,
                 authToken = _activeRelayInfo.AuthToken,
+                stunServer = _activeRelayInfo.StunServer,
                 timeoutSec = 5
             }, OnDeployEngineEvent);
 
@@ -1882,11 +1989,12 @@ public partial class MainWindow : Window
                 var probe = JsonSerializer.Deserialize<ProbeResult>(el.GetRawText(), JsonOptions);
                 if (probe is not null)
                 {
+                    bool allOk = (probe.TcpOk || probe.QuicOk) && (!probe.StunTested || probe.StunOk);
                     MessageBox.Show(this,
                         $"目标：{_activeRelayInfo.ServerAddr}:{_activeRelayInfo.ServerPort}\n\n" + FormatProbe(probe, _activeRelayInfo.ServerPort),
                         "外网连通性检测结果",
                         MessageBoxButton.OK,
-                        (probe.TcpOk || probe.QuicOk) ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                        allOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
                 }
             }
         }
@@ -1900,11 +2008,12 @@ public partial class MainWindow : Window
     {
         if (!int.TryParse(TxtDeployBindPort.Text, out int bindPort) || bindPort < 1024 || bindPort > 65535)
         {
-            MessageBox.Show(this, "控制端口无效，请输入 1024–65535 范围内的已部署端口。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "中转端口无效，请输入 1024–65535 范围内的已部署端口。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
+        var (stunPort, stunAltPort) = ComputeDefaultStunPorts(bindPort);
         if (MessageBox.Show(this,
-                $"确认清理 {TxtDeployHost.Text.Trim()} 上的 frps-rdp 隔离服务与对应防火墙规则？（不影响服务器现网业务）",
+                $"确认清理 {TxtDeployHost.Text.Trim()} 上的 frps-rdp 与自建 frdp-stun 隔离服务及对应防火墙规则？（不影响服务器现网业务）",
                 "确认卸载", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
@@ -1914,13 +2023,15 @@ public partial class MainWindow : Window
             var res = await RunSshCommandWithTofuAsync("undeploy", tofu => new
             {
                 ssh = BuildSshPayload(tofu),
-                bindPort
+                bindPort,
+                stunPort,
+                stunAltPort
             });
             if (res.ExitCode == 0)
             {
                 _editingRelayForm = true;
                 UpdateRelayStepView();
-                MessageBox.Show(this, "已清理远端 frps-rdp。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "已清理远端 frps-rdp 与自建 frdp-stun。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else if (res.ExitCode != 10)
             {
@@ -2032,7 +2143,10 @@ public partial class MainWindow : Window
         if (st.TunProxyDetected)
         {
             BannerTunWarning.Visibility = Visibility.Visible;
-            TxtTunWarning.Text = $"检测到虚拟代理网卡（{string.Join(", ", st.TunProxyAdapters)}）：请将中转服务器 IP、STUN（stun.miwifi.com）与 frdp-engine.exe 设为直连（DIRECT），否则可能影响 P2P 直连。";
+            string stunTarget = _activeRelayInfo?.SelfHostedStun == true
+                ? $"中转与自建 STUN（{_activeRelayInfo.ServerAddr}）"
+                : $"中转服务器 IP、STUN（{(!string.IsNullOrWhiteSpace(_activeRelayInfo?.StunServer) ? _activeRelayInfo.StunServer : "stun.miwifi.com")}）";
+            TxtTunWarning.Text = $"检测到虚拟代理网卡（{string.Join(", ", st.TunProxyAdapters)}）：请将{stunTarget}与 frdp-engine.exe 设为直连（DIRECT），否则可能影响 P2P 直连。";
         }
         else
         {
@@ -2041,6 +2155,8 @@ public partial class MainWindow : Window
 
         if (_activeRelayInfo is null && _localHostInfo is not null && !string.IsNullOrWhiteSpace(_localHostInfo.RelayAddr) && !string.IsNullOrWhiteSpace(_localHostInfo.AuthToken))
         {
+            string recStun = string.IsNullOrWhiteSpace(_localHostInfo.StunServer) ? "stun.miwifi.com:3478" : _localHostInfo.StunServer;
+            bool recSelfHosted = IsStunOnRelayHost(_localHostInfo.RelayAddr, recStun, out int recStunPort);
             var recovered = new RelayServerInfo
             {
                 Id = $"relay-{_localHostInfo.RelayAddr.Replace('.', '-')}-{_localHostInfo.RelayPort}",
@@ -2049,7 +2165,9 @@ public partial class MainWindow : Window
                 ServerPort = _localHostInfo.RelayPort,
                 AuthToken = _localHostInfo.AuthToken,
                 Protocol = string.IsNullOrWhiteSpace(_localHostInfo.Protocol) ? "quic" : _localHostInfo.Protocol,
-                StunServer = string.IsNullOrWhiteSpace(_localHostInfo.StunServer) ? "stun.miwifi.com:3478" : _localHostInfo.StunServer,
+                StunServer = recStun,
+                SelfHostedStun = recSelfHosted,
+                StunPort = recStunPort,
                 StcpBandwidthLimit = _localHostInfo.StcpBandwidthLimit
             };
             _store.UpsertRelay(_data, recovered);
@@ -3008,13 +3126,24 @@ public partial class MainWindow : Window
 
     private void OnClearLogsClick(object sender, RoutedEventArgs e) => TxtLogs.Clear();
 
-    private static string FormatInspection(ServerInspection insp, int port)
+    private static string FormatInspection(ServerInspection insp, int port, int stunPort = 0, int stunAltPort = 0)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"系统：{insp.OsPrettyName} ({insp.Arch}) | 可用内存 {insp.MemAvailableMb}/{insp.MemTotalMb} MB | 剩余磁盘 {insp.DiskAvailableGb}");
         sb.AppendLine($"内核：{insp.CongestionControl} + {insp.DefaultQdisc} | 防火墙：{insp.FirewallType}");
         sb.AppendLine($"现有系统 frps：{(!string.IsNullOrWhiteSpace(insp.ExistingFrpsPath) ? $"{insp.ExistingFrpsPath} (v{insp.ExistingFrpsVersion})" : "未检测到")}");
-        sb.AppendLine($"端口 {port} 冲突：{(insp.PortConflicts.Count > 0 ? string.Join("; ", insp.PortConflicts) : "无冲突")}");
+        string pyInfo = !string.IsNullOrWhiteSpace(insp.Python3Path)
+            ? $"{insp.Python3Path} ({insp.Python3Version})"
+            : "未检测到（将回退外部 STUN）";
+        string stunSvc = insp.FrdpStunActive
+            ? $"运行中（PID {insp.FrdpStunPid}，UDP {insp.FrdpStunPort}/{insp.FrdpStunAltPort}）"
+            : (insp.FrdpStunInstalled ? "已安装未运行" : "未部署");
+        sb.AppendLine($"Python3：{pyInfo} | 自建 STUN：{stunSvc}");
+        sb.AppendLine($"控制端口 {port} 冲突：{(insp.PortConflicts.Count > 0 ? string.Join("; ", insp.PortConflicts) : "无冲突")}");
+        if (stunPort > 0 && stunAltPort > 0)
+        {
+            sb.AppendLine($"STUN 端口 {stunPort}/{stunAltPort} (UDP) 冲突：{(insp.StunPortConflicts.Count > 0 ? string.Join("; ", insp.StunPortConflicts) : "无冲突")}");
+        }
         return sb.ToString();
     }
 
@@ -3022,7 +3151,18 @@ public partial class MainWindow : Window
     {
         string tcp = p.TcpOk ? $"✓ 通过 ({p.TcpLatencyMs} ms)" : $"✗ 不通";
         string quic = p.QuicOk ? $"✓ 通过 ({p.QuicLatencyMs} ms)" : $"✗ 不通";
-        return $"TCP  {port}：{tcp}\nQUIC {port}：{quic}\n结论：{p.Summary}";
+        var sb = new StringBuilder();
+        sb.AppendLine($"TCP  {port}：{tcp}");
+        sb.AppendLine($"QUIC {port}：{quic}");
+        if (p.StunTested)
+        {
+            string stun = p.StunOk
+                ? $"✓ 双端口通过 ({p.StunLatencyMs} ms，辅端口 {p.StunOtherAddr})"
+                : $"✗ 不通（{p.StunError}）";
+            sb.AppendLine($"STUN {p.StunServer}：{stun}");
+        }
+        sb.Append($"结论：{p.Summary}");
+        return sb.ToString();
     }
 
     private static string BuildLocalHostSummary(HostConnectionInfo h, bool reveal)
@@ -3038,6 +3178,16 @@ public partial class MainWindow : Window
              + $"  xtcp 代理：{h.XtcpProxyName}\n"
              + $"  stcp 代理：{h.StcpProxyName}\n"
              + $"  访问密钥：{sk}";
+    }
+
+    private static bool IsStunOnRelayHost(string relayAddr, string stunServer, out int stunPort)
+    {
+        stunPort = 0;
+        if (string.IsNullOrWhiteSpace(relayAddr) || string.IsNullOrWhiteSpace(stunServer)) return false;
+        string trimmedRelay = relayAddr.Trim();
+        string trimmedStun = stunServer.Trim();
+        if (!trimmedStun.StartsWith(trimmedRelay + ":", StringComparison.OrdinalIgnoreCase)) return false;
+        return int.TryParse(trimmedStun[(trimmedRelay.Length + 1)..], out stunPort) && stunPort is >= 1024 and <= 65535;
     }
 
     private static string MaskSecret(string secret)

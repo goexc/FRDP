@@ -26,6 +26,15 @@ public sealed class RelayServerInfo
     [JsonPropertyName("stunServer")]
     public string StunServer { get; set; } = "stun.miwifi.com:3478";
 
+    [JsonPropertyName("selfHostedStun")]
+    public bool SelfHostedStun { get; set; }
+
+    [JsonPropertyName("stunPort")]
+    public int StunPort { get; set; }
+
+    [JsonPropertyName("stunAltPort")]
+    public int StunAltPort { get; set; }
+
     [JsonPropertyName("hostFingerprint")]
     public string HostFingerprint { get; set; } = string.Empty;
 
@@ -287,6 +296,27 @@ public sealed class ServerInspection
     [JsonPropertyName("existingFrpsVersion")]
     public string ExistingFrpsVersion { get; set; } = string.Empty;
 
+    [JsonPropertyName("python3Path")]
+    public string Python3Path { get; set; } = string.Empty;
+
+    [JsonPropertyName("python3Version")]
+    public string Python3Version { get; set; } = string.Empty;
+
+    [JsonPropertyName("frdpStunInstalled")]
+    public bool FrdpStunInstalled { get; set; }
+
+    [JsonPropertyName("frdpStunActive")]
+    public bool FrdpStunActive { get; set; }
+
+    [JsonPropertyName("frdpStunPid")]
+    public int FrdpStunPid { get; set; }
+
+    [JsonPropertyName("frdpStunPort")]
+    public int FrdpStunPort { get; set; }
+
+    [JsonPropertyName("frdpStunAltPort")]
+    public int FrdpStunAltPort { get; set; }
+
     [JsonPropertyName("listeningPorts")]
     public List<int> ListeningPorts { get; set; } = [];
 
@@ -295,6 +325,9 @@ public sealed class ServerInspection
 
     [JsonPropertyName("portConflicts")]
     public List<string> PortConflicts { get; set; } = [];
+
+    [JsonPropertyName("stunPortConflicts")]
+    public List<string> StunPortConflicts { get; set; } = [];
 }
 
 public sealed class ProbeResult
@@ -316,6 +349,27 @@ public sealed class ProbeResult
 
     [JsonPropertyName("quicError")]
     public string QuicError { get; set; } = string.Empty;
+
+    [JsonPropertyName("stunTested")]
+    public bool StunTested { get; set; }
+
+    [JsonPropertyName("stunOk")]
+    public bool StunOk { get; set; }
+
+    [JsonPropertyName("stunLatencyMs")]
+    public long StunLatencyMs { get; set; }
+
+    [JsonPropertyName("stunServer")]
+    public string StunServer { get; set; } = string.Empty;
+
+    [JsonPropertyName("stunMappedAddr")]
+    public string StunMappedAddr { get; set; } = string.Empty;
+
+    [JsonPropertyName("stunOtherAddr")]
+    public string StunOtherAddr { get; set; } = string.Empty;
+
+    [JsonPropertyName("stunError")]
+    public string StunError { get; set; } = string.Empty;
 
     [JsonPropertyName("summary")]
     public string Summary { get; set; } = string.Empty;
@@ -343,6 +397,21 @@ public sealed class DeployResult
 
     [JsonPropertyName("binarySha256")]
     public string BinarySha256 { get; set; } = string.Empty;
+
+    [JsonPropertyName("stunDeployed")]
+    public bool StunDeployed { get; set; }
+
+    [JsonPropertyName("stunServer")]
+    public string StunServer { get; set; } = string.Empty;
+
+    [JsonPropertyName("stunPort")]
+    public int StunPort { get; set; }
+
+    [JsonPropertyName("stunAltPort")]
+    public int StunAltPort { get; set; }
+
+    [JsonPropertyName("stunMessage")]
+    public string StunMessage { get; set; } = string.Empty;
 
     [JsonPropertyName("message")]
     public string Message { get; set; } = string.Empty;
