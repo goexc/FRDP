@@ -7,14 +7,20 @@ namespace FrdpApp.Native;
 public readonly record struct HostRegistrySnapshot(
     int? ForceGuest,
     int? UserAuthentication,
-    int? DenyTsConnections)
+    int? DenyTsConnections,
+    bool? TermServiceRunning)
 {
+    private const uint ScManagerConnect = 0x0001;
+    private const uint ServiceQueryStatus = 0x0004;
+    private const uint ServiceRunningState = 0x00000004;
+
     public static HostRegistrySnapshot Capture()
     {
         return new HostRegistrySnapshot(
             ReadDword(@"SYSTEM\CurrentControlSet\Control\Lsa", "forceguest"),
             ReadDword(@"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp", "UserAuthentication"),
-            ReadDword(@"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections"));
+            ReadDword(@"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections"),
+            QueryTermServiceRunning());
     }
 
     private static int? ReadDword(string subKey, string valueName)
@@ -30,12 +36,65 @@ public readonly record struct HostRegistrySnapshot(
             return null;
         }
     }
+
+    private static bool? QueryTermServiceRunning()
+    {
+        IntPtr scm = IntPtr.Zero;
+        IntPtr svc = IntPtr.Zero;
+        try
+        {
+            scm = OpenSCManagerW(null, null, ScManagerConnect);
+            if (scm == IntPtr.Zero) return null;
+
+            svc = OpenServiceW(scm, "TermService", ServiceQueryStatus);
+            if (svc == IntPtr.Zero) return null;
+
+            if (!QueryServiceStatus(svc, out ServiceStatus status)) return null;
+            return status.CurrentState == ServiceRunningState;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+            if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceStatus
+    {
+        public uint ServiceType;
+        public uint CurrentState;
+        public uint ControlsAccepted;
+        public uint Win32ExitCode;
+        public uint ServiceSpecificExitCode;
+        public uint CheckPoint;
+        public uint WaitHint;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = false)]
+    private static extern IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = false)]
+    private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatus(IntPtr hService, out ServiceStatus lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
 }
 
 /// <summary>
 /// Watches HKLM LSA (forceguest) and Terminal Server (UserAuthentication / fDenyTSConnections)
-/// via Win32 RegNotifyChangeKeyValue (zero polling, works without Administrator elevation).
-/// Fires ConfigChanged only when one of the three monitored values actually changes, with 500ms debounce.
+/// via Win32 RegNotifyChangeKeyValue (instant event-driven, works without Administrator elevation),
+/// and checks TermService state periodically (15s) to also detect manual service stops without registry edits.
+/// Fires ConfigChanged only when one of the monitored values actually changes, with 500ms debounce.
 /// </summary>
 public sealed class HostConfigWatcher : IDisposable
 {
@@ -44,6 +103,7 @@ public sealed class HostConfigWatcher : IDisposable
     private const uint KeyNotify = 0x0010;
     private const uint RegNotifyChangeLastSet = 0x00000004;
     private const int DebounceMs = 500;
+    private const int TermServiceCheckIntervalMs = 15_000;
 
     private static readonly string[] WatchedSubKeys =
     [
@@ -51,6 +111,38 @@ public sealed class HostConfigWatcher : IDisposable
         @"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
         @"SYSTEM\CurrentControlSet\Control\Terminal Server"
     ];
+
+    private sealed class WatchedKeyEntry : IDisposable
+    {
+        public IntPtr HKey { get; }
+        public AutoResetEvent Event { get; }
+        public IntPtr RawEventHandle { get; }
+        private bool _refAdded;
+
+        public WatchedKeyEntry(IntPtr hKey, AutoResetEvent ev, bool refAdded, IntPtr rawEventHandle)
+        {
+            HKey = hKey;
+            Event = ev;
+            _refAdded = refAdded;
+            RawEventHandle = rawEventHandle;
+        }
+
+        public void Dispose()
+        {
+            // Close the registry handle FIRST so the kernel cancels any pending async notification
+            // referencing the event handle before we release and dispose the AutoResetEvent.
+            if (HKey != IntPtr.Zero)
+            {
+                try { RegCloseKey(HKey); } catch { }
+            }
+            if (_refAdded)
+            {
+                _refAdded = false;
+                try { Event.SafeWaitHandle.DangerousRelease(); } catch { }
+            }
+            try { Event.Dispose(); } catch { }
+        }
+    }
 
     private readonly ManualResetEvent _stopEvent = new(false);
     private readonly object _timerLock = new();
@@ -89,59 +181,74 @@ public sealed class HostConfigWatcher : IDisposable
 
     private void WatchLoop()
     {
-        var openKeys = new List<IntPtr>(WatchedSubKeys.Length);
-        var keyEvents = new List<AutoResetEvent>(WatchedSubKeys.Length);
+        var entries = new List<WatchedKeyEntry>(WatchedSubKeys.Length);
 
         try
         {
             foreach (string subKey in WatchedSubKeys)
             {
-                if (RegOpenKeyExW(HkeyLocalMachine, subKey, 0, KeyQueryValue | KeyNotify, out IntPtr hKey) == 0 &&
-                    hKey != IntPtr.Zero)
+                if (RegOpenKeyExW(HkeyLocalMachine, subKey, 0, KeyQueryValue | KeyNotify, out IntPtr hKey) != 0 ||
+                    hKey == IntPtr.Zero)
                 {
-                    var ev = new AutoResetEvent(false);
-                    if (RegNotifyChangeKeyValue(hKey, false, RegNotifyChangeLastSet, ev.SafeWaitHandle.DangerousGetHandle(), true) == 0)
+                    continue;
+                }
+
+                var ev = new AutoResetEvent(false);
+                bool refAdded = false;
+                try
+                {
+                    ev.SafeWaitHandle.DangerousAddRef(ref refAdded);
+                    IntPtr rawHandle = ev.SafeWaitHandle.DangerousGetHandle();
+                    if (RegNotifyChangeKeyValue(hKey, false, RegNotifyChangeLastSet, rawHandle, true) == 0)
                     {
-                        openKeys.Add(hKey);
-                        keyEvents.Add(ev);
-                    }
-                    else
-                    {
-                        ev.Dispose();
-                        RegCloseKey(hKey);
+                        entries.Add(new WatchedKeyEntry(hKey, ev, refAdded, rawHandle));
+                        continue;
                     }
                 }
+                catch
+                {
+                    // Fall through to clean release below.
+                }
+
+                try { RegCloseKey(hKey); } catch { }
+                if (refAdded)
+                {
+                    try { ev.SafeWaitHandle.DangerousRelease(); } catch { }
+                }
+                ev.Dispose();
             }
 
-            if (openKeys.Count == 0)
-            {
-                return;
-            }
-
-            var waitHandles = new WaitHandle[keyEvents.Count + 1];
+            var waitHandles = new WaitHandle[entries.Count + 1];
             waitHandles[0] = _stopEvent;
-            for (int i = 0; i < keyEvents.Count; i++)
+            for (int i = 0; i < entries.Count; i++)
             {
-                waitHandles[i + 1] = keyEvents[i];
+                waitHandles[i + 1] = entries[i].Event;
             }
 
             while (!_stopEvent.WaitOne(0))
             {
-                int idx = WaitHandle.WaitAny(waitHandles);
+                int idx = WaitHandle.WaitAny(waitHandles, TermServiceCheckIntervalMs);
                 if (idx == 0)
                 {
                     break;
                 }
+                if (idx == WaitHandle.WaitTimeout)
+                {
+                    // Periodic lightweight TermService health check (catches manual service stops without registry edits).
+                    CheckSnapshotDiffNow();
+                    continue;
+                }
 
                 int keyIdx = idx - 1;
-                if (keyIdx >= 0 && keyIdx < openKeys.Count)
+                if (keyIdx >= 0 && keyIdx < entries.Count)
                 {
                     // Re-arm notification on the same worker thread immediately so no subsequent edits are missed.
+                    var entry = entries[keyIdx];
                     _ = RegNotifyChangeKeyValue(
-                        openKeys[keyIdx],
+                        entry.HKey,
                         false,
                         RegNotifyChangeLastSet,
-                        keyEvents[keyIdx].SafeWaitHandle.DangerousGetHandle(),
+                        entry.RawEventHandle,
                         true);
                     ScheduleDebouncedCheck();
                 }
@@ -153,13 +260,9 @@ public sealed class HostConfigWatcher : IDisposable
         }
         finally
         {
-            foreach (IntPtr hKey in openKeys)
+            foreach (var entry in entries)
             {
-                try { RegCloseKey(hKey); } catch { }
-            }
-            foreach (var ev in keyEvents)
-            {
-                try { ev.Dispose(); } catch { }
+                entry.Dispose();
             }
         }
     }
@@ -169,12 +272,12 @@ public sealed class HostConfigWatcher : IDisposable
         lock (_timerLock)
         {
             if (_disposed) return;
-            _debounceTimer ??= new System.Threading.Timer(_ => OnDebounceElapsed(), null, Timeout.Infinite, Timeout.Infinite);
+            _debounceTimer ??= new System.Threading.Timer(_ => CheckSnapshotDiffNow(), null, Timeout.Infinite, Timeout.Infinite);
             _debounceTimer.Change(DebounceMs, Timeout.Infinite);
         }
     }
 
-    private void OnDebounceElapsed()
+    private void CheckSnapshotDiffNow()
     {
         HostRegistrySnapshot current;
         lock (_timerLock)
@@ -200,8 +303,11 @@ public sealed class HostConfigWatcher : IDisposable
             _debounceTimer = null;
         }
         try { _stopEvent.Set(); } catch { }
-        try { _workerThread?.Join(800); } catch { }
-        try { _stopEvent.Dispose(); } catch { }
+        try { _workerThread?.Join(1500); } catch { }
+        if (_workerThread is null || !_workerThread.IsAlive)
+        {
+            try { _stopEvent.Dispose(); } catch { }
+        }
     }
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = false)]

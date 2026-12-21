@@ -2111,7 +2111,8 @@ public partial class MainWindow : Window
     private async Task OnHostRegistryChangedAsync(HostRegistrySnapshot snapshot)
     {
         if (_hostConfigMutationInProgress || _upgradeExecuting) return;
-        AppendLog("info", $"检测到系统共享或远程桌面注册表变化（forceguest={snapshot.ForceGuest?.ToString() ?? "未设"}，UserAuthentication={snapshot.UserAuthentication?.ToString() ?? "未设"}，fDenyTSConnections={snapshot.DenyTsConnections?.ToString() ?? "未设"}），正在复核本机被控状态...");
+        string termSvc = snapshot.TermServiceRunning is bool running ? (running ? "Running" : "Stopped") : "未知";
+        AppendLog("info", $"检测到本机共享或远程桌面状态变化（forceguest={snapshot.ForceGuest?.ToString() ?? "未设"}，UserAuthentication={snapshot.UserAuthentication?.ToString() ?? "未设"}，fDenyTSConnections={snapshot.DenyTsConnections?.ToString() ?? "未设"}，TermService={termSvc}），正在复核本机被控状态...");
         await RefreshLocalHostStatusAsync(allowConflictPrompt: true);
     }
 
@@ -2324,35 +2325,34 @@ public partial class MainWindow : Window
 
         AppendLog("warn", $"[配置监控告警] {dlgTitle}：{dlgDetail}");
 
-        if (_trayIcon is not null)
+        bool mainVisible = IsVisible && WindowState != WindowState.Minimized;
+        if (_trayIcon is not null && !mainVisible)
         {
             _balloonAction = TrayBalloonAction.OpenSetup;
             _trayIcon.ShowBalloonTip(6000, balloonTitle, balloonText, Forms.ToolTipIcon.Warning);
+        }
+
+        // When minimized to tray, avoid interrupting full-screen apps/meetings with a Topmost modal popup;
+        // rely on the clickable tray balloon + sidebar warning dot + Setup quick-fix banner instead.
+        if (!mainVisible)
+        {
+            return;
         }
 
         _hostAlertDialogOpen = true;
         HostConfigAlertAction action;
         try
         {
-            bool mainVisible = IsVisible && WindowState != WindowState.Minimized;
             var dlg = new HostConfigAlertDialog(
                 dlgTitle,
                 dlgSubtitle,
                 dlgDetail,
                 dlgRepairNote,
-                EngineClient.IsCurrentProcessAdmin() ? "立即自动修复" : "提权并自动修复");
-
-            if (mainVisible)
+                EngineClient.IsCurrentProcessAdmin() ? "立即自动修复" : "提权并自动修复")
             {
-                dlg.Owner = this;
-                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            }
-            else
-            {
-                dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-                dlg.Topmost = true;
-                dlg.ShowInTaskbar = true;
-            }
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner
+            };
 
             dlg.ShowDialog();
             action = dlg.SelectedAction;

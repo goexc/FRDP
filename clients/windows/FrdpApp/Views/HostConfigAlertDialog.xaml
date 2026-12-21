@@ -2,12 +2,12 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Style="{StaticResource AppWindowStyle}"
-        Title="FRDP 系统配置冲突提醒" Height="305" Width="530"
-        WindowStartupLocation="CenterScreen" ResizeMode="NoResize">
+        Title="FRDP 系统配置冲突提醒" Width="530" SizeToContent="Height" MinHeight="270" MaxHeight="520"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
     <Grid Margin="22">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -30,7 +30,7 @@
         </Grid>
 
         <Border Grid.Row="1" Background="{StaticResource WarningBg}" BorderBrush="{StaticResource WarningBorder}"
-                BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,16">
+                BorderThickness="1" CornerRadius="8" Padding="14,12" MinHeight="96" Margin="0,0,0,16">
             <StackPanel VerticalAlignment="Center">
                 <TextBlock x:Name="TxtDetail" Foreground="{StaticResource WarningText}" FontSize="12.5" LineHeight="20" TextWrapping="Wrap"/>
                 <TextBlock x:Name="TxtRepairNote" Foreground="{StaticResource TextSecondary}" FontSize="11.5" Margin="0,8,0,0" TextWrapping="Wrap"/>
