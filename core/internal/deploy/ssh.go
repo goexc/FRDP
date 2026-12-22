@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -44,6 +45,9 @@ func (e *HostKeyMismatchError) Error() string {
 type SSHSession struct {
 	Client      *ssh.Client
 	Fingerprint string
+
+	stopOnce      sync.Once
+	keepaliveStop chan struct{}
 }
 
 func DialSSH(creds schema.SSHCredentials) (*SSHSession, error) {
@@ -113,10 +117,32 @@ func DialSSH(creds schema.SSHCredentials) (*SSHSession, error) {
 		return nil, fmt.Errorf("SSH 连接 %s 失败: %w", addr, err)
 	}
 
-	return &SSHSession{
-		Client:      client,
-		Fingerprint: capturedFP,
-	}, nil
+	sess := &SSHSession{
+		Client:        client,
+		Fingerprint:   capturedFP,
+		keepaliveStop: make(chan struct{}),
+	}
+	go sess.keepaliveLoop()
+	return sess, nil
+}
+
+func (s *SSHSession) keepaliveLoop() {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.keepaliveStop:
+			return
+		case <-ticker.C:
+			if s.Client == nil {
+				return
+			}
+			_, _, err := s.Client.SendRequest("keepalive@openssh.com", true, nil)
+			if err != nil {
+				return
+			}
+		}
+	}
 }
 
 func buildAuthMethods(creds schema.SSHCredentials) ([]ssh.AuthMethod, error) {
@@ -182,10 +208,16 @@ func buildAuthMethods(creds schema.SSHCredentials) ([]ssh.AuthMethod, error) {
 }
 
 func (s *SSHSession) Close() error {
-	if s.Client != nil {
-		return s.Client.Close()
-	}
-	return nil
+	var err error
+	s.stopOnce.Do(func() {
+		if s.keepaliveStop != nil {
+			close(s.keepaliveStop)
+		}
+		if s.Client != nil {
+			err = s.Client.Close()
+		}
+	})
+	return err
 }
 
 // RemoteIPv4 returns the connected SSH peer IPv4 address, or empty if unavailable or IPv6-only.
@@ -208,8 +240,14 @@ func (s *SSHSession) RemoteIPv4() string {
 	return v4.String()
 }
 
-// RunScript runs a POSIX shell script cleanly via `sh -s` regardless of the remote user's login shell (zsh/bash/dash).
+// RunScript runs a POSIX shell script cleanly via `sh -s` with a default 90s timeout
+// regardless of the remote user's login shell (zsh/bash/dash).
 func (s *SSHSession) RunScript(script string) (stdout string, stderr string, err error) {
+	return s.RunScriptWithTimeout(script, 90*time.Second)
+}
+
+// RunScriptWithTimeout runs a POSIX shell script via `sh -s` and aborts cleanly if timeout elapses.
+func (s *SSHSession) RunScriptWithTimeout(script string, timeout time.Duration) (stdout string, stderr string, err error) {
 	sess, err := s.Client.NewSession()
 	if err != nil {
 		return "", "", err
@@ -224,8 +262,31 @@ func (s *SSHSession) RunScript(script string) (stdout string, stderr string, err
 	sess.Stdout = &outBuf
 	sess.Stderr = &errBuf
 
-	err = sess.Run("sh -s")
-	return outBuf.String(), errBuf.String(), err
+	if timeout <= 0 {
+		err = sess.Run("sh -s")
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Run("sh -s")
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case err = <-done:
+		return outBuf.String(), errBuf.String(), err
+	case <-timer.C:
+		_ = sess.Signal(ssh.SIGKILL)
+		_ = sess.Close()
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+		}
+		return outBuf.String(), errBuf.String(), fmt.Errorf("远端 SSH 命令执行超时（%s）", timeout)
+	}
 }
 
 // UploadFileSFTP uploads a local file via SFTP, returning its SHA-256 hex digest.
@@ -287,7 +348,28 @@ func (s *SSHSession) UploadFileSFTP(localPath, remotePath string, perm os.FileMo
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// WriteBytesSFTP writes content directly to remotePath via SFTP with strict permissions (never exposed in shell args).
+// ReadBytesSFTP reads up to maxBytes from remotePath via SFTP.
+func (s *SSHSession) ReadBytesSFTP(remotePath string, maxBytes int64) ([]byte, error) {
+	sc, err := sftp.NewClient(s.Client)
+	if err != nil {
+		return nil, fmt.Errorf("建立 SFTP 会话失败: %w", err)
+	}
+	defer sc.Close()
+
+	f, err := sc.Open(remotePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if maxBytes <= 0 {
+		maxBytes = 256 * 1024
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+// WriteBytesSFTP writes content directly to remotePath via SFTP with strict permissions
+// enforced BEFORE any bytes are written so secret files are never transiently world-readable.
 func (s *SSHSession) WriteBytesSFTP(content []byte, remotePath string, perm os.FileMode) error {
 	sc, err := sftp.NewClient(s.Client)
 	if err != nil {
@@ -300,6 +382,10 @@ func (s *SSHSession) WriteBytesSFTP(content []byte, remotePath string, perm os.F
 		return fmt.Errorf("SFTP 创建远端文件 %s 失败: %w", remotePath, err)
 	}
 	defer dst.Close()
+
+	if err := dst.Chmod(perm); err != nil {
+		return fmt.Errorf("SFTP 预设 %s 权限失败: %w", remotePath, err)
+	}
 
 	normalized := bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
 	if _, err := dst.Write(normalized); err != nil {

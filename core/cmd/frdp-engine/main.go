@@ -183,10 +183,11 @@ func cmdUndeploy(emitter *schema.EventEmitter) error {
 	emitter.AddSecret(req.SSH.KeyPassphrase)
 	emitter.AddSecret(req.SSH.PrivateKeyPEM)
 
-	if err := deploy.UndeployRelay(req, emitter); err != nil {
+	res, err := deploy.UndeployRelay(req, emitter)
+	if err != nil {
 		return err
 	}
-	emitter.Result(map[string]any{"cleaned": true}, "已清理远端 frps-rdp")
+	emitter.Result(res, res.Message)
 	return nil
 }
 

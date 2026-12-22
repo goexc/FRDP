@@ -68,8 +68,8 @@ else
 fi
 if [ -f /etc/systemd/system/frdp-stun.service ]; then
   echo "KEY:FRDPSTUN_INSTALLED=1"
-  echo "KEY:FRDPSTUN_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-stun.service 2>/dev/null | head -n1 | sed -nE 's/.*--port[[:space:]]+([0-9]+).*/\1/p' || true)"
-  echo "KEY:FRDPSTUN_ALT_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-stun.service 2>/dev/null | head -n1 | sed -nE 's/.*--alt-port[[:space:]]+([0-9]+).*/\1/p' || true)"
+  echo "KEY:FRDPSTUN_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-stun.service 2>/dev/null | head -n1 | sed -nE 's/.*--port[[:space:]=]+([0-9]+).*/\1/p' || true)"
+  echo "KEY:FRDPSTUN_ALT_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-stun.service 2>/dev/null | head -n1 | sed -nE 's/.*--alt-port[[:space:]=]+([0-9]+).*/\1/p' || true)"
 else
   echo "KEY:FRDPSTUN_INSTALLED=0"
   echo "KEY:FRDPSTUN_PORT=0"
@@ -90,16 +90,28 @@ echo "SECTION:END"
 `
 
 // InspectServer performs a strictly read-only preflight audit of the remote Linux server.
-// Optional stunPorts checks UDP port conflicts for self-hosted STUN deployment.
+// Optional stunPorts checks UDP port conflicts for dedicated self-hosted FRDP STUN deployment.
 func InspectServer(sess *SSHSession, host string, desiredPort int, stunPorts ...int) (schema.ServerInspection, error) {
-	insp := schema.ServerInspection{
-		Host:            host,
-		HostFingerprint: sess.Fingerprint,
-	}
+	insp, _, err := inspectServerWithPortLines(sess, host, desiredPort, stunPorts...)
+	return insp, err
+}
 
+func inspectServerWithPortLines(sess *SSHSession, host string, desiredPort int, stunPorts ...int) (schema.ServerInspection, []string, error) {
 	stdout, stderr, err := sess.RunScript(inspectScript)
 	if err != nil {
-		return insp, fmt.Errorf("远程巡检脚本执行失败: %w (%s)", err, strings.TrimSpace(stderr))
+		return schema.ServerInspection{
+			Host:            host,
+			HostFingerprint: sess.Fingerprint,
+		}, nil, fmt.Errorf("远程巡检脚本执行失败: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	insp, portLines := parseInspectOutput(stdout, host, sess.Fingerprint, desiredPort, stunPorts...)
+	return insp, portLines, nil
+}
+
+func parseInspectOutput(stdout, host, fingerprint string, desiredPort int, stunPorts ...int) (schema.ServerInspection, []string) {
+	insp := schema.ServerInspection{
+		Host:            host,
+		HostFingerprint: fingerprint,
 	}
 
 	var portLines []string
@@ -189,7 +201,7 @@ func InspectServer(sess *SSHSession, host string, desiredPort int, stunPorts ...
 	if len(stunPorts) > 0 {
 		insp.StunPortConflicts = parseSSUDPConflicts(portLines, stunPorts...)
 	}
-	return insp, nil
+	return insp, portLines
 }
 
 func normalizeArch(raw string) string {

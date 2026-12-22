@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -12,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/nathole"
+	"github.com/fatedier/frp/server"
 
 	"github.com/frdp/core/internal/schema"
 )
@@ -72,8 +75,10 @@ func TestFrpsVersionCompatibilityAndURL(t *testing.T) {
 		want bool
 	}{
 		{"0.72.0", true},
-		{"v0.58.0", true},
+		{"v0.72.1", true},
 		{"1.0.0", true},
+		{"v0.71.9", false},
+		{"v0.58.0", false},
 		{"0.57.9", false},
 		{"0.51.3", false},
 		{"", false},
@@ -201,11 +206,15 @@ func TestRenderStunScriptAndSystemdUnit(t *testing.T) {
 	script := RenderStunScript()
 	for _, want := range []string{
 		"#!/usr/bin/env python3",
-		"from typing import Optional",
+		"from typing import Optional, Tuple",
 		"MAGIC_COOKIE = 0x2112A442",
 		"ATTR_XOR_MAPPED_ADDRESS = 0x0020",
 		"ATTR_OTHER_ADDRESS = 0x802C",
 		"ATTR_CHANGED_ADDRESS = 0x0005",
+		"class PerIPRateLimiter:",
+		"DEFAULT_RATE_PER_SEC = 5.0",
+		"DEFAULT_BURST = 20.0",
+		"DEFAULT_MAX_IPS = 4096",
 		"--self-test",
 	} {
 		if !strings.Contains(script, want) {
@@ -224,8 +233,11 @@ func TestRenderStunScriptAndSystemdUnit(t *testing.T) {
 		"User=frp-rdp",
 		"Group=frp-rdp",
 		"ExecStart=/usr/bin/python3 -u /opt/frp-rdp/frdp-stun.py --public-ip 203.0.113.10 --port 7101 --alt-port 7102",
+		"OOMScoreAdjust=-500",
 		"NoNewPrivileges=true",
+		"PrivateTmp=true",
 		"ProtectSystem=strict",
+		"ProtectHome=true",
 		"ReadOnlyPaths=/opt/frp-rdp",
 	} {
 		if !strings.Contains(unit, want) {
@@ -257,22 +269,107 @@ func TestParseSSUDPConflictsAndStunOwnership(t *testing.T) {
 		t.Fatalf("expected 2 UDP conflicts (ignoring tcp:7101), got %v", conflicts)
 	}
 
+	// Dedicated frdp-stun PID ownership -> recognized for ForceReplace.
 	own := schema.ServerInspection{
+		FrdpStunInstalled: true,
 		FrdpStunActive:    true,
 		FrdpStunPID:       456,
+		FrdpStunPort:      7101,
+		FrdpStunAltPort:   7102,
 		StunPortConflicts: conflicts,
 	}
 	if !allStunConflictsOwnedByFrdpStun(own) {
 		t.Fatalf("expected UDP conflicts owned by frdp-stun pid=456")
 	}
 
-	foreign := schema.ServerInspection{
+	// Substring/prefix PID trap (pid=45 must NEVER match pid=456).
+	prefixTrap := schema.ServerInspection{
 		FrdpStunActive:    true,
 		FrdpStunPID:       45,
 		StunPortConflicts: conflicts,
 	}
-	if allStunConflictsOwnedByFrdpStun(foreign) {
+	if allStunConflictsOwnedByFrdpStun(prefixTrap) {
 		t.Fatalf("pid=456 must not match frdp-stun pid=45")
+	}
+
+	// Mixed own + foreign conflict -> MUST be rejected.
+	mixedConflicts := []string{
+		`udp 0.0.0.0:7101 (0.0.0.0:* users:(("python3",pid=456,fd=4)))`,
+		`udp 0.0.0.0:7102 (0.0.0.0:* users:(("other-app",pid=999,fd=5)))`,
+	}
+	mixed := schema.ServerInspection{
+		FrdpStunActive:    true,
+		FrdpStunPID:       456,
+		StunPortConflicts: mixedConflicts,
+	}
+	if allStunConflictsOwnedByFrdpStun(mixed) {
+		t.Fatalf("mixed own + foreign UDP conflicts must be rejected")
+	}
+}
+
+func TestParseInspectOutputDedicatedStun(t *testing.T) {
+	stdout := strings.Join([]string{
+		"KEY:OS=Ubuntu 22.04 LTS",
+		"KEY:KERNEL=6.1.0",
+		"KEY:ARCH=x86_64",
+		"KEY:MEM=2048,1024",
+		"KEY:DISK=20G",
+		"KEY:BBR=bbr",
+		"KEY:QDISC=fq",
+		"KEY:FWTYPE=ufw",
+		"KEY:PYTHON3_PATH=/usr/bin/python3",
+		"KEY:PYTHON3_VER=Python 3.10.12",
+		"KEY:FRDPSTUN_INSTALLED=1",
+		"KEY:FRDPSTUN_ACTIVE=1",
+		"KEY:FRDPSTUN_PID=789",
+		"KEY:FRDPSTUN_PORT=7101",
+		"KEY:FRDPSTUN_ALT_PORT=7102",
+		"SECTION:PORTS",
+		`Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process`,
+		`udp   UNCONN 0      0      0.0.0.0:7101       0.0.0.0:*        users:(("python3",pid=789,fd=4))`,
+		`udp   UNCONN 0      0      0.0.0.0:7102       0.0.0.0:*        users:(("python3",pid=789,fd=5))`,
+		"SECTION:SERVICES",
+		"frdp-stun.service",
+		"SECTION:END",
+	}, "\n")
+
+	insp, _ := parseInspectOutput(stdout, "203.0.113.10", "SHA256:test", 7100, 7101, 7102)
+	if !insp.FrdpStunInstalled || !insp.FrdpStunActive || insp.FrdpStunPID != 789 {
+		t.Fatalf("unexpected dedicated frdp-stun state: %+v", insp)
+	}
+	if insp.FrdpStunPort != 7101 || insp.FrdpStunAltPort != 7102 {
+		t.Fatalf("unexpected frdp-stun ports: %d/%d", insp.FrdpStunPort, insp.FrdpStunAltPort)
+	}
+	if !allStunConflictsOwnedByFrdpStun(insp) {
+		t.Fatalf("expected inspect UDP conflicts on 7101/7102 to match frdp-stun pid=789")
+	}
+}
+
+func TestUndeployScriptDedicatedIsolation(t *testing.T) {
+	script := RenderUndeployScript(7100, 7101, 7102)
+	for _, want := range []string{
+		"systemctl disable --now frps-rdp.service",
+		"systemctl disable --now frdp-stun.service",
+		"rm -f /etc/systemd/system/frps-rdp.service /etc/systemd/system/frdp-stun.service",
+		"rm -rf /etc/frp-rdp /opt/frp-rdp",
+		"userdel frp-rdp",
+		`remove-port="${STUN_PORT}/udp"`,
+		`remove-port="${STUN_ALT_PORT}/udp"`,
+		"CLEANED_OK",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("undeploy script missing %q:\n%s", want, script)
+		}
+	}
+	for _, forbidden := range []string{
+		"relay-stun",
+		"/opt/relay-stun",
+		"/etc/relay-stun",
+		"consumers.d",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("dedicated undeploy script must NOT touch %q:\n%s", forbidden, script)
+		}
 	}
 }
 
@@ -404,7 +501,7 @@ func TestPythonStunScriptSelfTestAndLiveInterop(t *testing.T) {
 		t.Fatalf("write script: %v", err)
 	}
 
-	// 1. Verify built-in --self-test passes.
+	// 1. Verify built-in --self-test passes (packet codec, malformed drop, and token-bucket rate limiter).
 	out, err := exec.Command(pyBin, scriptPath, "--self-test", "--public-ip", "127.0.0.1", "--port", "7101", "--alt-port", "7102").CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "SELF_TEST_OK") {
 		t.Fatalf("frdp-stun.py --self-test failed: err=%v out=%s", err, string(out))
@@ -460,5 +557,212 @@ func TestPythonStunScriptSelfTestAndLiveInterop(t *testing.T) {
 	}
 	if len(addrs) != 2 {
 		t.Fatalf("expected 2 addresses from live frdp-stun.py, got %v", addrs)
+	}
+
+	// 3. Verify live per-IP UDP burst/rate limiting drops excess rapid requests.
+	rp1 := pickFreeUDP()
+	rp2 := pickFreeUDP()
+	if rp1 == rp2 {
+		rp2 = pickFreeUDP()
+	}
+	rlCmd := exec.Command(pyBin, "-u", scriptPath, "--listen", "127.0.0.1", "--public-ip", "127.0.0.1", "--port", strconv.Itoa(rp1), "--alt-port", strconv.Itoa(rp2), "--rate", "0.5", "--burst", "3")
+	if err := rlCmd.Start(); err != nil {
+		t.Fatalf("start rate-limited frdp-stun.py: %v", err)
+	}
+	defer func() {
+		_ = rlCmd.Process.Kill()
+		_, _ = rlCmd.Process.Wait()
+	}()
+
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: rp1}
+	probeConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp for rate test: %v", err)
+	}
+	defer probeConn.Close()
+
+	reqPkt := make([]byte, 20)
+	binary.BigEndian.PutUint16(reqPkt[0:2], 0x0001)
+	binary.BigEndian.PutUint16(reqPkt[2:4], 0)
+	binary.BigEndian.PutUint32(reqPkt[4:8], 0x2112a442)
+
+	// Wait for rate-limited server socket to come up using one packet (consumes 1 of 3 burst tokens).
+	buf := make([]byte, 512)
+	started := false
+	for i := 0; i < 20; i++ {
+		reqPkt[19] = byte(i)
+		_, _ = probeConn.WriteToUDP(reqPkt, rAddr)
+		_ = probeConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if n, _, rerr := probeConn.ReadFromUDP(buf); rerr == nil && n == 68 {
+			started = true
+			break
+		}
+	}
+	if !started {
+		t.Fatalf("rate-limited frdp-stun.py did not start responding")
+	}
+
+	// Send 6 rapid requests immediately: at most 2 more should pass (total 3 burst), remainder must be dropped.
+	replies := 0
+	for i := 0; i < 6; i++ {
+		reqPkt[18] = byte(i + 1)
+		_, _ = probeConn.WriteToUDP(reqPkt, rAddr)
+	}
+	for {
+		_ = probeConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		n, _, rerr := probeConn.ReadFromUDP(buf)
+		if rerr != nil {
+			break
+		}
+		if n == 68 {
+			replies++
+		}
+	}
+	if replies > 3 {
+		t.Fatalf("expected live rate limiter (burst=3) to drop excess packets, got %d extra replies", replies)
+	}
+}
+
+func TestRelayTLSCertBundleAndWireV2VersionCheck(t *testing.T) {
+	caPEM, srvPEM, srvKeyPEM, fp, err := GenerateRelayTLSBundle("relay.example.com", "203.0.113.10")
+	if err != nil {
+		t.Fatalf("GenerateRelayTLSBundle failed: %v", err)
+	}
+	if !strings.Contains(caPEM, "BEGIN CERTIFICATE") || !strings.Contains(srvPEM, "BEGIN CERTIFICATE") || !strings.Contains(srvKeyPEM, "BEGIN PRIVATE KEY") {
+		t.Fatalf("unexpected PEM bundle format")
+	}
+	if !strings.HasPrefix(fp, "SHA256:") || fp != CertSHA256Fingerprint(caPEM) {
+		t.Fatalf("fingerprint mismatch: got %q want %q", fp, CertSHA256Fingerprint(caPEM))
+	}
+	if !ValidateRelayCertBundleForHost(caPEM, srvPEM, "relay.example.com", "203.0.113.10") {
+		t.Fatalf("expected cert bundle valid for relay.example.com")
+	}
+	if !ValidateRelayCertBundleForHost(caPEM, srvPEM, "203.0.113.10", "") {
+		t.Fatalf("expected cert bundle valid for public IP SAN 203.0.113.10")
+	}
+	if ValidateRelayCertBundleForHost(caPEM, srvPEM, "evil.example.net", "") {
+		t.Fatalf("expected cert bundle to fail validation for unrelated hostname")
+	}
+
+	tomlTLS := RenderFrpsTomlWithTLS(7100, "tok", RemoteServerCertFile, RemoteServerKeyFile)
+	for _, want := range []string{
+		`transport.tls.force = true`,
+		`transport.tls.certFile = "/etc/frp-rdp/server.crt"`,
+		`transport.tls.keyFile = "/etc/frp-rdp/server.key"`,
+	} {
+		if !strings.Contains(tomlTLS, want) {
+			t.Fatalf("missing %q in RenderFrpsTomlWithTLS:\n%s", want, tomlTLS)
+		}
+	}
+
+	if !IsWireV2CompatibleFrpsVersion("0.72.0") || !IsWireV2CompatibleFrpsVersion("v1.0.0") {
+		t.Fatalf("expected >=0.72.0 compatible with Wire v2")
+	}
+	if IsWireV2CompatibleFrpsVersion("0.71.9") || IsWireV2CompatibleFrpsVersion("0.65.0") {
+		t.Fatalf("expected <0.72.0 incompatible with Wire v2")
+	}
+}
+
+func TestParallelProbeRelayWithPinnedTLSAndSTUN(t *testing.T) {
+	caPEM, srvPEM, srvKeyPEM, _, err := GenerateRelayTLSBundle("127.0.0.1", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GenerateRelayTLSBundle: %v", err)
+	}
+	wrongCA, _, _, _, err := GenerateRelayTLSBundle("127.0.0.1", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GenerateRelayTLSBundle wrongCA: %v", err)
+	}
+
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "server.crt")
+	keyFile := filepath.Join(dir, "server.key")
+	if err := os.WriteFile(certFile, []byte(srvPEM), 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyFile, []byte(srvKeyPEM), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	token := "probe-parallel-token-0123456789"
+	srvCfg := &v1.ServerConfig{
+		BindAddr:     "127.0.0.1",
+		BindPort:     port,
+		QUICBindPort: port,
+		Auth: v1.AuthServerConfig{
+			Method: v1.AuthMethodToken,
+			Token:  token,
+		},
+		Transport: v1.ServerTransportConfig{
+			TLS: v1.TLSServerConfig{
+				Force: true,
+				TLSConfig: v1.TLSConfig{
+					CertFile: certFile,
+					KeyFile:  keyFile,
+				},
+			},
+		},
+		Log: v1.LogConfig{
+			To:    "console",
+			Level: "error",
+		},
+	}
+	if err := srvCfg.Complete(); err != nil {
+		t.Fatalf("srvCfg.Complete: %v", err)
+	}
+	frpsSvc, err := server.NewService(srvCfg)
+	if err != nil {
+		t.Fatalf("server.NewService: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go frpsSvc.Run(ctx)
+	defer frpsSvc.Close()
+	time.Sleep(250 * time.Millisecond)
+
+	stunPrimary, _, stopStun := startLocalTestStunServer(t, true)
+	defer stopStun()
+
+	res := ProbeRelay(schema.ProbeRequest{
+		ServerAddr:   "127.0.0.1",
+		ServerPort:   port,
+		AuthToken:    token,
+		WireProtocol: "v2",
+		TlsCaCertPem: caPEM,
+		StunServer:   stunPrimary,
+		TimeoutSec:   4,
+	})
+	if !res.TCPOK || !res.QUICOK || !res.StunOK || res.WireProtocol != "v2" || !res.TlsVerified {
+		t.Fatalf("expected parallel ProbeRelay TCP+QUIC+STUN+Wire v2+TLS verified to pass, got %+v", res)
+	}
+
+	badRes := ProbeRelay(schema.ProbeRequest{
+		ServerAddr:   "127.0.0.1",
+		ServerPort:   port,
+		AuthToken:    token,
+		WireProtocol: "v2",
+		TlsCaCertPem: wrongCA,
+		TimeoutSec:   3,
+	})
+	if badRes.TCPOK || badRes.QUICOK {
+		t.Fatalf("expected ProbeRelay with mismatched pinned CA to fail both TCP and QUIC, got %+v", badRes)
+	}
+
+	noCARes := ProbeRelay(schema.ProbeRequest{
+		ServerAddr:   "127.0.0.1",
+		ServerPort:   port,
+		AuthToken:    token,
+		WireProtocol: "v2",
+		TlsCaCertPem: "",
+		TimeoutSec:   2,
+	})
+	if noCARes.TCPOK || noCARes.QUICOK || noCARes.TlsVerified || !strings.Contains(noCARes.Summary, "TLS CA") {
+		t.Fatalf("expected ProbeRelay without CA to fail cleanly with TLS CA error, got %+v", noCARes)
 	}
 }

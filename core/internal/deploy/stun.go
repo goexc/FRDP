@@ -15,6 +15,7 @@ import (
 const (
 	RemoteStunScript      = "/opt/frp-rdp/frdp-stun.py"
 	RemoteStunSystemdUnit = "/etc/systemd/system/frdp-stun.service"
+	RemoteStunServiceName = "frdp-stun.service"
 )
 
 // ShouldDeployStun returns true when self-hosted STUN deployment is enabled (default true when nil).
@@ -119,20 +120,23 @@ func ResolvePublicIPv4(host string, sess *SSHSession) (string, error) {
 }
 
 // RenderStunScript returns a zero-dependency Python 3 stdlib RFC 5389 / RFC 5780 STUN Binding server.
-// It only responds to strictly valid STUN Binding Requests (no TURN relay, no amplification vector)
-// and advertises OTHER-ADDRESS / CHANGED-ADDRESS across two UDP ports for FRP v0.72.0 nathole discovery.
+// It only responds to strictly valid STUN Binding Requests (no TURN relay, no amplification vector),
+// enforces per-source-IP token-bucket rate limiting with bounded memory, and advertises
+// OTHER-ADDRESS / CHANGED-ADDRESS across two UDP ports for FRDP P2P nathole discovery.
 func RenderStunScript() string {
 	return `#!/usr/bin/env python3
 """FRDP lightweight stateless STUN Binding server (RFC 5389 / RFC 5780)."""
 
 import argparse
+from collections import OrderedDict
 import ipaddress
 import selectors
 import signal
 import socket
 import struct
 import sys
-from typing import Optional
+import time
+from typing import Optional, Tuple
 
 MAGIC_COOKIE = 0x2112A442
 BINDING_REQUEST = 0x0001
@@ -142,6 +146,65 @@ ATTR_MAPPED_ADDRESS = 0x0001
 ATTR_CHANGED_ADDRESS = 0x0005
 ATTR_XOR_MAPPED_ADDRESS = 0x0020
 ATTR_OTHER_ADDRESS = 0x802C
+
+DEFAULT_RATE_PER_SEC = 5.0
+DEFAULT_BURST = 20.0
+DEFAULT_MAX_IPS = 4096
+DEFAULT_IDLE_TTL = 60.0
+DEFAULT_CLEANUP_INTERVAL = 30.0
+
+
+class PerIPRateLimiter:
+    """Lightweight per-source-IP token bucket with bounded table size and periodic idle eviction."""
+
+    def __init__(
+        self,
+        rate: float = DEFAULT_RATE_PER_SEC,
+        burst: float = DEFAULT_BURST,
+        max_entries: int = DEFAULT_MAX_IPS,
+        idle_ttl: float = DEFAULT_IDLE_TTL,
+        cleanup_interval: float = DEFAULT_CLEANUP_INTERVAL,
+    ) -> None:
+        self.rate = max(0.1, float(rate))
+        self.burst = max(1.0, float(burst))
+        self.max_entries = max(1, int(max_entries))
+        self.idle_ttl = max(1.0, float(idle_ttl))
+        self.cleanup_interval = max(1.0, float(cleanup_interval))
+        self._buckets = OrderedDict()  # type: OrderedDict[str, Tuple[float, float]]
+        self._last_cleanup = time.monotonic()
+
+    def _evict_stale(self, now: float) -> None:
+        self._last_cleanup = now
+        stale = [ip for ip, item in self._buckets.items() if (now - item[1]) >= self.idle_ttl]
+        for ip in stale:
+            del self._buckets[ip]
+
+    def allow(self, ip: str, now: Optional[float] = None) -> bool:
+        if now is None:
+            now = time.monotonic()
+        if (now - self._last_cleanup) >= self.cleanup_interval:
+            self._evict_stale(now)
+
+        entry = self._buckets.get(ip)
+        if entry is None:
+            if len(self._buckets) >= self.max_entries:
+                self._evict_stale(now)
+                while len(self._buckets) >= self.max_entries:
+                    self._buckets.popitem(last=False)
+            tokens = self.burst
+        else:
+            tokens, last_ts = entry
+            elapsed = now - last_ts
+            if elapsed > 0.0:
+                tokens = min(self.burst, tokens + elapsed * self.rate)
+            self._buckets.move_to_end(ip)
+
+        if tokens < 1.0:
+            self._buckets[ip] = (tokens, now)
+            return False
+
+        self._buckets[ip] = (tokens - 1.0, now)
+        return True
 
 
 def pack_ipv4_attr(attr_type: int, ip_bytes: bytes, port: int, xor: bool = False) -> bytes:
@@ -195,6 +258,40 @@ def run_self_test(public_ip_bytes: bytes, port: int, alt_port: int) -> int:
     if build_binding_response(b"invalid-packet", "203.0.113.9", 54321, public_ip_bytes, alt_port) is not None:
         sys.stderr.write("self-test failed: malformed packet not dropped\n")
         return 1
+
+    # Verify per-IP token bucket: burst, throttling, per-IP isolation, refill, and bounded eviction.
+    limiter = PerIPRateLimiter(rate=5.0, burst=20.0, max_entries=4, idle_ttl=10.0, cleanup_interval=5.0)
+    t0 = 1000.0
+    for i in range(20):
+        if not limiter.allow("198.51.100.1", now=t0):
+            sys.stderr.write("self-test failed: burst packet {0} rejected prematurely\n".format(i))
+            return 1
+    if limiter.allow("198.51.100.1", now=t0):
+        sys.stderr.write("self-test failed: packet above burst limit was not throttled\n")
+        return 1
+    if not limiter.allow("198.51.100.2", now=t0):
+        sys.stderr.write("self-test failed: independent source IP was falsely throttled\n")
+        return 1
+    if not limiter.allow("198.51.100.1", now=t0 + 0.25):
+        sys.stderr.write("self-test failed: token refill did not recover after elapsed time\n")
+        return 1
+    if limiter.allow("198.51.100.1", now=t0 + 0.25):
+        sys.stderr.write("self-test failed: steady-state rate limit not enforced after refill\n")
+        return 1
+
+    # Bounded table eviction check.
+    for idx in range(10):
+        limiter.allow("198.51.100.{0}".format(10 + idx), now=t0 + 1.0)
+    if len(limiter._buckets) > 4:
+        sys.stderr.write("self-test failed: rate limiter table exceeded max_entries\n")
+        return 1
+
+    # Idle TTL cleanup check.
+    limiter.allow("198.51.100.99", now=t0 + 25.0)
+    if len(limiter._buckets) != 1:
+        sys.stderr.write("self-test failed: idle rate limiter entries were not evicted\n")
+        return 1
+
     print("SELF_TEST_OK port={0} alt_port={1}".format(port, alt_port))
     return 0
 
@@ -213,7 +310,10 @@ def main() -> int:
     parser.add_argument("--public-ip", required=True, help="Public IPv4 advertised in OTHER-ADDRESS")
     parser.add_argument("--port", type=int, required=True, help="Primary UDP STUN port")
     parser.add_argument("--alt-port", type=int, required=True, help="Secondary UDP STUN port")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in packet codec self-test and exit")
+    parser.add_argument("--rate", type=float, default=DEFAULT_RATE_PER_SEC, help="Sustained packets/sec per source IP")
+    parser.add_argument("--burst", type=float, default=DEFAULT_BURST, help="Burst packet capacity per source IP")
+    parser.add_argument("--max-ips", type=int, default=DEFAULT_MAX_IPS, help="Maximum tracked source IPs")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in packet codec and rate-limit self-test and exit")
     args = parser.parse_args()
 
     try:
@@ -238,6 +338,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
 
+    limiter = PerIPRateLimiter(rate=args.rate, burst=args.burst, max_entries=args.max_ips)
     sock_primary = bind_udp(args.listen, args.port)
     sock_alt = bind_udp(args.listen, args.alt_port)
     sel = selectors.DefaultSelector()
@@ -245,8 +346,8 @@ def main() -> int:
     sel.register(sock_alt, selectors.EVENT_READ, args.port)
 
     print(
-        "frdp-stun listening on {0}:{1} and {0}:{2} (public-ip={3})".format(
-            args.listen, args.port, args.alt_port, args.public_ip
+        "frdp-stun listening on {0}:{1} and {0}:{2} (public-ip={3}, rate={4}/s, burst={5}, max-ips={6})".format(
+            args.listen, args.port, args.alt_port, args.public_ip, args.rate, args.burst, args.max_ips
         ),
         flush=True,
     )
@@ -264,6 +365,8 @@ def main() -> int:
                         break
                     except OSError:
                         break
+                    if not limiter.allow(addr[0]):
+                        continue
                     resp = build_binding_response(data, addr[0], addr[1], public_ip_bytes, other_port)
                     if resp is not None:
                         try:
