@@ -2,10 +2,14 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime/debug"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/fatedier/frp/client"
 	"github.com/fatedier/frp/pkg/config"
@@ -15,6 +19,14 @@ import (
 	"github.com/fatedier/frp/pkg/policy/security"
 
 	"github.com/frdp/core/internal/schema"
+)
+
+const (
+	visitorQuicDialTimeoutSec      = 5
+	visitorTcpDialTimeoutSec       = 10
+	visitorQuicReconnectSwitchWait = 18 * time.Second
+	visitorXtcpMinRetryInterval    = 30
+	visitorXtcpMaxRetriesAnHour    = 30
 )
 
 // IsLoopbackIP checks whether addr is a valid loopback IP address (127.0.0.0/8 or ::1).
@@ -48,7 +60,7 @@ func ResolveLoopbackBindPort(bindAddr string, preferredPort int) (int, error) {
 		bindAddr = "127.0.0.1"
 	}
 	if preferredPort > 0 && preferredPort <= 65535 {
-		ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", bindAddr, preferredPort))
+		ln, err := net.Listen("tcp", net.JoinHostPort(bindAddr, strconv.Itoa(preferredPort)))
 		if err == nil {
 			_ = ln.Close()
 			return preferredPort, nil
@@ -60,6 +72,18 @@ func ResolveLoopbackBindPort(bindAddr string, preferredPort int) (int, error) {
 // BuildVisitorFRPConfigs constructs strictly in-memory FRP v0.72.0 visitor configs:
 // an internal stcp fallback visitor (bindPort = -1) plus an xtcp entry visitor with fallbackTo.
 func BuildVisitorFRPConfigs(req schema.VisitorRequest, bindAddr string, bindPort int) (*v1.ClientCommonConfig, []v1.VisitorConfigurer, error) {
+	return buildVisitorFRPConfigsWithTransport(req, bindAddr, bindPort, req.Host.Protocol, req.Host.WireProtocol, req.Host.StunServer, 0)
+}
+
+func buildVisitorFRPConfigsWithTransport(
+	req schema.VisitorRequest,
+	bindAddr string,
+	bindPort int,
+	overrideProto string,
+	overrideWireProto string,
+	overrideStun string,
+	dialTimeoutSec int64,
+) (*v1.ClientCommonConfig, []v1.VisitorConfigurer, error) {
 	h := req.Host
 	if strings.TrimSpace(h.RelayAddr) == "" || h.RelayPort <= 0 {
 		return nil, nil, fmt.Errorf("无效的中转服务器地址或端口")
@@ -70,18 +94,32 @@ func BuildVisitorFRPConfigs(req schema.VisitorRequest, bindAddr string, bindPort
 	if strings.TrimSpace(h.XtcpProxyName) == "" || strings.TrimSpace(h.StcpProxyName) == "" {
 		return nil, nil, fmt.Errorf("缺少远端 xtcp/stcp 代理名称")
 	}
+	if _, err := ParsePinnedCAPool(h.TlsCaCertPem); err != nil {
+		return nil, nil, err
+	}
 
-	proto := strings.ToLower(strings.TrimSpace(h.Protocol))
+	proto := strings.ToLower(strings.TrimSpace(overrideProto))
 	if proto != "quic" && proto != "tcp" {
 		proto = schema.DefaultProtocol
 	}
-	stun := strings.TrimSpace(h.StunServer)
+	wireProto, err := NormalizeWireProtocol(overrideWireProto)
+	if err != nil {
+		return nil, nil, err
+	}
+	stun := strings.TrimSpace(overrideStun)
 	if stun == "" {
 		stun = schema.DefaultStunServer
 	}
 	fallbackMs := h.FallbackTimeoutMs
 	if fallbackMs <= 0 {
 		fallbackMs = schema.DefaultFallbackMs
+	}
+	if dialTimeoutSec <= 0 {
+		if proto == "quic" {
+			dialTimeoutSec = visitorQuicDialTimeoutSec
+		} else {
+			dialTimeoutSec = visitorTcpDialTimeoutSec
+		}
 	}
 
 	common := &v1.ClientCommonConfig{
@@ -95,7 +133,8 @@ func BuildVisitorFRPConfigs(req schema.VisitorRequest, bindAddr string, bindPort
 		},
 		Transport: v1.ClientTransportConfig{
 			Protocol:          proto,
-			DialServerTimeout: 10,
+			WireProtocol:      wireProto,
+			DialServerTimeout: dialTimeoutSec,
 			TLS: v1.TLSClientConfig{
 				Enable: boolPtr(true),
 			},
@@ -158,6 +197,8 @@ func BuildVisitorFRPConfigs(req schema.VisitorRequest, bindAddr string, bindPort
 			},
 			Protocol:          "quic",
 			KeepTunnelOpen:    h.KeepTunnelOpen,
+			MinRetryInterval:  visitorXtcpMinRetryInterval,
+			MaxRetriesAnHour:  visitorXtcpMaxRetriesAnHour,
 			FallbackTo:        stcpFallbackName,
 			FallbackTimeoutMs: fallbackMs,
 		}
@@ -173,51 +214,222 @@ func BuildVisitorFRPConfigs(req schema.VisitorRequest, bindAddr string, bindPort
 }
 
 // RunVisitor starts an on-demand FRP visitor tunnel bound strictly to loopback.
+// Implements Plan A runtime control-plane QUIC -> TCP fallback (without mutating persisted configs),
+// mandatory WireProtocol v2, strict in-memory TLS CA pinning, and automatic loopback port bind retry.
 func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.EventEmitter) error {
 	debug.SetMemoryLimit(64 * 1024 * 1024)
+
+	if emitter != nil {
+		emitter.AddSecret(req.Host.AuthToken)
+		emitter.AddSecret(req.Host.SecretKey)
+	}
 
 	bindAddr := strings.TrimSpace(req.LocalBindAddr)
 	if !IsLoopbackIP(bindAddr) {
 		bindAddr = "127.0.0.1"
 	}
-	bindPort, err := ResolveLoopbackBindPort(bindAddr, req.LocalBindPort)
-	if err != nil {
-		return fmt.Errorf("分配本地回环端口失败: %w", err)
+	desiredPort := req.LocalBindPort
+
+	proto := strings.ToLower(strings.TrimSpace(req.Host.Protocol))
+	if proto != "quic" && proto != "tcp" {
+		proto = schema.DefaultProtocol
 	}
-
-	common, visitors, err := BuildVisitorFRPConfigs(req, bindAddr, bindPort)
-	if err != nil {
-		return err
-	}
-
-	localAddr := fmt.Sprintf("%s:%d", bindAddr, bindPort)
-	emitter.AddSecret(req.Host.AuthToken)
-	emitter.AddSecret(req.Host.SecretKey)
-
-	hook := NewLogHook(emitter, localAddr)
-	hook.Install()
-
-	emitter.State("connecting", localAddr, "", "", "正在建立中转信令连接...")
-
-	cfgSource := source.NewConfigSource()
-	if err := cfgSource.ReplaceAll(nil, visitors); err != nil {
-		return err
-	}
-	aggregator := source.NewAggregator(cfgSource)
-
-	svr, err := client.NewService(client.ServiceOptions{
-		Common:                 common,
-		ConfigSourceAggregator: aggregator,
-		UnsafeFeatures:         security.NewUnsafeFeatures(nil),
-	})
+	wireProto, err := NormalizeWireProtocol(req.Host.WireProtocol)
 	if err != nil {
 		return err
 	}
+	const tlsVerified = true
+	if _, err := ParsePinnedCAPool(req.Host.TlsCaCertPem); err != nil {
+		return err
+	}
 
-	go func() {
-		<-ctx.Done()
-		svr.Close()
-	}()
+	effectiveStun := strings.TrimSpace(req.Host.StunServer)
+	if effectiveStun == "" {
+		effectiveStun = schema.DefaultStunServer
+	}
+	if !req.ForceRelayOnly {
+		resolvedStun, stunFellBack := ResolveEffectiveStunServer(effectiveStun, schema.DefaultStunServer)
+		if stunFellBack && emitter != nil {
+			emitter.Log("warn", fmt.Sprintf("自建 STUN (%s) 探测不可达，本次会话已自动回退至公共 STUN (%s) 以保障 P2P 打洞。", effectiveStun, resolvedStun))
+		}
+		effectiveStun = resolvedStun
+	}
 
-	return svr.Run(ctx)
+	portRetryUsed := false
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		bindPort, err := ResolveLoopbackBindPort(bindAddr, desiredPort)
+		if err != nil {
+			return fmt.Errorf("分配本地回环端口失败: %w", err)
+		}
+
+		dialTimeout := int64(visitorTcpDialTimeoutSec)
+		if proto == "quic" {
+			dialTimeout = visitorQuicDialTimeoutSec
+		}
+
+		common, visitors, err := buildVisitorFRPConfigsWithTransport(req, bindAddr, bindPort, proto, wireProto, effectiveStun, dialTimeout)
+		if err != nil {
+			return err
+		}
+
+		localAddr := net.JoinHostPort(bindAddr, strconv.Itoa(bindPort))
+		hook := NewLogHook(emitter, localAddr)
+		hook.SetVisitorMode(true)
+		hook.SetTransportInfo(proto, wireProto, tlsVerified)
+
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		var (
+			reasonMu         sync.Mutex
+			bindErrMsg       string
+			midSessionSwitch bool
+			offlineTimer     *time.Timer
+		)
+		stopOfflineTimer := func() {
+			reasonMu.Lock()
+			if offlineTimer != nil {
+				offlineTimer.Stop()
+				offlineTimer = nil
+			}
+			reasonMu.Unlock()
+		}
+
+		hook.SetOnStartError(func(errMsg string) {
+			reasonMu.Lock()
+			if bindErrMsg == "" {
+				bindErrMsg = errMsg
+			}
+			reasonMu.Unlock()
+			attemptCancel()
+		})
+
+		// If a live QUIC control session drops mid-session and cannot recover within 18s,
+		// transparently fall back to TCP + TLS (Plan A) instead of hanging forever on blocked UDP.
+		if proto == "quic" {
+			hook.SetOnTunnelState(func(online bool, _ string) {
+				reasonMu.Lock()
+				defer reasonMu.Unlock()
+				if online {
+					if offlineTimer != nil {
+						offlineTimer.Stop()
+						offlineTimer = nil
+					}
+					return
+				}
+				if offlineTimer == nil && !midSessionSwitch {
+					offlineTimer = time.AfterFunc(visitorQuicReconnectSwitchWait, func() {
+						reasonMu.Lock()
+						midSessionSwitch = true
+						reasonMu.Unlock()
+						attemptCancel()
+					})
+				}
+			})
+		}
+
+		hook.Install()
+		if emitter != nil {
+			emitter.StateWithTransport(
+				"connecting",
+				"dial_relay",
+				localAddr,
+				"",
+				"",
+				proto,
+				wireProto,
+				tlsVerified,
+				fmt.Sprintf("正在建立中转信令连接（%s / Wire %s / TLS CA 强校验）...", strings.ToUpper(proto), wireProto),
+			)
+		}
+
+		cfgSource := source.NewConfigSource()
+		if err := cfgSource.ReplaceAll(nil, visitors); err != nil {
+			stopOfflineTimer()
+			hook.Close()
+			attemptCancel()
+			return err
+		}
+		aggregator := source.NewAggregator(cfgSource)
+
+		svr, err := client.NewService(client.ServiceOptions{
+			Common:                 common,
+			ConfigSourceAggregator: aggregator,
+			UnsafeFeatures:         security.NewUnsafeFeatures(nil),
+			ConnectorCreator:       NewFRDPConnectorCreator(req.Host.TlsCaCertPem),
+		})
+		if err != nil {
+			stopOfflineTimer()
+			hook.Close()
+			attemptCancel()
+			return err
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			<-attemptCtx.Done()
+			svr.Close()
+		}()
+
+		runErr := svr.Run(attemptCtx)
+		attemptCancel()
+		<-closeDone
+		stopOfflineTimer()
+		hook.Close()
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		reasonMu.Lock()
+		gotBindErr := bindErrMsg
+		gotMidSwitch := midSessionSwitch
+		reasonMu.Unlock()
+
+		if gotBindErr != "" {
+			if !portRetryUsed && desiredPort > 0 {
+				portRetryUsed = true
+				desiredPort = 0
+				if emitter != nil {
+					emitter.Log("warn", fmt.Sprintf("首选本地回环端口 %s 绑定失败 (%s)，正在自动切换至空闲回环端口重试...", localAddr, gotBindErr))
+				}
+				continue
+			}
+			return fmt.Errorf("本地回环监听启动失败 (%s): %s", localAddr, gotBindErr)
+		}
+
+		if gotMidSwitch && proto == "quic" {
+			proto = "tcp"
+			if emitter != nil {
+				emitter.Log("warn", "QUIC (UDP) 控制连接断线重连超时，正在自动切换至 TCP + TLS...")
+				emitter.StateWithTransport("connecting", "proto_fallback_tcp", localAddr, "", "", proto, wireProto, tlsVerified, "QUIC 控制面持续不可达，已自动回退至 TCP + TLS 重连...")
+			}
+			continue
+		}
+
+		if runErr == nil {
+			return nil
+		}
+
+		if IsAuthOrTLSCertError(runErr) {
+			return runErr
+		}
+
+		if proto == "quic" && IsQuicTransportFallbackEligible(runErr) {
+			proto = "tcp"
+			if emitter != nil {
+				emitter.Log("warn", fmt.Sprintf("QUIC (UDP) 控制面登录失败 (%v)，按方案 A 自动无感回退至 TCP + TLS 重连...", runErr))
+				emitter.StateWithTransport("connecting", "proto_fallback_tcp", localAddr, "", "", proto, wireProto, tlsVerified, "QUIC (UDP) 不可达，已自动回退至 TCP + TLS 连接中转...")
+			}
+			continue
+		}
+
+		if errors.Is(runErr, context.Canceled) {
+			return ctx.Err()
+		}
+		return runErr
+	}
 }

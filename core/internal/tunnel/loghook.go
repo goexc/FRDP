@@ -5,48 +5,91 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
-	goliblog "github.com/fatedier/golib/log"
 	frplog "github.com/fatedier/frp/pkg/util/log"
+	goliblog "github.com/fatedier/golib/log"
 
 	"github.com/frdp/core/internal/schema"
 )
 
+const defaultP2PConfirmDelay = 350 * time.Millisecond
+
 var (
-	reNatPrepare = regexp.MustCompile(`nathole prepare success, nat type:\s*([^,]+),\s*behavior:\s*([^,]+)`)
-	reP2PReady   = regexp.MustCompile(`establishing nat hole connection successful, sid \[[^\]]+\], remoteAddr \[([^\]]+)\]`)
-	reFallback   = regexp.MustCompile(`try to transfer connection to visitor:\s*(\S+)`)
-	reStcpConn   = regexp.MustCompile(`get a new stcp user connection`)
-	reProxyStart = regexp.MustCompile(`\[([^\]]+)\] start proxy success`)
-	reVisitorRun = regexp.MustCompile(`\[([^\]]+)\] start visitor success`)
-	reLoginOK    = regexp.MustCompile(`login to server success`)
-	reMakeHoleEr = regexp.MustCompile(`(?:make hole error|nathole precheck error|nathole prepare error|nathole exchange info error):\s*(.+)$`)
-	reLoginErr   = regexp.MustCompile(`connect to server error:\s*(.+)$`)
-	reJoinConn   = regexp.MustCompile(`join connections, localConn\(l\[[^\]]+\] r\[[^\]]+\]\) workConn\(l\[[^\]]+\] r\[([^\]]+)\]\)`)
+	reNatPrepare    = regexp.MustCompile(`nathole prepare success, nat type:\s*([^,]+),\s*behavior:\s*([^,]+)`)
+	reP2PReady      = regexp.MustCompile(`establishing nat hole connection successful, sid \[[^\]]+\], remoteAddr \[([^\]]+)\]`)
+	reInitSessErr   = regexp.MustCompile(`init tunnel session error:\s*(.+)$`)
+	reKeepAliveErr  = regexp.MustCompile(`keepTunnelOpenWorker get tunnel connection error:\s*(.+)$`)
+	reOpenTunnelErr = regexp.MustCompile(`open tunnel error:\s*(.+)$`)
+	reFallback      = regexp.MustCompile(`try to transfer connection to visitor:\s*(\S+)`)
+	reStcpConn      = regexp.MustCompile(`get a new stcp user connection`)
+	reProxyStart    = regexp.MustCompile(`\[([^\]]+)\] start proxy success`)
+	reVisitorRun    = regexp.MustCompile(`\[([^\]]+)\] start visitor success`)
+	reStartErr      = regexp.MustCompile(`start error:\s*(.+)$`)
+	reLoginOK       = regexp.MustCompile(`login to server success`)
+	reMakeHoleEr    = regexp.MustCompile(`(?:make hole error|nathole precheck error|nathole prepare error|nathole exchange info error):\s*(.+)$`)
+	reLoginErr      = regexp.MustCompile(`connect to server error:\s*(.+)$`)
+	reControlExit   = regexp.MustCompile(`control message dispatcher exited`)
+	reJoinConn      = regexp.MustCompile(`join connections, localConn\(l\[[^\]]+\] r\[[^\]]+\]\) workConn\(l\[[^\]]+\] r\[([^\]]+)\]\)`)
 )
 
 // LogHook implements io.Writer to intercept FRP v0.72.0 internal logs and emit
 // structured state transitions for the native desktop UI.
 type LogHook struct {
-	mu         sync.Mutex
-	buf        bytes.Buffer
-	emitter    *schema.EventEmitter
-	localAddr  string
-	natType    string
-	mode       string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
-	remote     string
-	onReady    func()
-	readyOnce  sync.Once
-	onP2P      func(remoteAddr string)
-	onJoinConn func(workRemoteAddr string)
+	mu              sync.Mutex
+	buf             bytes.Buffer
+	emitter         *schema.EventEmitter
+	localAddr       string
+	isVisitor       bool
+	protocol        string
+	wireProtocol    string
+	tlsVerified     bool
+	natType         string
+	mode            string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
+	remote          string
+	closed          bool
+	p2pConfirmDelay time.Duration
+	pendingP2PTimer *time.Timer
+	pendingP2PSeq   uint64
+
+	onReady       func()
+	readyOnce     sync.Once
+	onP2P         func(remoteAddr string)
+	onJoinConn    func(workRemoteAddr string)
+	onStartError  func(errMsg string)
+	onTunnelState func(online bool, errMsg string)
 }
 
 func NewLogHook(emitter *schema.EventEmitter, localAddr string) *LogHook {
 	return &LogHook{
-		emitter:   emitter,
-		localAddr: localAddr,
-		mode:      "connecting",
+		emitter:         emitter,
+		localAddr:       localAddr,
+		mode:            "connecting",
+		p2pConfirmDelay: 0, // Zero by default for deterministic unit tests; RunVisitor enables defaultP2PConfirmDelay.
 	}
+}
+
+func (h *LogHook) SetVisitorMode(isVisitor bool) {
+	h.mu.Lock()
+	h.isVisitor = isVisitor
+	if isVisitor && h.p2pConfirmDelay == 0 {
+		h.p2pConfirmDelay = defaultP2PConfirmDelay
+	}
+	h.mu.Unlock()
+}
+
+func (h *LogHook) SetP2PConfirmDelay(d time.Duration) {
+	h.mu.Lock()
+	h.p2pConfirmDelay = d
+	h.mu.Unlock()
+}
+
+func (h *LogHook) SetTransportInfo(protocol, wireProtocol string, tlsVerified bool) {
+	h.mu.Lock()
+	h.protocol = protocol
+	h.wireProtocol = wireProtocol
+	h.tlsVerified = tlsVerified
+	h.mu.Unlock()
 }
 
 func (h *LogHook) SetOnReady(fn func()) {
@@ -67,15 +110,43 @@ func (h *LogHook) SetOnJoinConn(fn func(workRemoteAddr string)) {
 	h.mu.Unlock()
 }
 
+func (h *LogHook) SetOnStartError(fn func(errMsg string)) {
+	h.mu.Lock()
+	h.onStartError = fn
+	h.mu.Unlock()
+}
+
+func (h *LogHook) SetOnTunnelState(fn func(online bool, errMsg string)) {
+	h.mu.Lock()
+	h.onTunnelState = fn
+	h.mu.Unlock()
+}
+
+// Close cancels any pending confirmation timers so stale callbacks never fire after teardown.
+func (h *LogHook) Close() {
+	h.mu.Lock()
+	h.closed = true
+	h.cancelPendingP2PLocked()
+	h.mu.Unlock()
+}
+
+func (h *LogHook) cancelPendingP2PLocked() {
+	h.pendingP2PSeq++
+	if h.pendingP2PTimer != nil {
+		h.pendingP2PTimer.Stop()
+		h.pendingP2PTimer = nil
+	}
+}
+
 func (h *LogHook) emitLog(level, msg string) {
 	if h.emitter != nil {
 		h.emitter.Log(level, msg)
 	}
 }
 
-func (h *LogHook) emitState(state, localAddr, remoteAddr, natType, msg string) {
+func (h *LogHook) emitState(state, step, localAddr, remoteAddr, natType, proto, wireProto string, tlsVerified bool, msg string) {
 	if h.emitter != nil {
-		h.emitter.State(state, localAddr, remoteAddr, natType, msg)
+		h.emitter.StateWithTransport(state, step, localAddr, remoteAddr, natType, proto, wireProto, tlsVerified, msg)
 	}
 }
 
@@ -92,12 +163,15 @@ func (h *LogHook) Install() {
 
 func (h *LogHook) Write(p []byte) (int, error) {
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return len(p), nil
+	}
 	h.buf.Write(p)
 	var lines []string
 	for {
 		line, err := h.buf.ReadString('\n')
 		if err != nil {
-			// Put partial line back into buffer.
 			h.buf.WriteString(line)
 			break
 		}
@@ -113,10 +187,34 @@ func (h *LogHook) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// mightMatchAnyState performs a fast substring pre-filter before running regexes,
+// avoiding 15 regex evaluations on every high-frequency heartbeat/stream debug line.
+func mightMatchAnyState(line string) bool {
+	return strings.Contains(line, "join connections,") ||
+		strings.Contains(line, "login to server") ||
+		strings.Contains(line, "nathole") ||
+		strings.Contains(line, "nat hole") ||
+		strings.Contains(line, "init tunnel session error") ||
+		strings.Contains(line, "keepTunnelOpenWorker") ||
+		strings.Contains(line, "open tunnel error") ||
+		strings.Contains(line, "transfer connection to visitor") ||
+		strings.Contains(line, "stcp user connection") ||
+		strings.Contains(line, "start proxy success") ||
+		strings.Contains(line, "start visitor success") ||
+		strings.Contains(line, "start error:") ||
+		strings.Contains(line, "make hole error") ||
+		strings.Contains(line, "connect to server error") ||
+		strings.Contains(line, "control message dispatcher exited")
+}
+
 // ProcessLine parses a single FRP log line and emits structured state/log events.
 func (h *LogHook) ProcessLine(line string) {
 	level := detectLevel(line)
 	h.emitLog(level, line)
+
+	if !mightMatchAnyState(line) {
+		return
+	}
 
 	if m := reJoinConn.FindStringSubmatch(line); len(m) >= 2 {
 		workRemote := strings.TrimSpace(m[1])
@@ -129,20 +227,70 @@ func (h *LogHook) ProcessLine(line string) {
 		return
 	}
 
+	if reControlExit.MatchString(line) {
+		h.mu.Lock()
+		h.cancelPendingP2PLocked()
+		h.mode = "connecting"
+		h.remote = ""
+		local := h.localAddr
+		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		onTunnel := h.onTunnelState
+		h.mu.Unlock()
+		h.emitState("connecting", "control_reconnecting", local, "", nat, proto, wireProto, tlsVer, "与公网中转服务器的控制连接已断开，正在重连...")
+		if onTunnel != nil {
+			onTunnel(false, "控制连接断开，正在重连")
+		}
+		return
+	}
+
+	if m := reLoginErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
+		h.mu.Lock()
+		h.cancelPendingP2PLocked()
+		h.mode = "connecting"
+		h.remote = ""
+		local := h.localAddr
+		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		onTunnel := h.onTunnelState
+		h.mu.Unlock()
+		h.emitState("connecting", "login_retry", local, "", nat, proto, wireProto, tlsVer, "连接中转服务器重试中: "+errTxt)
+		if onTunnel != nil {
+			onTunnel(false, errTxt)
+		}
+		return
+	}
+
 	if reLoginOK.MatchString(line) {
 		h.mu.Lock()
-		if h.mode == "connecting" {
+		isVisitor := h.isVisitor
+		if !isVisitor && h.mode == "connecting" {
 			h.mode = "ready"
 		}
 		mode := h.mode
 		nat := h.natType
 		local := h.localAddr
 		remote := h.remote
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		onReady := h.onReady
+		onTunnel := h.onTunnelState
 		h.mu.Unlock()
-		h.emitState(mode, local, remote, nat, "已登录公网中转服务器，隧道准备就绪")
-		if onReady != nil {
-			h.readyOnce.Do(onReady)
+		if isVisitor {
+			// Visitor must NOT declare "ready" until visitor.Run() actually binds the local loopback listener!
+			msg := "已登录公网中转服务器，正在启动本地回环入口..."
+			if mode != "connecting" {
+				msg = "已登录公网中转服务器，隧道准备就绪"
+			}
+			h.emitState(mode, "login_ok", local, remote, nat, proto, wireProto, tlsVer, msg)
+		} else {
+			h.emitState(mode, "login_ok", local, remote, nat, proto, wireProto, tlsVer, "已登录公网中转服务器，隧道准备就绪")
+			if onReady != nil {
+				h.readyOnce.Do(onReady)
+			}
+		}
+		if onTunnel != nil {
+			onTunnel(true, "")
 		}
 		return
 	}
@@ -154,44 +302,139 @@ func (h *LogHook) ProcessLine(line string) {
 		mode := h.mode
 		local := h.localAddr
 		remote := h.remote
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
-		h.emitState(mode, local, remote, nat, "本机 NAT 类型探测完成: "+nat)
+		h.emitState(mode, "nat_prepare", local, remote, nat, proto, wireProto, tlsVer, "本机 NAT 类型探测完成: "+nat)
+		return
+	}
+
+	if m := reInitSessErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
+		h.mu.Lock()
+		hadPending := h.pendingP2PTimer != nil
+		h.cancelPendingP2PLocked()
+		wasP2P := h.mode == "p2p_xtcp"
+		if wasP2P {
+			h.mode = "ready"
+			h.remote = ""
+		}
+		local := h.localAddr
+		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		h.mu.Unlock()
+		h.emitLog("warn", "P2P QUIC 隧道握手失败（可能存在 MTU 黑洞或 UDP 拦截），将自动回退 stcp: "+errTxt)
+		if wasP2P || hadPending {
+			h.emitState("p2p_lost", "p2p_init_failed", local, "", nat, proto, wireProto, tlsVer, "P2P QUIC 握手未成功，已撤销直连就绪状态并将自动回退加密中转")
+		}
+		return
+	}
+
+	if m := reKeepAliveErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
+		h.mu.Lock()
+		h.cancelPendingP2PLocked()
+		wasP2P := h.mode == "p2p_xtcp"
+		if wasP2P {
+			h.mode = "ready"
+			h.remote = ""
+		}
+		local := h.localAddr
+		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		h.mu.Unlock()
+		if wasP2P {
+			h.emitState("p2p_lost", "p2p_keepalive_failed", local, "", nat, proto, wireProto, tlsVer, "后台 P2P 会话已失效，正在自动重新探测: "+errTxt)
+		}
 		return
 	}
 
 	if m := reP2PReady.FindStringSubmatch(line); len(m) >= 2 {
 		remoteAddr := strings.TrimSpace(m[1])
 		h.mu.Lock()
-		h.mode = "p2p_xtcp"
-		h.remote = remoteAddr
-		nat := h.natType
-		local := h.localAddr
-		onP2P := h.onP2P
-		h.mu.Unlock()
-		h.emitState("p2p_xtcp", local, remoteAddr, nat, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
-		if onP2P != nil {
-			onP2P(remoteAddr)
+		if h.closed {
+			h.mu.Unlock()
+			return
 		}
+		delay := h.p2pConfirmDelay
+		isVisitor := h.isVisitor
+		onP2P := h.onP2P
+		if !isVisitor || delay <= 0 {
+			h.cancelPendingP2PLocked()
+			h.mode = "p2p_xtcp"
+			h.remote = remoteAddr
+			nat := h.natType
+			local := h.localAddr
+			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+			h.mu.Unlock()
+			h.emitState("p2p_xtcp", "p2p_ready", local, remoteAddr, nat, proto, wireProto, tlsVer, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
+			if onP2P != nil {
+				onP2P(remoteAddr)
+			}
+			return
+		}
+
+		// Visitor mode with confirmation window: wait briefly for FRP's sv.session.Init (quic.Dial)
+		// so premature mstsc launch doesn't hit ErrNoTunnelSession or report false-positive P2P on QUIC init failure.
+		h.cancelPendingP2PLocked()
+		seq := h.pendingP2PSeq
+		h.pendingP2PTimer = time.AfterFunc(delay, func() {
+			h.mu.Lock()
+			if h.closed || h.pendingP2PSeq != seq {
+				h.mu.Unlock()
+				return
+			}
+			h.pendingP2PTimer = nil
+			h.mode = "p2p_xtcp"
+			h.remote = remoteAddr
+			nat := h.natType
+			local := h.localAddr
+			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+			cb := h.onP2P
+			h.mu.Unlock()
+			h.emitState("p2p_xtcp", "p2p_ready", local, remoteAddr, nat, proto, wireProto, tlsVer, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
+			if cb != nil {
+				cb(remoteAddr)
+			}
+		})
+		h.mu.Unlock()
 		return
 	}
 
 	if m := reFallback.FindStringSubmatch(line); len(m) >= 2 {
 		h.mu.Lock()
+		h.cancelPendingP2PLocked()
 		h.mode = "relay_stcp"
+		h.remote = ""
 		nat := h.natType
 		local := h.localAddr
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
-		h.emitState("relay_stcp", local, "", nat, "xtcp 打洞超时，已自动回退到加密中转 (stcp): "+m[1])
+		h.emitState("relay_stcp", "fallback_stcp", local, "", nat, proto, wireProto, tlsVer, "xtcp 打洞超时，已自动回退到加密中转 (stcp): "+m[1])
 		return
 	}
 
 	if reStcpConn.MatchString(line) {
 		h.mu.Lock()
+		h.cancelPendingP2PLocked()
 		h.mode = "relay_stcp"
+		h.remote = ""
 		nat := h.natType
 		local := h.localAddr
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
-		h.emitState("relay_stcp", local, "", nat, "当前会话正在通过公网加密中转 (stcp) 传输")
+		h.emitState("relay_stcp", "stcp_active", local, "", nat, proto, wireProto, tlsVer, "当前会话正在通过公网加密中转 (stcp) 传输")
+		return
+	}
+
+	if m := reStartErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
+		h.mu.Lock()
+		onStartErr := h.onStartError
+		h.mu.Unlock()
+		h.emitLog("error", "本地访客/代理启动失败: "+errTxt)
+		if onStartErr != nil {
+			onStartErr(errTxt)
+		}
 		return
 	}
 
@@ -204,12 +447,17 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		remote := h.remote
 		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		onTunnel := h.onTunnelState
 		h.mu.Unlock()
-		h.emitState(mode, local, remote, nat, "被控代理已上线: "+m[1])
+		h.emitState(mode, "proxy_start", local, remote, nat, proto, wireProto, tlsVer, "被控代理已上线: "+m[1])
+		if onTunnel != nil {
+			onTunnel(true, "")
+		}
 		return
 	}
 
-	if m := reVisitorRun.FindStringSubmatch(line); len(m) >= 2 {
+	if reVisitorRun.MatchString(line) {
 		h.mu.Lock()
 		if h.mode == "connecting" {
 			h.mode = "ready"
@@ -218,26 +466,36 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		remote := h.remote
 		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		onReady := h.onReady
 		h.mu.Unlock()
-		h.emitState(mode, local, remote, nat, "本地访客入口已监听: "+local+" ("+m[1]+")")
+		h.emitState(mode, "visitor_ready", local, remote, nat, proto, wireProto, tlsVer, "本地访客入口已监听: "+local)
 		if onReady != nil {
 			h.readyOnce.Do(onReady)
 		}
 		return
 	}
 
-	if m := reMakeHoleEr.FindStringSubmatch(line); len(m) >= 2 {
-		h.emitLog("warn", "P2P 打洞尝试未成功，将在连接时自动回退 stcp: "+strings.TrimSpace(m[1]))
+	if m := reOpenTunnelErr.FindStringSubmatch(line); len(m) >= 2 {
+		h.emitLog("warn", "打开 P2P 隧道失败，准备回退 stcp: "+strings.TrimSpace(m[1]))
 		return
 	}
 
-	if m := reLoginErr.FindStringSubmatch(line); len(m) >= 2 {
+	if m := reMakeHoleEr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
 		h.mu.Lock()
+		mode := h.mode
 		local := h.localAddr
+		remote := h.remote
 		nat := h.natType
+		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
-		h.emitState("connecting", local, "", nat, "连接中转服务器重试中: "+strings.TrimSpace(m[1]))
+		h.emitLog("warn", "P2P 打洞尝试未成功，将在连接时自动回退 stcp: "+errTxt)
+		// Signal early prewarm failure so UI does not waste the rest of the 4s prewarm window
+		// while FRP's processTunnelStartEvents is sleeping for its 10s cooldown.
+		if mode == "ready" {
+			h.emitState("ready", "p2p_attempt_failed", local, remote, nat, proto, wireProto, tlsVer, "首轮 P2P 探测未通，正快速通过加密中转连接...")
+		}
 	}
 }
 

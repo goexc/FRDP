@@ -337,6 +337,8 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 			return err
 		}
 	}
+	emitter.AddSecret(req.Host.AuthToken)
+	emitter.AddSecret(req.Host.SecretKey)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

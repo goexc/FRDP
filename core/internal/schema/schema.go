@@ -10,31 +10,35 @@ import (
 )
 
 const (
-	SchemaVersion      = 1
-	DefaultBindPort    = 7100
-	DefaultSSHPort     = 22
-	DefaultRDPPort     = 3389
-	DefaultStunServer  = "stun.miwifi.com:3478"
-	DefaultProtocol    = "quic"
-	DefaultFallbackMs  = 5000
-	DefaultServiceName = "FRDPHostService"
+	SchemaVersion       = 1
+	DefaultBindPort     = 7100
+	DefaultSSHPort      = 22
+	DefaultRDPPort      = 3389
+	DefaultStunServer   = "stun.miwifi.com:3478"
+	DefaultProtocol     = "quic"
+	DefaultWireProtocol = "v2"
+	DefaultFallbackMs   = 5000
+	DefaultServiceName  = "FRDPHostService"
 )
 
 // RelayServerInfo describes a deployed FRDP relay server (frps-rdp).
 type RelayServerInfo struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	ServerAddr      string `json:"serverAddr"`
-	ServerPort      int    `json:"serverPort"`
-	AuthToken       string `json:"authToken"`
-	Protocol        string `json:"protocol"` // "quic" or "tcp"
-	StunServer      string `json:"stunServer"`
-	SelfHostedStun  bool   `json:"selfHostedStun,omitempty"`
-	StunPort        int    `json:"stunPort,omitempty"`
-	StunAltPort     int    `json:"stunAltPort,omitempty"`
-	HostFingerprint string `json:"hostFingerprint,omitempty"`
-	StcpLimit       string `json:"stcpBandwidthLimit,omitempty"`
-	DeployedAt      string `json:"deployedAt,omitempty"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	ServerAddr         string `json:"serverAddr"`
+	ServerPort         int    `json:"serverPort"`
+	AuthToken          string `json:"authToken"`
+	Protocol           string `json:"protocol"` // "quic" or "tcp"
+	WireProtocol       string `json:"wireProtocol,omitempty"`
+	TlsCaCertPem       string `json:"tlsCaCertPem,omitempty"`
+	TlsCertFingerprint string `json:"tlsCertFingerprint,omitempty"`
+	StunServer         string `json:"stunServer"`
+	SelfHostedStun     bool   `json:"selfHostedStun,omitempty"`
+	StunPort           int    `json:"stunPort,omitempty"`
+	StunAltPort        int    `json:"stunAltPort,omitempty"`
+	HostFingerprint    string `json:"hostFingerprint,omitempty"`
+	StcpLimit          string `json:"stcpBandwidthLimit,omitempty"`
+	DeployedAt         string `json:"deployedAt,omitempty"`
 }
 
 // HostConnectionInfo describes one remote Windows host behind a relay server.
@@ -46,6 +50,8 @@ type HostConnectionInfo struct {
 	RelayPort         int    `json:"relayPort"`
 	AuthToken         string `json:"authToken"`
 	Protocol          string `json:"protocol"` // "quic" or "tcp"
+	WireProtocol      string `json:"wireProtocol,omitempty"`
+	TlsCaCertPem      string `json:"tlsCaCertPem,omitempty"`
 	StunServer        string `json:"stunServer"`
 	XtcpProxyName     string `json:"xtcpProxyName"`
 	StcpProxyName     string `json:"stcpProxyName"`
@@ -67,17 +73,19 @@ type ShareBundle struct {
 
 // LocalHostServiceConfig is stored DPAPI-encrypted (LocalMachine) for FRDPHostService.
 type LocalHostServiceConfig struct {
-	Version       int    `json:"version"`
-	HostID        string `json:"hostId"`
-	HostName      string `json:"hostName"`
-	RelayAddr     string `json:"relayAddr"`
-	RelayPort     int    `json:"relayPort"`
-	AuthToken     string `json:"authToken"`
-	Protocol      string `json:"protocol"` // "quic" or "tcp"
-	StunServer    string `json:"stunServer"`
-	XtcpProxyName string `json:"xtcpProxyName"`
-	StcpProxyName string `json:"stcpProxyName"`
-	SecretKey     string `json:"secretKey"`
+	Version            int    `json:"version"`
+	HostID             string `json:"hostId"`
+	HostName           string `json:"hostName"`
+	RelayAddr          string `json:"relayAddr"`
+	RelayPort          int    `json:"relayPort"`
+	AuthToken          string `json:"authToken"`
+	Protocol           string `json:"protocol"` // "quic" or "tcp"
+	WireProtocol       string `json:"wireProtocol,omitempty"`
+	TlsCaCertPem       string `json:"tlsCaCertPem,omitempty"`
+	StunServer         string `json:"stunServer"`
+	XtcpProxyName      string `json:"xtcpProxyName"`
+	StcpProxyName      string `json:"stcpProxyName"`
+	SecretKey          string `json:"secretKey"`
 	LocalRDPPort       int    `json:"localRdpPort"`
 	StcpLimit          string `json:"stcpBandwidthLimit,omitempty"`
 	RdpUsername        string `json:"rdpUsername,omitempty"`
@@ -118,7 +126,7 @@ type DeployRequest struct {
 	ForceReplace       bool           `json:"forceReplace,omitempty"`
 }
 
-// UndeployRequest cleanly removes frps-rdp (and self-hosted frdp-stun if installed) from a remote server.
+// UndeployRequest cleanly removes frps-rdp and dedicated frdp-stun from a remote server.
 type UndeployRequest struct {
 	SSH         SSHCredentials `json:"ssh"`
 	BindPort    int            `json:"bindPort"`
@@ -126,14 +134,22 @@ type UndeployRequest struct {
 	StunAltPort int            `json:"stunAltPort,omitempty"`
 }
 
+// UndeployResult reports the cleanup outcome for isolated frps-rdp and frdp-stun assets.
+type UndeployResult struct {
+	Cleaned bool   `json:"cleaned"`
+	Message string `json:"message,omitempty"`
+}
+
 // ProbeRequest tests external TCP and QUIC reachability + token authentication against frps-rdp,
 // and optionally performs a two-step RFC 5780 STUN reachability check.
 type ProbeRequest struct {
-	ServerAddr string `json:"serverAddr"`
-	ServerPort int    `json:"serverPort"`
-	AuthToken  string `json:"authToken"`
-	StunServer string `json:"stunServer,omitempty"`
-	TimeoutSec int    `json:"timeoutSec,omitempty"`
+	ServerAddr   string `json:"serverAddr"`
+	ServerPort   int    `json:"serverPort"`
+	AuthToken    string `json:"authToken"`
+	WireProtocol string `json:"wireProtocol,omitempty"`
+	TlsCaCertPem string `json:"tlsCaCertPem,omitempty"`
+	StunServer   string `json:"stunServer,omitempty"`
+	TimeoutSec   int    `json:"timeoutSec,omitempty"`
 }
 
 // ProbeResult reports reachability of TCP, QUIC, and optional two-step STUN discovery.
@@ -144,6 +160,8 @@ type ProbeResult struct {
 	QUICOK         bool   `json:"quicOk"`
 	QUICLatency    int64  `json:"quicLatencyMs"`
 	QUICError      string `json:"quicError,omitempty"`
+	WireProtocol   string `json:"wireProtocol,omitempty"`
+	TlsVerified    bool   `json:"tlsVerified,omitempty"`
 	StunTested     bool   `json:"stunTested,omitempty"`
 	StunOK         bool   `json:"stunOk,omitempty"`
 	StunLatency    int64  `json:"stunLatencyMs,omitempty"`
@@ -216,17 +234,20 @@ type VisitorRequest struct {
 
 // HostSetupRequest configures Windows RDP settings and installs/updates FRDPHostService.
 type HostSetupRequest struct {
-	RelayAddr       string `json:"relayAddr"`
-	RelayPort       int    `json:"relayPort"`
-	AuthToken       string `json:"authToken"`
-	Protocol        string `json:"protocol"`
-	StunServer      string `json:"stunServer"`
-	HostName        string `json:"hostName,omitempty"`
-	HostID            string `json:"hostId,omitempty"`
-	SecretKey         string `json:"secretKey,omitempty"`         // generated if empty (preserved on update unless RotateCredentials is true)
-	RotateCredentials bool   `json:"rotateCredentials,omitempty"` // explicitly regenerate HostID/proxy names/SecretKey
-	RdpUsername       string `json:"rdpUsername,omitempty"`
-	StcpLimit       string `json:"stcpBandwidthLimit,omitempty"`
+	RelayAddr          string `json:"relayAddr"`
+	RelayPort          int    `json:"relayPort"`
+	AuthToken          string `json:"authToken"`
+	Protocol           string `json:"protocol"`
+	WireProtocol       string `json:"wireProtocol,omitempty"`
+	TlsCaCertPem       string `json:"tlsCaCertPem,omitempty"`
+	StunServer         string `json:"stunServer"`
+	HostName           string `json:"hostName,omitempty"`
+	HostID             string `json:"hostId,omitempty"`
+	SecretKey          string `json:"secretKey,omitempty"`         // generated if empty (preserved on update unless RotateCredentials is true)
+	RotateCredentials  bool   `json:"rotateCredentials,omitempty"` // explicitly regenerate HostID/proxy names/SecretKey
+	RdpUsername        string `json:"rdpUsername,omitempty"`
+	LocalRdpPort       int    `json:"localRdpPort,omitempty"`
+	StcpLimit          string `json:"stcpBandwidthLimit,omitempty"`
 	ConfigureRDP       bool   `json:"configureRdp"`
 	EnableH264         bool   `json:"enableH264"`
 	EnableAVC444       bool   `json:"enableAvc444"`
@@ -286,6 +307,13 @@ type RemoteActivitySnapshot struct {
 	Version            int                   `json:"version"`
 	UpdatedAt          string                `json:"updatedAt"`
 	ServiceRunning     bool                  `json:"serviceRunning"`
+	TunnelOnline       bool                  `json:"tunnelOnline"`
+	TunnelState        string                `json:"tunnelState,omitempty"` // "online", "connecting", "error", "stopped"
+	TunnelProtocol     string                `json:"tunnelProtocol,omitempty"`
+	TunnelWireProtocol string                `json:"tunnelWireProtocol,omitempty"`
+	TunnelTlsVerified  bool                  `json:"tunnelTlsVerified,omitempty"`
+	TunnelLastError    string                `json:"tunnelLastError,omitempty"`
+	TunnelConnectedAt  string                `json:"tunnelConnectedAt,omitempty"`
 	LegalNoticeEnabled bool                  `json:"legalNoticeEnabled"`
 	LegalNoticeActive  bool                  `json:"legalNoticeActive"`
 	ActiveSessions     []ActiveRemoteSession `json:"activeSessions,omitempty"`
@@ -395,17 +423,20 @@ type SelfUpdateStatus struct {
 
 // EngineEvent is a structured single-line JSON message written to stdout for the WPF UI.
 type EngineEvent struct {
-	Timestamp string `json:"ts"`
-	Type      string `json:"type"` // "progress", "state", "log", "result", "error", "hostkey"
-	Level     string `json:"level,omitempty"`
-	Step      string `json:"step,omitempty"`
-	Percent   int    `json:"percent,omitempty"`
-	State     string `json:"state,omitempty"` // "connecting", "ready", "p2p_xtcp", "relay_stcp", "error", "stopped"
-	LocalAddr string `json:"localAddr,omitempty"`
-	Remote    string `json:"remoteAddr,omitempty"`
-	NatType   string `json:"natType,omitempty"`
-	Message   string `json:"message,omitempty"`
-	Data      any    `json:"data,omitempty"`
+	Timestamp    string `json:"ts"`
+	Type         string `json:"type"` // "progress", "state", "log", "result", "error", "hostkey"
+	Level        string `json:"level,omitempty"`
+	Step         string `json:"step,omitempty"`
+	Percent      int    `json:"percent,omitempty"`
+	State        string `json:"state,omitempty"` // "connecting", "ready", "p2p_xtcp", "p2p_lost", "relay_stcp", "error", "stopped"
+	LocalAddr    string `json:"localAddr,omitempty"`
+	Remote       string `json:"remoteAddr,omitempty"`
+	NatType      string `json:"natType,omitempty"`
+	Protocol     string `json:"protocol,omitempty"`
+	WireProtocol string `json:"wireProtocol,omitempty"`
+	TlsVerified  bool   `json:"tlsVerified,omitempty"`
+	Message      string `json:"message,omitempty"`
+	Data         any    `json:"data,omitempty"`
 }
 
 // EventEmitter writes thread-safe NDJSON events to an io.Writer (typically os.Stdout).
@@ -418,7 +449,7 @@ type EventEmitter struct {
 func NewEventEmitter(w io.Writer, secrets ...string) *EventEmitter {
 	cleaned := make([]string, 0, len(secrets))
 	for _, s := range secrets {
-		if len(strings.TrimSpace(s)) >= 6 {
+		if len(strings.TrimSpace(s)) >= 4 {
 			cleaned = append(cleaned, s)
 		}
 	}
@@ -426,11 +457,16 @@ func NewEventEmitter(w io.Writer, secrets ...string) *EventEmitter {
 }
 
 func (e *EventEmitter) AddSecret(s string) {
-	if len(strings.TrimSpace(s)) < 6 {
+	if len(strings.TrimSpace(s)) < 4 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	for _, existing := range e.secrets {
+		if existing == s {
+			return
+		}
+	}
 	e.secrets = append(e.secrets, s)
 }
 
@@ -453,6 +489,19 @@ func (e *EventEmitter) Emit(ev EngineEvent) {
 	}
 	if ev.Message != "" {
 		ev.Message = e.Redact(ev.Message)
+	}
+	if ev.Type == "error" && ev.Data != nil {
+		if rawData, err := json.Marshal(ev.Data); err == nil {
+			redacted := e.Redact(string(rawData))
+			if redacted != string(rawData) {
+				var parsed any
+				if json.Unmarshal([]byte(redacted), &parsed) == nil {
+					ev.Data = parsed
+				} else {
+					ev.Data = redacted
+				}
+			}
+		}
 	}
 	b, err := json.Marshal(ev)
 	if err != nil {
@@ -488,6 +537,21 @@ func (e *EventEmitter) State(state, localAddr, remoteAddr, natType, msg string) 
 		Remote:    remoteAddr,
 		NatType:   natType,
 		Message:   msg,
+	})
+}
+
+func (e *EventEmitter) StateWithTransport(state, step, localAddr, remoteAddr, natType, protocol, wireProtocol string, tlsVerified bool, msg string) {
+	e.Emit(EngineEvent{
+		Type:         "state",
+		Step:         step,
+		State:        state,
+		LocalAddr:    localAddr,
+		Remote:       remoteAddr,
+		NatType:      natType,
+		Protocol:     protocol,
+		WireProtocol: wireProtocol,
+		TlsVerified:  tlsVerified,
+		Message:      msg,
 	})
 }
 

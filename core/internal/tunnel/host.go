@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fatedier/frp/client"
 	"github.com/fatedier/frp/pkg/config"
@@ -17,21 +18,42 @@ import (
 	"github.com/fatedier/frp/pkg/config/v1/validation"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/policy/security"
+	"github.com/fatedier/frp/pkg/proto/wire"
 
 	"github.com/frdp/core/internal/schema"
 )
 
-// HostRuntimeHooks receives lightweight non-sensitive inbound connection telemetry from the host tunnel.
+const (
+	hostQuicDialTimeoutSec      = 6
+	hostTcpDialTimeoutSec       = 10
+	hostQuicReconnectSwitchWait = 20 * time.Second
+	maxKnownRelayRemotes        = 64
+)
+
+// HostRuntimeHooks receives lightweight non-sensitive inbound connection & connectivity telemetry from the host tunnel.
 type HostRuntimeHooks struct {
-	// OnInboundConn is called when an inbound P2P ("frdp_p2p") or relay ("frdp_relay") connection is observed.
+	// OnInboundConn is called when an inbound P2P ("frdp_p2p") or relay ("frdp_relay") data connection is observed.
 	OnInboundConn func(channel, peerAddr string)
+	// OnTunnelState is called whenever the host's control-plane connection to frps changes online/offline/protocol state.
+	OnTunnelState func(online bool, state, protocol, wireProtocol string, tlsVerified bool, errMsg string)
 }
 
 func boolPtr(v bool) *bool { return &v }
 
 // BuildHostFRPConfigs constructs strictly in-memory FRP v0.72.0 host configurations
-// exposing ONLY xtcp + stcp (NEVER public tcp) for local 127.0.0.1:3389.
+// exposing ONLY xtcp + stcp (NEVER public tcp) for local 127.0.0.1:<localRdpPort>.
 func BuildHostFRPConfigs(cfg schema.LocalHostServiceConfig) (*v1.ClientCommonConfig, []v1.ProxyConfigurer, error) {
+	return buildHostFRPConfigsWithTransport(cfg, cfg.Protocol, cfg.WireProtocol, cfg.StunServer, false, 10)
+}
+
+func buildHostFRPConfigsWithTransport(
+	cfg schema.LocalHostServiceConfig,
+	overrideProto string,
+	overrideWireProto string,
+	overrideStun string,
+	loginFailExit bool,
+	dialTimeoutSec int64,
+) (*v1.ClientCommonConfig, []v1.ProxyConfigurer, error) {
 	if strings.TrimSpace(cfg.RelayAddr) == "" || cfg.RelayPort <= 0 {
 		return nil, nil, fmt.Errorf("无效的中转服务器地址或端口")
 	}
@@ -41,12 +63,19 @@ func BuildHostFRPConfigs(cfg schema.LocalHostServiceConfig) (*v1.ClientCommonCon
 	if strings.TrimSpace(cfg.XtcpProxyName) == "" || strings.TrimSpace(cfg.StcpProxyName) == "" {
 		return nil, nil, fmt.Errorf("缺少 xtcp/stcp 代理名称")
 	}
+	if _, err := ParsePinnedCAPool(cfg.TlsCaCertPem); err != nil {
+		return nil, nil, err
+	}
 
-	proto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	proto := strings.ToLower(strings.TrimSpace(overrideProto))
 	if proto != "quic" && proto != "tcp" {
 		proto = schema.DefaultProtocol
 	}
-	stun := strings.TrimSpace(cfg.StunServer)
+	wireProto, err := NormalizeWireProtocol(overrideWireProto)
+	if err != nil {
+		return nil, nil, err
+	}
+	stun := strings.TrimSpace(overrideStun)
 	if stun == "" {
 		stun = schema.DefaultStunServer
 	}
@@ -54,19 +83,23 @@ func BuildHostFRPConfigs(cfg schema.LocalHostServiceConfig) (*v1.ClientCommonCon
 	if rdpPort <= 0 {
 		rdpPort = schema.DefaultRDPPort
 	}
+	if dialTimeoutSec <= 0 {
+		dialTimeoutSec = 10
+	}
 
 	common := &v1.ClientCommonConfig{
 		ServerAddr:        cfg.RelayAddr,
 		ServerPort:        cfg.RelayPort,
 		NatHoleSTUNServer: stun,
-		LoginFailExit:     boolPtr(false), // Keep retrying automatically on network/boot glitches
+		LoginFailExit:     boolPtr(loginFailExit),
 		Auth: v1.AuthClientConfig{
 			Method: v1.AuthMethodToken,
 			Token:  cfg.AuthToken,
 		},
 		Transport: v1.ClientTransportConfig{
 			Protocol:          proto,
-			DialServerTimeout: 10,
+			WireProtocol:      wireProto,
+			DialServerTimeout: dialTimeoutSec,
 			TLS: v1.TLSClientConfig{
 				Enable: boolPtr(true),
 			},
@@ -136,12 +169,16 @@ func RunHost(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *sc
 	return RunHostWithHooks(ctx, cfg, emitter, HostRuntimeHooks{})
 }
 
-// RunHostWithHooks runs the embedded FRP host client and optionally reports inbound P2P/relay peer telemetry.
+// RunHostWithHooks runs the embedded FRP host client with Plan A runtime QUIC -> TCP fallback,
+// strict in-memory TLS CA verification, mandatory WireProtocol v2, and real online/inbound telemetry.
 func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *schema.EventEmitter, hooks HostRuntimeHooks) error {
 	debug.SetMemoryLimit(64 * 1024 * 1024)
 
-	common, proxies, err := BuildHostFRPConfigs(cfg)
-	if err != nil {
+	if emitter != nil {
+		emitter.AddSecret(cfg.AuthToken)
+		emitter.AddSecret(cfg.SecretKey)
+	}
+	if _, _, err := BuildHostFRPConfigs(cfg); err != nil {
 		return err
 	}
 
@@ -150,93 +187,274 @@ func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, em
 		rdpPort = schema.DefaultRDPPort
 	}
 	localTarget := fmt.Sprintf("127.0.0.1:%d", rdpPort)
+	const tlsVerified = true
+	const wireProto = wire.ProtocolV2
+
+	preferredProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	if preferredProto != "quic" && preferredProto != "tcp" {
+		preferredProto = schema.DefaultProtocol
+	}
 
 	var (
 		relayMu      sync.RWMutex
 		relayRemotes = map[string]struct{}{}
 	)
-	relayConfigured := net.JoinHostPort(strings.TrimSpace(cfg.RelayAddr), strconv.Itoa(cfg.RelayPort))
-
+	relayPortStr := strconv.Itoa(cfg.RelayPort)
+	relayConfigured := net.JoinHostPort(strings.TrimSpace(cfg.RelayAddr), relayPortStr)
+	addRelayRemote := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		relayMu.Lock()
+		if len(relayRemotes) >= maxKnownRelayRemotes {
+			// Clear old entries periodically (e.g. DDNS churn) to keep map bounded.
+			clear(relayRemotes)
+		}
+		relayRemotes[addr] = struct{}{}
+		relayMu.Unlock()
+	}
+	seedRelayIPs := func() {
+		addRelayRemote(relayConfigured)
+		host := strings.TrimSpace(cfg.RelayAddr)
+		if net.ParseIP(host) == nil && host != "" {
+			resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host); err == nil {
+				for _, ip := range ips {
+					addRelayRemote(net.JoinHostPort(ip.IP.String(), relayPortStr))
+				}
+			}
+		}
+	}
 	isKnownRelayRemote := func(addr string) bool {
-		if strings.EqualFold(strings.TrimSpace(addr), relayConfigured) {
+		trimmed := strings.TrimSpace(addr)
+		if strings.EqualFold(trimmed, relayConfigured) {
 			return true
 		}
 		relayMu.RLock()
-		_, ok := relayRemotes[addr]
+		_, ok := relayRemotes[trimmed]
 		relayMu.RUnlock()
 		return ok
 	}
 
-	if emitter != nil || hooks.OnInboundConn != nil {
-		if emitter != nil {
-			emitter.AddSecret(cfg.AuthToken)
-			emitter.AddSecret(cfg.SecretKey)
-		}
-		hook := NewLogHook(emitter, localTarget)
-		if hooks.OnInboundConn != nil {
-			hook.SetOnP2P(func(remoteAddr string) {
-				hooks.OnInboundConn("frdp_p2p", strings.TrimSpace(remoteAddr))
-			})
-			hook.SetOnJoinConn(func(workRemoteAddr string) {
-				addr := strings.TrimSpace(workRemoteAddr)
-				if addr == "" || isKnownRelayRemote(addr) {
-					return
-				}
-				hooks.OnInboundConn("frdp_p2p", addr)
-			})
-		}
-		hook.Install()
-		if emitter != nil {
-			emitter.State("connecting", localTarget, "", "", "正在连接公网中转服务器并注册被控代理...")
+	notifyState := func(online bool, state, proto, wp, errMsg string) {
+		if hooks.OnTunnelState != nil {
+			hooks.OnTunnelState(online, state, proto, wp, tlsVerified, errMsg)
 		}
 	}
 
-	cfgSource := source.NewConfigSource()
-	if err := cfgSource.ReplaceAll(proxies, nil); err != nil {
-		return err
-	}
-	aggregator := source.NewAggregator(cfgSource)
+	proto := preferredProto
+	backoff := 3 * time.Second
 
-	var workConnCb func(*v1.ProxyBaseConfig, net.Conn, *msg.StartWorkConn) bool
-	if hooks.OnInboundConn != nil {
-		workConnCb = func(baseCfg *v1.ProxyBaseConfig, conn net.Conn, m *msg.StartWorkConn) bool {
-			if baseCfg != nil && strings.EqualFold(baseCfg.Type, string(v1.ProxyTypeSTCP)) {
-				if conn != nil && conn.RemoteAddr() != nil {
-					ra := strings.TrimSpace(conn.RemoteAddr().String())
-					if ra != "" {
-						relayMu.Lock()
-						relayRemotes[ra] = struct{}{}
-						relayMu.Unlock()
-					}
-				}
-				peer := ""
-				if m != nil && strings.TrimSpace(m.SrcAddr) != "" {
-					if m.SrcPort > 0 {
-						peer = net.JoinHostPort(strings.TrimSpace(m.SrcAddr), strconv.Itoa(int(m.SrcPort)))
-					} else {
-						peer = strings.TrimSpace(m.SrcAddr)
-					}
-				}
-				hooks.OnInboundConn("frdp_relay", peer)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		seedRelayIPs()
+
+		effectiveStun := strings.TrimSpace(cfg.StunServer)
+		if effectiveStun == "" {
+			effectiveStun = schema.DefaultStunServer
+		}
+		resolvedStun, stunFellBack := ResolveEffectiveStunServer(effectiveStun, schema.DefaultStunServer)
+		if stunFellBack && emitter != nil {
+			emitter.Log("warn", fmt.Sprintf("被控端检测到自建 STUN (%s) 不可达，当前会话自动回退公共 STUN (%s)。", effectiveStun, resolvedStun))
+		}
+		effectiveStun = resolvedStun
+
+		dialTimeout := int64(hostTcpDialTimeoutSec)
+		if proto == "quic" {
+			dialTimeout = hostQuicDialTimeoutSec
+		}
+
+		common, proxies, err := buildHostFRPConfigsWithTransport(cfg, proto, wireProto, effectiveStun, true, dialTimeout)
+		if err != nil {
+			notifyState(false, "error", proto, wireProto, err.Error())
+			return err
+		}
+
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		var (
+			switchMu         sync.Mutex
+			midSessionSwitch bool
+			offlineTimer     *time.Timer
+			becameOnline     bool
+		)
+		stopOfflineTimer := func() {
+			switchMu.Lock()
+			if offlineTimer != nil {
+				offlineTimer.Stop()
+				offlineTimer = nil
 			}
-			return true
+			switchMu.Unlock()
+		}
+
+		var hook *LogHook
+		if emitter != nil || hooks.OnInboundConn != nil || hooks.OnTunnelState != nil || proto == "quic" {
+			hook = NewLogHook(emitter, localTarget)
+			hook.SetTransportInfo(proto, wireProto, tlsVerified)
+
+			if hooks.OnInboundConn != nil {
+				// Only attribute P2P on ACTUAL joined data connections (never on MakeHole-only prewarm),
+				// preventing background visitor hole-punching from mislabeling active STCP sessions.
+				hook.SetOnJoinConn(func(workRemoteAddr string) {
+					addr := strings.TrimSpace(workRemoteAddr)
+					if addr == "" || isKnownRelayRemote(addr) {
+						return
+					}
+					hooks.OnInboundConn("frdp_p2p", addr)
+				})
+			}
+
+			curProto := proto
+			curWire := wireProto
+			hook.SetOnTunnelState(func(online bool, errMsg string) {
+				switchMu.Lock()
+				if online {
+					becameOnline = true
+					if offlineTimer != nil {
+						offlineTimer.Stop()
+						offlineTimer = nil
+					}
+				} else if curProto == "quic" && offlineTimer == nil && !midSessionSwitch {
+					offlineTimer = time.AfterFunc(hostQuicReconnectSwitchWait, func() {
+						switchMu.Lock()
+						midSessionSwitch = true
+						switchMu.Unlock()
+						attemptCancel()
+					})
+				}
+				switchMu.Unlock()
+
+				if online {
+					notifyState(true, "online", curProto, curWire, "")
+				} else {
+					notifyState(false, "connecting", curProto, curWire, errMsg)
+				}
+			})
+
+			hook.Install()
+			if emitter != nil {
+				emitter.StateWithTransport("connecting", "host_dial", localTarget, "", "", proto, wireProto, tlsVerified,
+					fmt.Sprintf("正在连接公网中转服务器并注册被控代理（%s / Wire %s）...", strings.ToUpper(proto), wireProto))
+			}
+		}
+
+		notifyState(false, "connecting", proto, wireProto, "")
+
+		cfgSource := source.NewConfigSource()
+		if err := cfgSource.ReplaceAll(proxies, nil); err != nil {
+			stopOfflineTimer()
+			if hook != nil {
+				hook.Close()
+			}
+			attemptCancel()
+			return err
+		}
+		aggregator := source.NewAggregator(cfgSource)
+
+		var workConnCb func(*v1.ProxyBaseConfig, net.Conn, *msg.StartWorkConn) bool
+		if hooks.OnInboundConn != nil {
+			workConnCb = func(baseCfg *v1.ProxyBaseConfig, conn net.Conn, m *msg.StartWorkConn) bool {
+				if baseCfg != nil && strings.EqualFold(baseCfg.Type, string(v1.ProxyTypeSTCP)) {
+					if conn != nil && conn.RemoteAddr() != nil {
+						addRelayRemote(conn.RemoteAddr().String())
+					}
+					peer := ""
+					if m != nil && strings.TrimSpace(m.SrcAddr) != "" {
+						if m.SrcPort > 0 {
+							peer = net.JoinHostPort(strings.TrimSpace(m.SrcAddr), strconv.Itoa(int(m.SrcPort)))
+						} else {
+							peer = strings.TrimSpace(m.SrcAddr)
+						}
+					}
+					hooks.OnInboundConn("frdp_relay", peer)
+				}
+				return true
+			}
+		}
+
+		svr, err := client.NewService(client.ServiceOptions{
+			Common:                 common,
+			ConfigSourceAggregator: aggregator,
+			UnsafeFeatures:         security.NewUnsafeFeatures(nil),
+			ConnectorCreator:       NewFRDPConnectorCreator(cfg.TlsCaCertPem),
+			HandleWorkConnCb:       workConnCb,
+		})
+		if err != nil {
+			stopOfflineTimer()
+			if hook != nil {
+				hook.Close()
+			}
+			attemptCancel()
+			notifyState(false, "error", proto, wireProto, err.Error())
+			return err
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			<-attemptCtx.Done()
+			svr.Close()
+		}()
+
+		runErr := svr.Run(attemptCtx)
+		attemptCancel()
+		<-closeDone
+		stopOfflineTimer()
+		if hook != nil {
+			hook.Close()
+		}
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		switchMu.Lock()
+		gotMidSwitch := midSessionSwitch
+		wasOnline := becameOnline
+		switchMu.Unlock()
+
+		if wasOnline {
+			backoff = 3 * time.Second
+		}
+
+		if gotMidSwitch && proto == "quic" {
+			proto = "tcp"
+			if emitter != nil {
+				emitter.Log("warn", "被控端 QUIC 控制连接长时间断线，按方案 A 自动切换至 TCP + TLS...")
+			}
+			continue
+		}
+
+		if runErr != nil {
+			if proto == "quic" && IsQuicTransportFallbackEligible(runErr) {
+				proto = "tcp"
+				if emitter != nil {
+					emitter.Log("warn", fmt.Sprintf("被控端 QUIC 控制面登录失败 (%v)，按方案 A 立即自动回退至 TCP + TLS...", runErr))
+				}
+				notifyState(false, "connecting", proto, wireProto, "QUIC 不可达，已自动回退 TCP")
+				continue
+			}
+
+			notifyState(false, "error", proto, wireProto, runErr.Error())
+		}
+
+		// Both protocols failed or auth/network offline: wait with bounded backoff, then retry
+		// starting again from preferredProto so Plan A restores QUIC once UDP is healthy again.
+		proto = preferredProto
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 20*time.Second {
+			backoff *= 2
+			if backoff > 20*time.Second {
+				backoff = 20 * time.Second
+			}
 		}
 	}
-
-	svr, err := client.NewService(client.ServiceOptions{
-		Common:                 common,
-		ConfigSourceAggregator: aggregator,
-		UnsafeFeatures:         security.NewUnsafeFeatures(nil),
-		HandleWorkConnCb:       workConnCb,
-	})
-	if err != nil {
-		return err
-	}
-
-	go func() {
-		<-ctx.Done()
-		svr.Close()
-	}()
-
-	return svr.Run(ctx)
 }
