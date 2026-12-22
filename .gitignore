@@ -8,6 +8,7 @@
 .env
 .env.*
 .local/
+.diagnostics/
 frps.toml
 frpc.toml
 frpc-host.toml

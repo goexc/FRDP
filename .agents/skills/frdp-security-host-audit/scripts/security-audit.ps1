@@ -21,7 +21,7 @@ function Fail([string]$msg) {
 Write-Host "=== FRDP Security & AV Compliance Audit ===" -ForegroundColor Cyan
 
 # 1. Check Git tracked/staged/untracked non-ignored files for forbidden secrets or binaries
-$forbiddenPattern = '(?i)(\.(pem|ppk|key|p12|pfx|dat|exe|dll|pdb|rdp|env)$|(^|/)(\.env|frps\.toml|frpc\.toml|frpc-host\.toml|frpc-visitor\.toml)$|assets/frps/)'
+$forbiddenPattern = '(?i)(\.(pem|ppk|key|p12|pfx|dat|exe|dll|pdb|rdp|env)$|(^|/)(\.env|frps\.toml|frpc\.toml|frpc-host\.toml|frpc-visitor\.toml)$|(^|/)(\.diagnostics|assets/frps)/)'
 $gitTracked = git -C $RepoRoot ls-files 2>$null
 $gitUntracked = git -C $RepoRoot ls-files --others --exclude-standard 2>$null
 $allCandidateFiles = @($gitTracked) + @($gitUntracked) | Where-Object { $_ }
