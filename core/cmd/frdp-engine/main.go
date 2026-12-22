@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	frpver "github.com/fatedier/frp/pkg/util/version"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/frdp/core/internal/schema"
 	"github.com/frdp/core/internal/selfupdate"
 	"github.com/frdp/core/internal/sharecode"
+	"github.com/frdp/core/internal/telemetry"
 	"github.com/frdp/core/internal/tunnel"
 	"github.com/frdp/core/internal/winrdp"
 )
@@ -56,11 +58,14 @@ func main() {
 		err = cmdHostSetup(emitter)
 	case "host-legal-notice":
 		err = cmdHostLegalNotice(emitter)
+	case "host-telemetry":
+		err = cmdHostTelemetry(emitter)
 	case "host-fix-rdp":
 		err = cmdHostFixRdp(emitter)
 	case "host-uninstall":
 		err = cmdHostUninstall(emitter)
 	case "host-service":
+		hostsvc.SetEngineVersion(EngineVersion)
 		if serr := hostsvc.RunAsService(); serr != nil {
 			fmt.Fprintf(os.Stderr, "host-service error: %v\n", serr)
 			os.Exit(1)
@@ -141,13 +146,17 @@ func cmdInspect(emitter *schema.EventEmitter) error {
 		port = schema.DefaultBindPort
 	}
 	emitter.Progress("inspect", 60, "正在读取系统信息、监听端口、Python3、防火墙与内核状态...")
-	var insp schema.ServerInspection
+	var stunPorts []int
+	var p1, p2 int
 	if deploy.ShouldDeployStun(req) {
-		p1, p2 := deploy.ResolveStunPorts(port, req.StunPort, req.StunAltPort)
-		insp, err = deploy.InspectServer(sess, req.SSH.Host, port, p1, p2)
-	} else {
-		insp, err = deploy.InspectServer(sess, req.SSH.Host, port)
+		p1, p2 = deploy.ResolveStunPorts(port, req.StunPort, req.StunAltPort)
+		stunPorts = []int{p1, p2}
 	}
+	telemPort := 0
+	if deploy.ShouldDeployTelemetry(req) {
+		telemPort = deploy.ResolveTelemetryPort(port, p1, p2, req.TelemetryPort)
+	}
+	insp, err := deploy.InspectServerWithTelemetry(sess, req.SSH.Host, port, stunPorts, telemPort)
 	if err != nil {
 		return err
 	}
@@ -252,6 +261,19 @@ func cmdHostLegalNotice(emitter *schema.EventEmitter) error {
 	return nil
 }
 
+func cmdHostTelemetry(emitter *schema.EventEmitter) error {
+	var req schema.HostTelemetryRequest
+	if err := readStdinJSON(&req); err != nil {
+		return err
+	}
+	res, err := hostsvc.SetTelemetryEnabled(req.Enabled, req.TelemetryPort)
+	if err != nil {
+		return err
+	}
+	emitter.Result(res, res.Message)
+	return nil
+}
+
 func cmdHostSetup(emitter *schema.EventEmitter) error {
 	var req schema.HostSetupRequest
 	if err := readStdinJSON(&req); err != nil {
@@ -341,14 +363,58 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 	emitter.AddSecret(req.Host.AuthToken)
 	emitter.AddSecret(req.Host.SecretKey)
 
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID = telemetry.GenerateSessionID()
+		req.SessionID = sessionID
+	}
+	telemPort := req.TelemetryPort
+	if telemPort <= 0 {
+		telemPort = req.Host.TelemetryPort
+	}
+	telemUpload := req.TelemetryEnabled && telemPort > 0
+	telemRec := telemetry.NewRecorder(telemetry.Config{
+		Role:          "visitor",
+		AppVersion:    EngineVersion,
+		SessionID:     sessionID,
+		FilePath:      telemetry.DefaultVisitorLogPath(),
+		MaxFileBytes:  2 * 1024 * 1024,
+		MaxBackups:    4,
+		UploadEnabled: telemUpload,
+		RelayAddr:     req.Host.RelayAddr,
+		TelemetryPort: telemPort,
+		AuthToken:     req.Host.AuthToken,
+		TlsCaCertPem:  req.Host.TlsCaCertPem,
+		FlushInterval: 60 * time.Second,
+		Secrets:       []string{req.Host.AuthToken, req.Host.SecretKey},
+	})
+	defer telemRec.Close(2500 * time.Millisecond)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	telemRec.StartPeriodicFlush(ctx)
+	if telemUpload {
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				telemRec.TriggerFlushAsync()
+			}
+		}()
+	}
 
 	if watchStdin {
 		go func() {
 			for {
 				line, err := reader.ReadString('\n')
-				if strings.TrimSpace(line) == "stop" || err != nil {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "event ") {
+					telemRec.RecordRawJSONLine(strings.TrimPrefix(trimmed, "event "))
+					continue
+				}
+				if trimmed == "stop" || err != nil {
 					stop()
 					return
 				}
@@ -356,7 +422,7 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 		}()
 	}
 
-	err := tunnel.RunVisitor(ctx, req, emitter)
+	err := tunnel.RunVisitorWithTelemetry(ctx, req, emitter, telemRec)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -442,5 +508,5 @@ func cmdSelfUpdate(emitter *schema.EventEmitter) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: frdp-engine <version|inspect|deploy|undeploy|probe|host-status|host-setup|host-fix-rdp|host-legal-notice|host-uninstall|host-service|host-run|visitor|share-encode|share-decode|update-inspect|self-update>")
+	fmt.Fprintln(os.Stderr, "Usage: frdp-engine <version|inspect|deploy|undeploy|probe|host-status|host-setup|host-fix-rdp|host-legal-notice|host-telemetry|host-uninstall|host-service|host-run|visitor|share-encode|share-decode|update-inspect|self-update>")
 }

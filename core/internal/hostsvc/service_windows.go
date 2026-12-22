@@ -26,6 +26,7 @@ import (
 	"github.com/frdp/core/internal/deploy"
 	"github.com/frdp/core/internal/dpapi"
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 	"github.com/frdp/core/internal/tunnel"
 	"github.com/frdp/core/internal/winrdp"
 )
@@ -38,6 +39,13 @@ const (
 	pbtApmResumeSuspend   = 0x07
 	pbtApmResumeAutomatic = 0x12
 )
+
+var engineVersion string
+
+// SetEngineVersion records the running frdp-engine version for host telemetry metadata.
+func SetEngineVersion(ver string) {
+	engineVersion = strings.TrimSpace(ver)
+}
 
 func DataDir() string {
 	pd := os.Getenv("ProgramData")
@@ -281,6 +289,8 @@ func ConfigToHostInfo(cfg schema.LocalHostServiceConfig) *schema.HostConnectionI
 		FallbackTimeoutMs: schema.DefaultFallbackMs,
 		PreferredPreset:   "p2p_hq",
 		StcpLimit:         cfg.StcpLimit,
+		TelemetryEnabled:  cfg.TelemetryEnabled,
+		TelemetryPort:     cfg.TelemetryPort,
 	}
 }
 
@@ -378,6 +388,23 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		legalNoticeEnabled = *req.LegalNoticeEnabled
 	}
 
+	telemetryEnabled := false
+	telemetryPort := 0
+	if existing != nil {
+		telemetryEnabled = existing.TelemetryEnabled
+		telemetryPort = existing.TelemetryPort
+	}
+	if req.TelemetryEnabled != nil {
+		telemetryEnabled = *req.TelemetryEnabled
+	}
+	if req.TelemetryPort > 0 && req.TelemetryPort <= 65535 {
+		telemetryPort = req.TelemetryPort
+	}
+	if telemetryEnabled && telemetryPort <= 0 {
+		s1, s2 := deploy.ResolveStunPorts(req.RelayPort, 0, 0)
+		telemetryPort = deploy.ResolveTelemetryPort(req.RelayPort, s1, s2, 0)
+	}
+
 	svcCfg := schema.LocalHostServiceConfig{
 		Version:            schema.SchemaVersion,
 		HostID:             hostID,
@@ -396,6 +423,8 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		StcpLimit:          strings.TrimSpace(req.StcpLimit),
 		RdpUsername:        rdpUser,
 		LegalNoticeEnabled: legalNoticeEnabled,
+		TelemetryEnabled:   telemetryEnabled,
+		TelemetryPort:      telemetryPort,
 		UpdatedAt:          time.Now().Format(time.RFC3339),
 	}
 
@@ -496,6 +525,54 @@ func SetLegalNoticeEnabled(enabled bool) (schema.RemoteActivitySnapshot, error) 
 	return *LoadRemoteActivitySnapshot(), nil
 }
 
+// SetTelemetryEnabled toggles FRDPHostService diagnostic log upload in host.dat and hot-reloads
+// the running Windows service via SERVICE_CONTROL_PARAMCHANGE without dropping active tunnels.
+func SetTelemetryEnabled(enabled bool, telemetryPort int) (schema.HostTelemetryResult, error) {
+	if !winrdp.IsAdmin() {
+		return schema.HostTelemetryResult{}, errors.New("同步被控后台服务的排障汇聚开关需要管理员权限")
+	}
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		return schema.HostTelemetryResult{}, fmt.Errorf("本机尚未配置被控服务（读取 host.dat 失败: %w）", err)
+	}
+	cfg.TelemetryEnabled = enabled
+	if telemetryPort > 0 && telemetryPort <= 65535 {
+		cfg.TelemetryPort = telemetryPort
+	} else if enabled && cfg.TelemetryPort <= 0 {
+		s1, s2 := deploy.ResolveStunPorts(cfg.RelayPort, 0, 0)
+		cfg.TelemetryPort = deploy.ResolveTelemetryPort(cfg.RelayPort, s1, s2, 0)
+	}
+	cfg.UpdatedAt = time.Now().Format(time.RFC3339)
+	if err := SaveConfig(cfg); err != nil {
+		return schema.HostTelemetryResult{}, fmt.Errorf("保存本机配置失败: %w", err)
+	}
+
+	synced := false
+	if m, merr := mgr.Connect(); merr == nil {
+		defer m.Disconnect()
+		if s, serr := m.OpenService(ServiceName); serr == nil {
+			defer s.Close()
+			if st, qerr := s.Query(); qerr == nil && st.State == svc.Running {
+				if _, cerr := s.Control(svc.ParamChange); cerr == nil {
+					synced = true
+				}
+			}
+		}
+	}
+
+	msg := "已关闭本机被控端诊断日志汇聚（本地环形日志仍保留，不断开当前隧道）"
+	if enabled {
+		msg = fmt.Sprintf("已开启本机被控端诊断日志汇聚（目标 %s:%d，不断开当前隧道）", cfg.RelayAddr, cfg.TelemetryPort)
+	}
+	return schema.HostTelemetryResult{
+		Enabled:       cfg.TelemetryEnabled,
+		TelemetryPort: cfg.TelemetryPort,
+		ServiceSynced: synced,
+		Message:       msg,
+	}, nil
+}
+
 func Uninstall(emitter *schema.EventEmitter) error {
 	if !winrdp.IsAdmin() {
 		return errors.New("卸载本机被控服务需要管理员权限")
@@ -518,6 +595,11 @@ func Uninstall(emitter *schema.EventEmitter) error {
 	_ = RestoreLegalNoticeIfBackedUp()
 	_ = os.Remove(LegalNoticeBackupPath())
 	_ = os.Remove(RemoteActivityFilePath())
+	if matches, gerr := filepath.Glob(HostTelemetryFilePath() + "*"); gerr == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
 	_ = os.Remove(PublicStatusDir())
 	_ = os.Remove(ConfigFilePath())
 	_ = os.Remove(InstalledExePath())
@@ -759,7 +841,28 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
 
+	_ = ensurePublicStatusDir()
+	telemRec := telemetry.NewRecorder(telemetry.Config{
+		Role:          "host",
+		NodeID:        cfg.HostID,
+		AppVersion:    engineVersion,
+		FilePath:      HostTelemetryFilePath(),
+		MaxFileBytes:  2 * 1024 * 1024,
+		MaxBackups:    3,
+		OnFileCreated: hardenPublicStatusFileACL,
+		UploadEnabled: cfg.TelemetryEnabled,
+		RelayAddr:     cfg.RelayAddr,
+		TelemetryPort: cfg.TelemetryPort,
+		AuthToken:     cfg.AuthToken,
+		TlsCaCertPem:  cfg.TlsCaCertPem,
+		FlushInterval: 5 * time.Minute,
+		Secrets:       []string{cfg.AuthToken, cfg.SecretKey},
+	})
+	telemRec.StartPeriodicFlush(rootCtx)
+	defer telemRec.Close(2 * time.Second)
+
 	tracker := newRemoteActivityTracker(cfg.LegalNoticeEnabled, elog)
+	tracker.SetTelemetry(telemRec)
 	// Initial reconcile immediately recovers/restores any stale LegalNotice left by an unclean shutdown.
 	tracker.Reconcile(0, true)
 
@@ -809,6 +912,7 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 			hooks := tunnel.HostRuntimeHooks{
 				OnInboundConn: tracker.RecordInboundTunnel,
 				OnTunnelState: tracker.UpdateTunnelStatus,
+				Telemetry:     telemRec,
 			}
 			for {
 				if ctx.Err() != nil {
@@ -817,6 +921,14 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 				err := tunnel.RunHostWithHooks(ctx, cfg, nil, hooks)
 				if ctx.Err() != nil {
 					return
+				}
+				if err != nil {
+					telemRec.Record(telemetry.Event{
+						Event: "ctrl_switch",
+						Level: "warn",
+						Stage: "host_runner_exit",
+						Error: err.Error(),
+					})
 				}
 				if elog != nil && err != nil {
 					_ = elog.Warning(2, fmt.Sprintf("FRDPHostService tunnel exited (%v), retrying in 5s", err))
@@ -831,6 +943,16 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	}
 
 	startRunner()
+	if cfg.TelemetryEnabled {
+		go func() {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-time.After(10 * time.Second):
+				telemRec.TriggerFlushAsync()
+			}
+		}()
+	}
 	if elog != nil {
 		_ = elog.Info(1, fmt.Sprintf("FRDPHostService started for %s:%d (%s)", cfg.RelayAddr, cfg.RelayPort, cfg.XtcpProxyName))
 	}
@@ -848,6 +970,11 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 			if elog != nil {
 				_ = elog.Info(1, "FRDPHostService system resume detected, reconnecting tunnel...")
 			}
+			telemRec.Record(telemetry.Event{
+				Event:  "power_resume",
+				Stage:  "resume_detected",
+				Reason: "pbt_apmresume",
+			})
 			// Wait briefly for NIC/DHCP to settle after sleep/hibernation resume.
 			select {
 			case <-rootCtx.Done():
@@ -903,6 +1030,18 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 			case svc.ParamChange:
 				if updatedCfg, lerr := LoadConfig(); lerr == nil {
 					tracker.SetLegalNoticeEnabled(updatedCfg.LegalNoticeEnabled)
+					telemRec.SetUploadConfig(updatedCfg.TelemetryEnabled, updatedCfg.RelayAddr, updatedCfg.TelemetryPort, updatedCfg.AuthToken, updatedCfg.TlsCaCertPem)
+					if updatedCfg.TelemetryEnabled {
+						telemRec.Record(telemetry.Event{
+							Event: "telemetry_config",
+							Stage: "hot_enabled",
+							OK:    telemetry.BoolPtr(true),
+							Fields: map[string]any{
+								"telemetryPort": updatedCfg.TelemetryPort,
+							},
+						})
+						telemRec.TriggerFlushAsync()
+					}
 				}
 			}
 		}

@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 )
 
 const (
@@ -70,6 +71,12 @@ func PublicStatusDir() string {
 
 func RemoteActivityFilePath() string {
 	return filepath.Join(PublicStatusDir(), "remote-activity.json")
+}
+
+// HostTelemetryFilePath returns the public read-only JSONL telemetry file written by FRDPHostService.
+// Strictly contains zero credentials/secrets; readable by standard-user diagnostics scripts.
+func HostTelemetryFilePath() string {
+	return filepath.Join(PublicStatusDir(), "host-telemetry.jsonl")
 }
 
 func ensurePublicStatusDir() error {
@@ -253,6 +260,7 @@ type remoteActivityTracker struct {
 	nowFn              func() time.Time
 	guard              *LegalNoticeGuard
 	elog               *eventlog.Log
+	telemetryRec       *telemetry.Recorder
 	legalNoticeEnabled bool
 
 	lastInboundChannel string
@@ -369,6 +377,12 @@ func (t *remoteActivityTracker) UpdateTunnelStatus(online bool, state, proto, wi
 	t.mu.Unlock()
 }
 
+func (t *remoteActivityTracker) SetTelemetry(rec *telemetry.Recorder) {
+	t.mu.Lock()
+	t.telemetryRec = rec
+	t.mu.Unlock()
+}
+
 func (t *remoteActivityTracker) SetLegalNoticeEnabled(enabled bool) {
 	t.mu.Lock()
 	t.legalNoticeEnabled = enabled
@@ -424,12 +438,14 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 		viaFrdp := isLoopbackClientAddr(obs.ClientAddr)
 		channel := "direct_rdp"
 		peer := obs.ClientAddr
+		var matchAgeMs int64 = -1
 		if viaFrdp {
 			channel = "frdp_tunnel"
 			peer = ""
 			if t.lastInboundChannel != "" && now.Sub(t.lastInboundAt) <= inboundMatchWindow {
 				channel = t.lastInboundChannel
 				peer = t.lastInboundPeer
+				matchAgeMs = now.Sub(t.lastInboundAt).Milliseconds()
 			}
 		}
 
@@ -487,6 +503,20 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 		if t.elog != nil {
 			_ = t.elog.Info(10, fmt.Sprintf("FRDPHostService detected active remote RDP session: client=%s user=%s channel=%s peer=%s",
 				clientName, obs.UserName, channel, peer))
+		}
+		if t.telemetryRec != nil {
+			t.telemetryRec.Record(telemetry.Event{
+				Event: "wts_session",
+				Stage: "connected",
+				Path:  mapAccessChannelToPath(channel),
+				OK:    telemetry.BoolPtr(true),
+				Fields: map[string]any{
+					"sessionId":  obs.SessionID,
+					"channel":    channel,
+					"viaFrdp":    viaFrdp,
+					"matchAgeMs": matchAgeMs,
+				},
+			})
 		}
 	}
 
@@ -561,6 +591,31 @@ func (t *remoteActivityTracker) closeRecordLocked(ts *trackedSession, now time.T
 	if t.elog != nil {
 		_ = t.elog.Info(10, fmt.Sprintf("FRDPHostService remote RDP session ended: client=%s reason=%s duration=%ds",
 			ts.session.ClientName, reason, dur))
+	}
+	if t.telemetryRec != nil {
+		t.telemetryRec.Record(telemetry.Event{
+			Event:  "wts_session",
+			Stage:  "disconnected",
+			Path:   mapAccessChannelToPath(ts.session.AccessChannel),
+			Reason: reason,
+			CostMs: dur * 1000,
+			Fields: map[string]any{
+				"sessionId": ts.session.SessionID,
+				"channel":   ts.session.AccessChannel,
+				"viaFrdp":   ts.session.ViaFrdp,
+			},
+		})
+	}
+}
+
+func mapAccessChannelToPath(channel string) string {
+	switch channel {
+	case "frdp_p2p":
+		return "xtcp"
+	case "frdp_relay":
+		return "stcp"
+	default:
+		return channel
 	}
 }
 

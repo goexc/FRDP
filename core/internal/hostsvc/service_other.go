@@ -14,7 +14,8 @@ type ServiceState struct {
 	Running   bool
 }
 
-func QueryState() ServiceState { return ServiceState{} }
+func SetEngineVersion(_ string)         {}
+func QueryState() ServiceState          { return ServiceState{} }
 func InstalledExePath() string { return "" }
 func FileSHA256(_ string) (string, error) {
 	return "", errors.New("not supported on this platform")
@@ -32,6 +33,9 @@ func LoadRemoteActivitySnapshot() *schema.RemoteActivitySnapshot {
 }
 func SetLegalNoticeEnabled(_ bool) (schema.RemoteActivitySnapshot, error) {
 	return schema.RemoteActivitySnapshot{}, errors.New("Windows LegalNotice policy is only supported on Windows")
+}
+func SetTelemetryEnabled(_ bool, _ int) (schema.HostTelemetryResult, error) {
+	return schema.HostTelemetryResult{}, errors.New("Windows host telemetry sync is only supported on Windows")
 }
 func Setup(_ schema.HostSetupRequest, _ *schema.EventEmitter) (schema.HostConnectionInfo, error) {
 	return schema.HostConnectionInfo{}, errors.New("Windows service setup is only supported on Windows")
