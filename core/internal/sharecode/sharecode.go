@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,24 @@ var (
 	ErrDecryptFailed   = errors.New("解密失败：口令错误或连接码已被篡改")
 )
 
+func validateStrictHostSecurity(host *schema.HostConnectionInfo) error {
+	ca := strings.TrimSpace(host.TlsCaCertPem)
+	if ca == "" {
+		return errors.New("缺少中转服务器 TLS CA 证书（FRDP v2.0+ 不兼容旧版无 CA 连接码，请先同步中转 CA 后重新导出）")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(ca)) {
+		return errors.New("中转 TLS CA 证书格式无效（无法解析 PEM）")
+	}
+	host.TlsCaCertPem = ca + "\n"
+	wp := strings.ToLower(strings.TrimSpace(host.WireProtocol))
+	if wp != "" && wp != schema.DefaultWireProtocol {
+		return fmt.Errorf("不支持的 Wire 协议 %q（FRDP v2.0+ 仅支持 Wire v2）", host.WireProtocol)
+	}
+	host.WireProtocol = schema.DefaultWireProtocol
+	return nil
+}
+
 // Encode encrypts a HostConnectionInfo bundle into a compact single-string share code:
 // frdp://v1.<base64url(version || salt(16) || nonce(12) || aes256gcm(zlib(json)))>
 func Encode(host schema.HostConnectionInfo, passphrase string) (string, error) {
@@ -47,6 +66,9 @@ func Encode(host schema.HostConnectionInfo, passphrase string) (string, error) {
 	}
 	if strings.TrimSpace(host.AuthToken) == "" || strings.TrimSpace(host.SecretKey) == "" {
 		return "", errors.New("缺少必要的认证 Token 或 SecretKey")
+	}
+	if err := validateStrictHostSecurity(&host); err != nil {
+		return "", err
 	}
 
 	bundle := schema.ShareBundle{
@@ -119,7 +141,7 @@ func Decode(code string, passphrase string) (schema.ShareBundle, error) {
 	}
 
 	encoded := strings.TrimPrefix(code, CodePrefix)
-	packet, err := base64.RawURLEncoding.DecodeString(encoded)
+	packet, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil {
 		return out, ErrInvalidFormat
 	}
@@ -164,6 +186,9 @@ func Decode(code string, passphrase string) (schema.ShareBundle, error) {
 	}
 	if out.Version != schema.SchemaVersion {
 		return out, fmt.Errorf("不支持的连接码版本: %d", out.Version)
+	}
+	if err := validateStrictHostSecurity(&out.Host); err != nil {
+		return out, err
 	}
 	return out, nil
 }

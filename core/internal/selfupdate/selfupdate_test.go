@@ -404,3 +404,53 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestInspectV2AntiLockoutGuardBlocksMissingHostCA(t *testing.T) {
+	root := t.TempDir()
+	installDir := filepath.Join(root, "install")
+	stagingBlocked := filepath.Join(root, "staging-blocked")
+	stagingAllowed := filepath.Join(root, "staging-allowed")
+	svcExe := filepath.Join(root, "svc-frdp-engine.exe")
+	zipPath := filepath.Join(root, "pkg-v2.zip")
+
+	_ = os.MkdirAll(installDir, 0o755)
+	_ = os.WriteFile(svcExe, []byte("old-v1-engine"), 0o644)
+	createTestZip(t, zipPath, validPackageEntries("", "new-v2-engine"))
+
+	// 1. When installed service's host.dat lacks TLS CA, upgrading to v2.0.0 MUST be blocked before staging completes.
+	_, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+		ZipPath:    zipPath,
+		StagingDir: stagingBlocked,
+		InstallDir: installDir,
+	}, nil, InspectOptions{
+		ProbeEngineVersion: func(string) (string, string, error) { return "2.0.0", "0.72.0", nil },
+		QueryServiceState:  func() hostsvc.ServiceState { return hostsvc.ServiceState{Installed: true, Running: true} },
+		ServiceExePath:     func() string { return svcExe },
+		IsAdmin:            func() bool { return true },
+		CheckHostConfigForUpgrade: func(ver string) error {
+			return errors.New("检测到本机 host.dat 缺少中转 TLS CA 证书")
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "TLS CA") {
+		t.Fatalf("expected v2.0.0 upgrade preflight to block missing CA, got: %v", err)
+	}
+	if _, statErr := os.Stat(stagingBlocked); !os.IsNotExist(statErr) {
+		t.Fatalf("expected blocked staging dir to be cleaned up")
+	}
+
+	// 2. When host.dat has valid TLS CA, v2.0.0 preflight succeeds cleanly.
+	res, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+		ZipPath:    zipPath,
+		StagingDir: stagingAllowed,
+		InstallDir: installDir,
+	}, nil, InspectOptions{
+		ProbeEngineVersion:        func(string) (string, string, error) { return "2.0.0", "0.72.0", nil },
+		QueryServiceState:         func() hostsvc.ServiceState { return hostsvc.ServiceState{Installed: true, Running: true} },
+		ServiceExePath:            func() string { return svcExe },
+		IsAdmin:                   func() bool { return true },
+		CheckHostConfigForUpgrade: func(string) error { return nil },
+	})
+	if err != nil || res.EngineVersion != "2.0.0" {
+		t.Fatalf("expected v2.0.0 preflight with valid CA to succeed, got res=%+v err=%v", res, err)
+	}
+}

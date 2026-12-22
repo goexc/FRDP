@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,10 +43,11 @@ var RequiredPackageFiles = []string{
 
 // InspectOptions allows tests to inject engine dry-run probing or service state inspection.
 type InspectOptions struct {
-	ProbeEngineVersion func(enginePath string) (engineVer, frpVer string, err error)
-	QueryServiceState  func() hostsvc.ServiceState
-	ServiceExePath     func() string
-	IsAdmin            func() bool
+	ProbeEngineVersion        func(enginePath string) (engineVer, frpVer string, err error)
+	QueryServiceState         func() hostsvc.ServiceState
+	ServiceExePath            func() string
+	IsAdmin                   func() bool
+	CheckHostConfigForUpgrade func(targetEngineVer string) error
 }
 
 // InspectAndStage extracts, validates, and dry-run probes an offline FRDP .zip upgrade archive.
@@ -179,6 +182,19 @@ func InspectAndStageWithOptions(req schema.UpdateInspectRequest, emitter *schema
 		isAdminFn = winrdp.IsAdmin
 	}
 	isAdmin := isAdminFn()
+
+	// Anti-lockout guard: upgrading an active FRDPHostService to v2.0+ requires a pinned TLS CA in host.dat.
+	if svcState.Installed && parseMajorVersion(engVer) >= 2 {
+		if opts.CheckHostConfigForUpgrade != nil {
+			if err := opts.CheckHostConfigForUpgrade(engVer); err != nil {
+				return res, err
+			}
+		} else if opts.QueryServiceState == nil && isAdmin {
+			if err := checkLocalHostConfigForV2Upgrade(); err != nil {
+				return res, err
+			}
+		}
+	}
 
 	var currentSvcSha string
 	willSyncService := false
@@ -480,4 +496,33 @@ func pathsOverlap(a, b string) bool {
 		return true
 	}
 	return false
+}
+
+func parseMajorVersion(ver string) int {
+	s := strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	parts := strings.SplitN(s, ".", 2)
+	if len(parts) == 0 {
+		return 0
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0
+	}
+	return major
+}
+
+func checkLocalHostConfigForV2Upgrade() error {
+	cfg, err := hostsvc.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("检测到本机已安装 FRDPHostService，但无法读取 host.dat 核验中转 TLS CA 证书（%v）。为避免升级至 v2.0+ 后远端主机失联，请先在「本机与部署」确认配置并更新本机服务后再升级", err)
+	}
+	ca := strings.TrimSpace(cfg.TlsCaCertPem)
+	if ca == "" {
+		return errors.New("检测到本机 FRDPHostService 配置（host.dat）缺少中转 TLS CA 证书：直接升级至 FRDP v2.0+ 强校验版会导致远端失联。请先在「本机与部署」同步中转 CA 并点击「更新本机配置」，确认服务在线后再升级。")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(ca)) {
+		return errors.New("检测到本机 FRDPHostService 配置中的中转 TLS CA 证书无效：升级至 FRDP v2.0+ 前请先在「本机与部署」重新同步中转 CA 并更新本机配置。")
+	}
+	return nil
 }
