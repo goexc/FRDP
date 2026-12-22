@@ -89,6 +89,12 @@ public partial class MainWindow : Window
     private const int AutoDisconnectGraceSeconds = 15;
 
     private string _activeLocalEndpoint = string.Empty;
+    private string _activeTelemetrySessionId = string.Empty;
+    private DateTime _prewarmStartedUtc;
+    private bool _localTunProxyDetected;
+    private bool _syncingDeployTelemetryUi;
+    private bool _telemetryPromptDeferred;
+    private bool _telemetryPromptOpen;
     private bool _autoLaunchPending;
     private bool _mstscLaunchedForSession;
     private bool _prewarmScheduled;
@@ -302,6 +308,11 @@ public partial class MainWindow : Window
         Topmost = true;
         Topmost = false;
         Focus();
+        if (_telemetryPromptDeferred && !_telemetryPromptOpen)
+        {
+            _telemetryPromptDeferred = false;
+            _ = CheckAndShowTelemetryPromptIfNeededAsync();
+        }
     }
 
     public void PrepareForceExit()
@@ -332,6 +343,16 @@ public partial class MainWindow : Window
             RestoreFromTray();
             NavSetup.IsChecked = true;
             await FixHostRdpConfigAsync(showSuccessToast: true);
+        }
+        if (App.PendingSyncHostTelemetry.HasValue)
+        {
+            RestoreFromTray();
+            NavSettings.IsChecked = true;
+            await ApplyUnifiedTelemetrySettingAsync(App.PendingSyncHostTelemetry.Value, promptElevationIfNeeded: false, showFeedbackBanner: true);
+        }
+        else if (!App.PendingAutoFixHostRdp && string.IsNullOrWhiteSpace(App.PendingUpgradeZip))
+        {
+            await CheckAndShowTelemetryPromptIfNeededAsync();
         }
     }
 
@@ -711,6 +732,8 @@ public partial class MainWindow : Window
             StunServer = reuseStun,
             SelfHostedStun = reuseSelfHosted,
             StunPort = reuseStunPort,
+            TelemetryEnabled = h.TelemetryEnabled,
+            TelemetryPort = h.TelemetryPort,
             StcpBandwidthLimit = h.StcpBandwidthLimit,
             DeployedAt = DateTime.Now.ToString("O")
         };
@@ -855,6 +878,8 @@ public partial class MainWindow : Window
         _activeMstscCount = 0;
         _trackedMstscPids.Clear();
         _activeLocalEndpoint = string.Empty;
+        _activeTelemetrySessionId = $"s-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{Guid.NewGuid().ToString("N")[..4]}";
+        _prewarmStartedUtc = DateTime.MinValue;
 
         BtnConnectMstsc.Visibility = Visibility.Collapsed;
         BtnLaunchMstscNow.Visibility = Visibility.Visible;
@@ -877,18 +902,76 @@ public partial class MainWindow : Window
         BtnDisconnect.Content = "断开连接";
 
         var (bindAddr, bindPort) = RdpLauncher.ComputeDeterministicLoopback(host);
+        string activePreset = ((CmbRdpPreset.SelectedItem as ComboBoxItem)?.Tag?.ToString()
+            ?? (!string.IsNullOrWhiteSpace(host.PreferredPreset) ? host.PreferredPreset : (_data.Preferences?.DefaultRdpPreset ?? "p2p_hq")));
+        int telemPort = ResolveTelemetryPortForHost(host);
+        bool telemUpload = (_data.Preferences?.TelemetryUploadEnabled == true) && telemPort > 0;
         var req = new
         {
             host,
             localBindAddr = bindAddr,
             localBindPort = bindPort,
-            forceRelayOnly = _sessionForceRelay
+            forceRelayOnly = _sessionForceRelay,
+            sessionId = _activeTelemetrySessionId,
+            telemetryEnabled = telemUpload,
+            telemetryPort = telemPort,
+            rdpPreset = activePreset,
+            tunDetected = _localTunProxyDetected
         };
 
         _engine.StartVisitor(
             req,
             ev => OnVisitorEvent(sessionId, ev),
             exitCode => OnVisitorExited(sessionId, exitCode));
+    }
+
+    private int ResolveTelemetryPortForHost(HostConnectionInfo host)
+    {
+        if (host.TelemetryPort is >= 1024 and <= 65535)
+        {
+            return host.TelemetryPort;
+        }
+        var matchingRelay = _data.Relays.FirstOrDefault(r =>
+            string.Equals(r.ServerAddr, host.RelayAddr, StringComparison.OrdinalIgnoreCase) &&
+            r.ServerPort == host.RelayPort &&
+            r.TelemetryPort is >= 1024 and <= 65535);
+        if (matchingRelay is not null)
+        {
+            return matchingRelay.TelemetryPort;
+        }
+        return ComputeDefaultTelemetryPort(host.RelayPort > 0 ? host.RelayPort : 7100);
+    }
+
+    private int ResolveTelemetryPortForLocalHost()
+    {
+        if (_activeRelayInfo is not null && _activeRelayInfo.TelemetryPort is >= 1024 and <= 65535)
+        {
+            return _activeRelayInfo.TelemetryPort;
+        }
+        if (_localHostInfo is not null && _localHostInfo.TelemetryPort is >= 1024 and <= 65535)
+        {
+            return _localHostInfo.TelemetryPort;
+        }
+        int relayPort = _activeRelayInfo?.ServerPort > 0
+            ? _activeRelayInfo.ServerPort
+            : (_localHostInfo?.RelayPort > 0 ? _localHostInfo.RelayPort : 7100);
+        return ComputeDefaultTelemetryPort(relayPort);
+    }
+
+    private void SendUiTelemetry(string eventName, string stage, bool? ok = null, long costMs = 0, string? reason = null, Dictionary<string, object?>? fields = null)
+    {
+        if (!_engine.IsVisitorRunning || string.IsNullOrWhiteSpace(_activeTelemetrySessionId)) return;
+        _engine.SendVisitorTelemetryEvent(new
+        {
+            role = "ui",
+            sessionId = _activeTelemetrySessionId,
+            @event = eventName,
+            stage,
+            ok,
+            costMs,
+            reason,
+            fields
+        });
     }
 
     private static string FormatLiveTransport(HostConnectionInfo? host, string effectiveProto, string wireProto, bool tlsVerified)
@@ -1030,6 +1113,8 @@ public partial class MainWindow : Window
                         // skip the remaining prewarm delay and launch mstsc immediately so STCP fallback takes over smoothly.
                         if (_autoLaunchPending && !_mstscLaunchedForSession)
                         {
+                            long waitedMs = _prewarmStartedUtc != DateTime.MinValue ? (long)(DateTime.UtcNow - _prewarmStartedUtc).TotalMilliseconds : 0;
+                            SendUiTelemetry("ui_prewarm", "early_cancel_failed", ok: false, costMs: waitedMs, reason: "p2p_attempt_failed");
                             _prewarmCts?.Cancel();
                             LaunchMstscOnce(sessionId);
                         }
@@ -1112,6 +1197,8 @@ public partial class MainWindow : Window
                         UpdateLaunchMstscButtonAppearance();
                         if (_autoLaunchPending && !_mstscLaunchedForSession)
                         {
+                            long waitedMs = _prewarmStartedUtc != DateTime.MinValue ? (long)(DateTime.UtcNow - _prewarmStartedUtc).TotalMilliseconds : 0;
+                            SendUiTelemetry("ui_prewarm", "p2p_ready_launch", ok: true, costMs: waitedMs, reason: "p2p_ready");
                             LaunchMstscOnce(sessionId);
                         }
                     }
@@ -1179,6 +1266,10 @@ public partial class MainWindow : Window
         _prewarmCts = new CancellationTokenSource();
         var ct = _prewarmCts.Token;
 
+        if (_prewarmStartedUtc == DateTime.MinValue)
+        {
+            _prewarmStartedUtc = DateTime.UtcNow;
+        }
         if (!string.IsNullOrWhiteSpace(statusMessage) && _autoDisconnectCts is null)
         {
             SetLiveTunnelMessage(statusMessage);
@@ -1193,6 +1284,8 @@ public partial class MainWindow : Window
                 {
                     if (sessionId == _tunnelSessionId)
                     {
+                        long waitedMs = _prewarmStartedUtc != DateTime.MinValue ? (long)(DateTime.UtcNow - _prewarmStartedUtc).TotalMilliseconds : delayMs;
+                        SendUiTelemetry("ui_prewarm", "timeout_launch", ok: false, costMs: waitedMs, reason: $"delay_{delayMs}ms");
                         LaunchMstscOnce(sessionId);
                     }
                 });
@@ -1286,6 +1379,13 @@ public partial class MainWindow : Window
             SetLiveTunnelMessage($"正在通过 P2P 直连 ({switchTargetRemote}) 打开新桌面接管当前会话，接管成功后将自动关闭旧中转窗口...");
             UpdateLaunchMstscButtonAppearance();
             AppendLog("info", $"开始一键切换至 P2P 直连 ({switchTargetRemote})：新 mstsc PID={newPid}，待自动清理旧中转窗口 PID=[{string.Join(", ", oldRelayPids)}]");
+            SendUiTelemetry("ui_mstsc_launch", "p2p_switch_start", ok: true, fields: new Dictionary<string, object?>
+            {
+                ["preset"] = preset,
+                ["isAutoLaunch"] = isAutoLaunch,
+                ["isOneClickP2PSwitch"] = true,
+                ["oldRelayCount"] = oldRelayPids.Count
+            });
             StartP2PSwitchTakeoverMonitor(sessionId, newPid, oldRelayPids, _activeLocalEndpoint, switchTargetRemote);
             return;
         }
@@ -1307,6 +1407,12 @@ public partial class MainWindow : Window
         AppendLog("info", isAutoLaunch
             ? $"隧道已就绪，已自动打开原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）"
             : $"已唤起原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）");
+        SendUiTelemetry("ui_mstsc_launch", isAutoLaunch ? "auto" : "manual", ok: true, fields: new Dictionary<string, object?>
+        {
+            ["preset"] = preset,
+            ["isAutoLaunch"] = isAutoLaunch,
+            ["hasFallenBackToRelay"] = _hasFallenBackToRelay
+        });
     }
 
     private void StartP2PSwitchTakeoverMonitor(
@@ -1336,7 +1442,8 @@ public partial class MainWindow : Window
 
                     if (!IsProcessAlive(newPid))
                     {
-                        RunOnUi(() => OnP2PSwitchAborted(sessionId, newPid, targetRemote));
+                        long abortMs = sw.ElapsedMilliseconds;
+                        RunOnUi(() => OnP2PSwitchAborted(sessionId, newPid, targetRemote, timedOut: false, elapsedMs: abortMs));
                         return;
                     }
 
@@ -1376,7 +1483,8 @@ public partial class MainWindow : Window
                         if (remainingOld.Count == 0)
                         {
                             int totalClosed = closedCount;
-                            RunOnUi(() => OnP2PSwitchCompleted(sessionId, newPid, targetRemote, totalClosed, oldWindowsRemaining: false));
+                            long doneMs = sw.ElapsedMilliseconds;
+                            RunOnUi(() => OnP2PSwitchCompleted(sessionId, newPid, targetRemote, totalClosed, oldWindowsRemaining: false, elapsedMs: doneMs));
                             return;
                         }
                     }
@@ -1386,15 +1494,16 @@ public partial class MainWindow : Window
 
                 bool finalNewEstab = IsProcessAlive(newPid) && TcpConnectionHelper.HasEstablishedTcpTo(newPid, localEndpoint);
                 int finalClosed = closedCount;
+                long finalMs = sw.ElapsedMilliseconds;
                 RunOnUi(() =>
                 {
                     if (finalNewEstab)
                     {
-                        OnP2PSwitchCompleted(sessionId, newPid, targetRemote, finalClosed, oldWindowsRemaining: remainingOld.Count > 0);
+                        OnP2PSwitchCompleted(sessionId, newPid, targetRemote, finalClosed, oldWindowsRemaining: remainingOld.Count > 0, elapsedMs: finalMs);
                     }
                     else
                     {
-                        OnP2PSwitchAborted(sessionId, newPid, targetRemote, timedOut: true);
+                        OnP2PSwitchAborted(sessionId, newPid, targetRemote, timedOut: true, elapsedMs: finalMs);
                     }
                 });
             }
@@ -1403,7 +1512,7 @@ public partial class MainWindow : Window
         }, ct);
     }
 
-    private void OnP2PSwitchCompleted(long sessionId, int newPid, string targetRemote, int closedCount, bool oldWindowsRemaining)
+    private void OnP2PSwitchCompleted(long sessionId, int newPid, string targetRemote, int closedCount, bool oldWindowsRemaining, long elapsedMs = 0)
     {
         if (sessionId != _tunnelSessionId || !_p2pSwitchInProgress || _p2pSwitchNewPid != newPid)
             return;
@@ -1428,9 +1537,14 @@ public partial class MainWindow : Window
                 : $"已切换至 P2P 直连 ({targetRemote}) 并接管远程桌面。");
         SetLiveTunnelMessage(msg);
         AppendLog("info", msg);
+        SendUiTelemetry("p2p_takeover", "completed", ok: true, costMs: elapsedMs, fields: new Dictionary<string, object?>
+        {
+            ["closedCount"] = closedCount,
+            ["oldWindowsRemaining"] = oldWindowsRemaining
+        });
     }
 
-    private void OnP2PSwitchAborted(long sessionId, int newPid, string targetRemote, bool timedOut = false)
+    private void OnP2PSwitchAborted(long sessionId, int newPid, string targetRemote, bool timedOut = false, long elapsedMs = 0)
     {
         if (sessionId != _tunnelSessionId || !_p2pSwitchInProgress || _p2pSwitchNewPid != newPid)
             return;
@@ -1456,6 +1570,7 @@ public partial class MainWindow : Window
             SetLiveTunnelMessage(msg);
             AppendLog("warn", msg);
         }
+        SendUiTelemetry("p2p_takeover", timedOut ? "timeout" : "aborted", ok: false, costMs: elapsedMs, reason: timedOut ? "takeover_timeout_25s" : "new_mstsc_closed");
         UpdateLaunchMstscButtonAppearance();
     }
 
@@ -1620,6 +1735,8 @@ public partial class MainWindow : Window
         BtnDisconnect.Visibility = Visibility.Collapsed;
         BtnConnectOnly.IsEnabled = true;
         _activeLocalEndpoint = string.Empty;
+        _activeTelemetrySessionId = string.Empty;
+        _prewarmStartedUtc = DateTime.MinValue;
         _autoLaunchPending = false;
         _mstscLaunchedForSession = false;
         _prewarmScheduled = false;
@@ -2310,7 +2427,10 @@ public partial class MainWindow : Window
             string tlsTag = IsValidPemCertificateText(_activeRelayInfo.TlsCaCertPem)
                 ? "TLS CA 强校验"
                 : "⚠ 缺少 TLS CA（请修改补充或重部署）";
-            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()} · Wire v2（{tlsTag}） · STUN：{stunLabel}";
+            string telemTag = _activeRelayInfo.TelemetryEnabled && _activeRelayInfo.TelemetryPort > 0
+                ? $" · 诊断汇聚 TCP {_activeRelayInfo.TelemetryPort}"
+                : string.Empty;
+            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()} · Wire v2（{tlsTag}） · STUN：{stunLabel}{telemTag}";
             BtnCancelRelayEdit.Visibility = Visibility.Visible;
         }
         else
@@ -2353,6 +2473,29 @@ public partial class MainWindow : Window
         }
         TxtManualRelayPort.Text = port.ToString();
         TxtManualRelayCaPem.Text = relay.TlsCaCertPem ?? string.Empty;
+        _syncingDeployTelemetryUi = true;
+        try
+        {
+            if (ChkDeployTelemetry is not null)
+            {
+                ChkDeployTelemetry.IsChecked = relay.TelemetryEnabled;
+            }
+            if (PanelDeployTelemetryPort is not null)
+            {
+                PanelDeployTelemetryPort.Visibility = relay.TelemetryEnabled ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (TxtDeployTelemetryPort is not null)
+            {
+                int tp = relay.TelemetryPort is >= 1024 and <= 65535
+                    ? relay.TelemetryPort
+                    : ComputeDefaultTelemetryPort(port);
+                TxtDeployTelemetryPort.Text = tp.ToString();
+            }
+        }
+        finally
+        {
+            _syncingDeployTelemetryUi = false;
+        }
         UpdateDeployPortHint(port);
         if (!string.IsNullOrWhiteSpace(relay.SshKeyPath)) TxtKeyPath.Text = relay.SshKeyPath;
         if (string.Equals(relay.SshAuthType, "password", StringComparison.OrdinalIgnoreCase))
@@ -2385,19 +2528,79 @@ public partial class MainWindow : Window
         return (p1, p2);
     }
 
+    private static int ComputeDefaultTelemetryPort(int bindPort)
+    {
+        if (bindPort < 1024 || bindPort > 65535) bindPort = 7100;
+        var (p1, p2) = ComputeDefaultStunPorts(bindPort);
+        HashSet<int> reserved = [22, 80, 443, 1443, 3389, 8080, 8443, 8444, bindPort, p1, p2];
+        int start = Math.Max(bindPort + 3, p2 + 1);
+        for (int p = start; p <= 65535; p++)
+        {
+            if (p >= 1024 && !reserved.Contains(p)) return p;
+        }
+        for (int p = start - 1; p >= 1024; p--)
+        {
+            if (!reserved.Contains(p)) return p;
+        }
+        return 7103;
+    }
+
+    private int ResolveUiTelemetryPort(int bindPort)
+    {
+        if (TxtDeployTelemetryPort is not null &&
+            int.TryParse(TxtDeployTelemetryPort.Text, out int custom) &&
+            custom is >= 1024 and <= 65535)
+        {
+            return custom;
+        }
+        return ComputeDefaultTelemetryPort(bindPort);
+    }
+
     private void UpdateDeployPortHint(int bindPort)
     {
         if (TxtDeployPortHint is null) return;
         var (p1, p2) = ComputeDefaultStunPorts(bindPort);
-        TxtDeployPortHint.Text = $"将自动部署中转 {bindPort} (TCP/QUIC) + 独享自建 STUN ({p1}/{p2} UDP)，重部署自动保留原 Token。";
+        if (ChkDeployTelemetry?.IsChecked == true)
+        {
+            int tp = ResolveUiTelemetryPort(bindPort);
+            TxtDeployPortHint.Text = $"将部署中转 {bindPort} (TCP/QUIC) + 自建 STUN ({p1}/{p2} UDP) + 仅写 HTTPS 日志汇聚 ({tp}/TCP，frps debug)，重部署保留原 Token。";
+        }
+        else
+        {
+            TxtDeployPortHint.Text = $"将自动部署中转 {bindPort} (TCP/QUIC) + 独享自建 STUN ({p1}/{p2} UDP)，重部署自动保留原 Token。";
+        }
     }
 
     private void OnDeployBindPortChanged(object sender, TextChangedEventArgs e)
     {
         if (int.TryParse(TxtDeployBindPort.Text, out int newBind) && newBind is >= 1024 and <= 65535)
         {
+            if (!_syncingDeployTelemetryUi && TxtDeployTelemetryPort is not null && ChkDeployTelemetry?.IsChecked != true)
+            {
+                TxtDeployTelemetryPort.Text = ComputeDefaultTelemetryPort(newBind).ToString();
+            }
             UpdateDeployPortHint(newBind);
         }
+    }
+
+    private void OnDeployTelemetryOptionChanged(object sender, RoutedEventArgs e)
+    {
+        if (PanelDeployTelemetryPort is null || ChkDeployTelemetry is null) return;
+        bool on = ChkDeployTelemetry.IsChecked == true;
+        PanelDeployTelemetryPort.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        int bindPort = int.TryParse(TxtDeployBindPort?.Text, out int bp) && bp is >= 1024 and <= 65535 ? bp : 7100;
+        if (on && TxtDeployTelemetryPort is not null && string.IsNullOrWhiteSpace(TxtDeployTelemetryPort.Text))
+        {
+            TxtDeployTelemetryPort.Text = ComputeDefaultTelemetryPort(bindPort).ToString();
+        }
+        UpdateDeployPortHint(bindPort);
+    }
+
+    private void OnDeployTelemetryPortChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingDeployTelemetryUi) return;
+        int bindPort = int.TryParse(TxtDeployBindPort?.Text, out int bp) && bp is >= 1024 and <= 65535 ? bp : 7100;
+        UpdateDeployPortHint(bindPort);
     }
 
     private void OnAuthTypeChanged(object sender, RoutedEventArgs e)
@@ -2616,6 +2819,8 @@ public partial class MainWindow : Window
     {
         int bindPort = int.TryParse(TxtDeployBindPort.Text, out int bp) && bp is >= 1024 and <= 65535 ? bp : 7100;
         var (stunPort, stunAltPort) = ComputeDefaultStunPorts(bindPort);
+        bool wantTelemetry = ChkDeployTelemetry?.IsChecked == true;
+        int telemetryPort = wantTelemetry ? ResolveUiTelemetryPort(bindPort) : 0;
 
         var ct = BeginDeployOpCts(TimeSpan.FromSeconds(90));
         SetDeployBusy(true);
@@ -2628,7 +2833,9 @@ public partial class MainWindow : Window
             {
                 ssh = BuildSshPayload(tofu),
                 bindPort,
-                deployStun = true
+                deployStun = true,
+                deployTelemetry = wantTelemetry,
+                telemetryPort
             }, ct);
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
             {
@@ -2636,7 +2843,7 @@ public partial class MainWindow : Window
                 if (insp is not null)
                 {
                     TxtInspectSummary.Visibility = Visibility.Visible;
-                    TxtInspectSummary.Text = FormatInspection(insp, bindPort, stunPort, stunAltPort);
+                    TxtInspectSummary.Text = FormatInspection(insp, bindPort, stunPort, stunAltPort, telemetryPort);
                     if (!string.IsNullOrWhiteSpace(insp.HostFingerprint))
                     {
                         _pinnedSshHost = TxtDeployHost.Text.Trim();
@@ -2704,11 +2911,24 @@ public partial class MainWindow : Window
             AppendLog("info", $"覆盖更新同一中转节点 ({targetHost}:{bindPort})，自动保留原有认证 Token 以免已接入主机掉线。");
         }
 
+        bool wantTelemetry = ChkDeployTelemetry?.IsChecked == true;
+        int telemetryPort = 0;
+        if (wantTelemetry)
+        {
+            if (!int.TryParse(TxtDeployTelemetryPort?.Text, out telemetryPort) || telemetryPort < 1024 || telemetryPort > 65535)
+            {
+                MessageBox.Show(this, "日志汇聚端口无效，请输入 1024–65535 范围内的空闲 TCP 端口（推荐 7103）。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
         var ct = BeginDeployOpCts(TimeSpan.FromSeconds(300));
         SetDeployBusy(true);
         PanelDeployFeedback.Visibility = Visibility.Visible;
         PrgDeploy.Value = 5;
-        TxtDeployStatus.Text = "正在巡检并同步部署中转与独享自建 STUN 服务...";
+        TxtDeployStatus.Text = wantTelemetry
+            ? "正在巡检并同步部署中转、自建 STUN 与仅写 HTTPS 日志汇聚服务..."
+            : "正在巡检并同步部署中转与独享自建 STUN 服务...";
         try
         {
             string targetFrpsVer = string.IsNullOrWhiteSpace(_currentFrpVersion) ? "0.72.0" : _currentFrpVersion;
@@ -2722,6 +2942,8 @@ public partial class MainWindow : Window
                 frpsDownloadUrl = downloadUrl,
                 frpsLocalFilePath = localFilePath,
                 deployStun = true,
+                deployTelemetry = wantTelemetry,
+                telemetryPort,
                 forceReplace = true
             }, ct);
 
@@ -2748,12 +2970,15 @@ public partial class MainWindow : Window
                     string stunLine = deployRes.StunDeployed
                         ? $"\n已部署独享自建 STUN：{deployRes.StunServer}（UDP {deployRes.StunPort} / {deployRes.StunAltPort}）"
                         : (!string.IsNullOrWhiteSpace(deployRes.StunMessage) ? $"\nSTUN 状态：{deployRes.StunMessage}" : "");
+                    string telemLine = !string.IsNullOrWhiteSpace(deployRes.TelemetryMessage)
+                        ? $"\n日志汇聚：{deployRes.TelemetryMessage}"
+                        : "";
                     string tlsLine = !string.IsNullOrWhiteSpace(deployRes.Relay.TlsCertFingerprint)
                         ? $"\n中转 TLS CA 指纹：{deployRes.Relay.TlsCertFingerprint}"
                         : "";
-                    TxtInspectSummary.Text = FormatInspection(deployRes.Inspection, bindPort, deployRes.StunPort, deployRes.StunAltPort)
+                    TxtInspectSummary.Text = FormatInspection(deployRes.Inspection, bindPort, deployRes.StunPort, deployRes.StunAltPort, deployRes.TelemetryPort)
                         + "\n--- 外网探测 ---\n" + FormatProbe(deployRes.Probe, bindPort)
-                        + $"\n二进制来源：{deployRes.BinarySource}{tlsLine}{stunLine}";
+                        + $"\n二进制来源：{deployRes.BinarySource}{tlsLine}{stunLine}{telemLine}";
 
                     bool allOk = (deployRes.Probe.TcpOk || deployRes.Probe.QuicOk) && (!deployRes.StunDeployed || deployRes.Probe.StunOk);
                     MessageBox.Show(this, deployRes.Message, "第 1 步完成", MessageBoxButton.OK,
@@ -2875,9 +3100,10 @@ public partial class MainWindow : Window
             string.Equals(_activeRelayInfo.ServerAddr, targetHost, StringComparison.OrdinalIgnoreCase);
         int stunPort = matchesActive && _activeRelayInfo!.StunPort > 0 ? _activeRelayInfo.StunPort : defaultStunPort;
         int stunAltPort = matchesActive && _activeRelayInfo!.StunAltPort > 0 ? _activeRelayInfo.StunAltPort : defaultStunAltPort;
+        int telemetryPort = matchesActive && _activeRelayInfo!.TelemetryPort > 0 ? _activeRelayInfo.TelemetryPort : ResolveUiTelemetryPort(bindPort);
 
         if (MessageBox.Show(this,
-                $"确认清理 {targetHost} 上的 frps-rdp 与独享 frdp-stun 隔离服务及对应防火墙规则？\n\n仅清理 FRDP 专属资源，不会影响服务器其他现网业务。",
+                $"确认清理 {targetHost} 上的 frps-rdp、独享 frdp-stun 与日志汇聚隔离服务及对应防火墙规则？\n\n仅清理 FRDP 专属资源，不会影响服务器其他现网业务。",
                 "确认卸载", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
@@ -2893,7 +3119,8 @@ public partial class MainWindow : Window
                 ssh = BuildSshPayload(tofu),
                 bindPort,
                 stunPort,
-                stunAltPort
+                stunAltPort,
+                telemetryPort
             }, ct);
             if (res.ExitCode == 0)
             {
@@ -3072,6 +3299,7 @@ public partial class MainWindow : Window
             if (string.IsNullOrWhiteSpace(TxtHostRdpUser.Text)) TxtHostRdpUser.Text = st.CurrentUser;
         }
 
+        _localTunProxyDetected = st.TunProxyDetected;
         if (st.TunProxyDetected)
         {
             BannerTunWarning.Visibility = Visibility.Visible;
@@ -3102,6 +3330,8 @@ public partial class MainWindow : Window
                 StunServer = recStun,
                 SelfHostedStun = recSelfHosted,
                 StunPort = recStunPort,
+                TelemetryEnabled = _localHostInfo.TelemetryEnabled,
+                TelemetryPort = _localHostInfo.TelemetryPort,
                 StcpBandwidthLimit = _localHostInfo.StcpBandwidthLimit
             };
             _store.UpsertRelay(_data, recovered);
@@ -3350,6 +3580,8 @@ public partial class MainWindow : Window
                 enableAvc444 = ChkEnableAvc444.IsChecked == true,
                 installService = ChkInstallSvc.IsChecked == true,
                 legalNoticeEnabled = ChkLegalNoticeOnRemote.IsChecked == true,
+                telemetryEnabled = _data.Preferences?.TelemetryUploadEnabled == true,
+                telemetryPort = ResolveTelemetryPortForLocalHost(),
                 engineExePath = _engine.EnginePath
             }, ev => RunOnUi(() =>
             {
@@ -3476,6 +3708,10 @@ public partial class MainWindow : Window
             ChkMinimizeToTray.IsChecked = _data.Preferences.MinimizeToTrayOnClose;
             ChkNotifyRemoteOnUnlock.IsChecked = _data.Preferences.NotifyRemoteControlOnUnlock;
             ChkAutoDisconnectOnMstscExit.IsChecked = _data.Preferences.AutoDisconnectOnMstscExit;
+            if (ChkTelemetryUpload is not null)
+            {
+                ChkTelemetryUpload.IsChecked = _data.Preferences.TelemetryUploadEnabled;
+            }
             ChkRedirectClipboard.IsChecked = _data.Preferences.RedirectClipboard;
             ChkRedirectPrinters.IsChecked = _data.Preferences.RedirectPrinters;
 
@@ -3541,6 +3777,10 @@ public partial class MainWindow : Window
         _data.Preferences.MinimizeToTrayOnClose = ChkMinimizeToTray.IsChecked == true;
         _data.Preferences.NotifyRemoteControlOnUnlock = ChkNotifyRemoteOnUnlock.IsChecked == true;
         _data.Preferences.AutoDisconnectOnMstscExit = ChkAutoDisconnectOnMstscExit.IsChecked == true;
+        if (ChkTelemetryUpload is not null)
+        {
+            _data.Preferences.TelemetryUploadEnabled = ChkTelemetryUpload.IsChecked == true;
+        }
         _data.Preferences.RedirectClipboard = ChkRedirectClipboard.IsChecked == true;
         _data.Preferences.RedirectPrinters = ChkRedirectPrinters.IsChecked == true;
         _store.Save(_data);
@@ -3552,7 +3792,12 @@ public partial class MainWindow : Window
 
         TxtSettingsFeedback.Visibility = Visibility.Visible;
         TxtSettingsFeedback.Foreground = (Brush)FindResource("SuccessText");
-        if (ReferenceEquals(sender, ChkNotifyRemoteOnUnlock))
+        if (ReferenceEquals(sender, ChkTelemetryUpload))
+        {
+            _ = ApplyUnifiedTelemetrySettingAsync(_data.Preferences.TelemetryUploadEnabled, promptElevationIfNeeded: true, showFeedbackBanner: true);
+            return;
+        }
+        else if (ReferenceEquals(sender, ChkNotifyRemoteOnUnlock))
         {
             TxtSettingsFeedback.Text = _data.Preferences.NotifyRemoteControlOnUnlock
                 ? "已启用：本地解锁或接管桌面时，将通过系统通知提醒离席期间的被控记录。"
@@ -3578,6 +3823,188 @@ public partial class MainWindow : Window
             TxtSettingsFeedback.Text = _data.Preferences.MinimizeToTrayOnClose
                 ? "已启用：点击关闭按钮时最小化到系统托盘。"
                 : "已调整：点击关闭按钮时直接退出客户端。";
+        }
+    }
+
+    private async Task ApplyUnifiedTelemetrySettingAsync(bool enabled, bool promptElevationIfNeeded, bool showFeedbackBanner)
+    {
+        _data.Preferences ??= new AppPreferences();
+        _data.Preferences.TelemetryUploadEnabled = enabled;
+        _store.Save(_data);
+
+        if (ChkTelemetryUpload is not null && ChkTelemetryUpload.IsChecked != enabled)
+        {
+            _loadingSettings = true;
+            try
+            {
+                ChkTelemetryUpload.IsChecked = enabled;
+            }
+            finally
+            {
+                _loadingSettings = false;
+            }
+        }
+
+        bool hasLocalHost = _hostServiceInstalled || _localHostInfo is not null;
+        if (!hasLocalHost)
+        {
+            string msg = enabled
+                ? "已开启排障模式：本机作为主控端时将自动向中转服务端汇聚脱敏诊断日志（若后续开启被控服务也将自动沿用此开关）。"
+                : "已关闭排障模式：不再向中转服务端上报，本地仍保留脱敏环形诊断日志。";
+            AppendLog("info", msg);
+            if (showFeedbackBanner && TxtSettingsFeedback is not null)
+            {
+                TxtSettingsFeedback.Visibility = Visibility.Visible;
+                TxtSettingsFeedback.Foreground = (Brush)FindResource("SuccessText");
+                TxtSettingsFeedback.Text = msg;
+            }
+            return;
+        }
+
+        if (!EngineClient.IsCurrentProcessAdmin())
+        {
+            string partialMsg = enabled
+                ? "已为主控端开启排障模式；同步至本机后台被控服务（FRDPHostService）需要管理员权限。"
+                : "已为主控端关闭排障模式；同步关闭本机后台被控服务上报需要管理员权限。";
+            AppendLog("warn", partialMsg);
+            if (showFeedbackBanner && TxtSettingsFeedback is not null)
+            {
+                TxtSettingsFeedback.Visibility = Visibility.Visible;
+                TxtSettingsFeedback.Foreground = (Brush)FindResource("WarningText");
+                TxtSettingsFeedback.Text = partialMsg;
+            }
+            if (promptElevationIfNeeded &&
+                MessageBox.Show(
+                    this,
+                    $"{partialMsg}\n\n是否立即以管理员身份重启并自动热同步给 FRDPHostService（不会中断当前隧道）？",
+                    "同步被控服务排障开关",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question) == MessageBoxResult.Yes)
+            {
+                string flag = enabled ? "--sync-host-telemetry=on" : "--sync-host-telemetry=off";
+                if (EngineClient.RestartElevated(flag))
+                {
+                    PrepareForceExit();
+                    Close();
+                }
+            }
+            return;
+        }
+
+        int port = ResolveTelemetryPortForLocalHost();
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var res = await _engine.RunCommandAsync("host-telemetry", new
+            {
+                enabled,
+                telemetryPort = port
+            }, ct: cts.Token);
+
+            if (res.ExitCode == 0)
+            {
+                if (_localHostInfo is not null)
+                {
+                    _localHostInfo.TelemetryEnabled = enabled;
+                    if (port > 0) _localHostInfo.TelemetryPort = port;
+                }
+                string okMsg = enabled
+                    ? $"已开启统一排障模式（主控端 + 被控后台服务均已热同步生效，汇聚端口 TCP {port}，不断开当前隧道）。"
+                    : "已关闭统一排障模式（主控端 + 被控后台服务均已停止服务端上报，本地环形日志仍保留）。";
+                AppendLog("info", okMsg);
+                if (showFeedbackBanner && TxtSettingsFeedback is not null)
+                {
+                    TxtSettingsFeedback.Visibility = Visibility.Visible;
+                    TxtSettingsFeedback.Foreground = (Brush)FindResource("SuccessText");
+                    TxtSettingsFeedback.Text = okMsg;
+                }
+            }
+            else
+            {
+                string errMsg = res.ErrorEvent?.Message ?? "同步被控服务排障开关失败";
+                AppendLog("warn", $"主控端排障模式已更新，但同步被控服务失败：{errMsg}");
+                if (showFeedbackBanner && TxtSettingsFeedback is not null)
+                {
+                    TxtSettingsFeedback.Visibility = Visibility.Visible;
+                    TxtSettingsFeedback.Foreground = (Brush)FindResource("WarningText");
+                    TxtSettingsFeedback.Text = $"主控端已更新，被控服务同步失败：{errMsg}";
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog("warn", $"同步被控服务排障开关异常：{ex.Message}");
+        }
+    }
+
+    private async Task CheckAndShowTelemetryPromptIfNeededAsync()
+    {
+        if (_telemetryPromptOpen || _upgradeExecuting) return;
+        _data.Preferences ??= new AppPreferences();
+
+        string currentVer = string.IsNullOrWhiteSpace(_currentEngineVersion)
+            ? GetAssemblyVersionString()
+            : _currentEngineVersion.Trim();
+        string prevPromptVer = (_data.Preferences.LastTelemetryPromptVersion ?? string.Empty).Trim();
+        if (string.Equals(prevPromptVer, currentVer, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        // Do not interrupt silent boot-to-tray startups; defer until the user first opens the main window.
+        if (!IsLoaded || !IsVisible || WindowState == WindowState.Minimized)
+        {
+            _telemetryPromptDeferred = true;
+            return;
+        }
+
+        _telemetryPromptOpen = true;
+        bool isUpgrade = !string.IsNullOrWhiteSpace(prevPromptVer);
+        bool currentlyEnabled = _data.Preferences.TelemetryUploadEnabled;
+        bool hasHostService = _hostServiceInstalled || _localHostInfo is not null;
+        bool chosen = currentlyEnabled;
+        bool confirmed = false;
+        try
+        {
+            var dlg = new TelemetryPromptDialog(currentVer, isUpgrade, currentlyEnabled, hasHostService)
+            {
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner
+            };
+            confirmed = dlg.ShowDialog() == true;
+            if (confirmed)
+            {
+                chosen = dlg.EnableTelemetry;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog("warn", $"弹出排障模式选择窗口失败：{ex.Message}");
+            return;
+        }
+        finally
+        {
+            _telemetryPromptOpen = false;
+        }
+
+        // Record this version as prompted regardless of choice so the prompt appears only once per version.
+        _data.Preferences.LastTelemetryPromptVersion = currentVer;
+        if (confirmed)
+        {
+            _data.Preferences.TelemetryUploadEnabled = chosen;
+        }
+        _store.Save(_data);
+
+        bool needHostSync = confirmed && (chosen != currentlyEnabled || (hasHostService && _localHostInfo is not null && _localHostInfo.TelemetryEnabled != chosen));
+        if (needHostSync)
+        {
+            await ApplyUnifiedTelemetrySettingAsync(chosen, promptElevationIfNeeded: true, showFeedbackBanner: false);
+        }
+        else if (confirmed)
+        {
+            AppendLog("info", chosen
+                ? $"已确认保持开启排障模式（v{currentVer}，主控端与被控端统一生效）。"
+                : $"已确认暂不开启服务端日志汇聚（v{currentVer}，本地环形诊断日志仍保留）。");
         }
     }
 
@@ -4254,12 +4681,35 @@ public partial class MainWindow : Window
 
     private void OnClearLogsClick(object sender, RoutedEventArgs e) => TxtLogs.Clear();
 
-    private static string FormatInspection(ServerInspection insp, int port, int stunPort = 0, int stunAltPort = 0)
+    private void OnOpenDiagnosticsLogsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string logDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "FRDP",
+                "logs");
+            Directory.CreateDirectory(logDir);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"\"{logDir}\"",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "打开诊断日志目录失败：" + ex.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private static string FormatInspection(ServerInspection insp, int port, int stunPort = 0, int stunAltPort = 0, int telemetryPort = 0)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"系统：{insp.OsPrettyName} ({insp.Arch}) | 可用内存 {insp.MemAvailableMb}/{insp.MemTotalMb} MB | 剩余磁盘 {insp.DiskAvailableGb}");
         sb.AppendLine($"内核：{insp.CongestionControl} + {insp.DefaultQdisc} | 防火墙：{insp.FirewallType}");
-        sb.AppendLine($"现有系统 frps：{(!string.IsNullOrWhiteSpace(insp.ExistingFrpsPath) ? $"{insp.ExistingFrpsPath} (v{insp.ExistingFrpsVersion})" : "未检测到")}");
+        string frpsLogLv = string.IsNullOrWhiteSpace(insp.FrpsRdpLogLevel) ? "-" : insp.FrpsRdpLogLevel;
+        sb.AppendLine($"现有系统 frps：{(!string.IsNullOrWhiteSpace(insp.ExistingFrpsPath) ? $"{insp.ExistingFrpsPath} (v{insp.ExistingFrpsVersion})" : "未检测到")} | frps-rdp 日志级别：{frpsLogLv}");
         string pyInfo = !string.IsNullOrWhiteSpace(insp.Python3Path)
             ? $"{insp.Python3Path} ({insp.Python3Version})"
             : "未检测到（将回退外部 STUN）";
@@ -4276,11 +4726,29 @@ public partial class MainWindow : Window
         {
             stunSvc = "未部署";
         }
+        string telemSvc;
+        if (insp.FrdpTelemetryActive)
+        {
+            telemSvc = $"运行中（PID {insp.FrdpTelemetryPid}，TCP {insp.FrdpTelemetryPort}）";
+        }
+        else if (insp.FrdpTelemetryInstalled)
+        {
+            telemSvc = $"已安装未运行（TCP {insp.FrdpTelemetryPort}）";
+        }
+        else
+        {
+            telemSvc = "未开启";
+        }
         sb.AppendLine($"Python3：{pyInfo} | STUN 服务：{stunSvc}");
+        sb.AppendLine($"服务端日志汇聚 (frdp-telemetry)：{telemSvc}");
         sb.AppendLine($"控制端口 {port} 冲突：{(insp.PortConflicts.Count > 0 ? string.Join("; ", insp.PortConflicts) : "无冲突")}");
         if (stunPort > 0 && stunAltPort > 0)
         {
             sb.AppendLine($"STUN 端口 {stunPort}/{stunAltPort} (UDP) 冲突：{(insp.StunPortConflicts.Count > 0 ? string.Join("; ", insp.StunPortConflicts) : "无冲突")}");
+        }
+        if (telemetryPort > 0)
+        {
+            sb.AppendLine($"日志汇聚端口 {telemetryPort} (TCP) 冲突：{(insp.TelemetryPortConflicts.Count > 0 ? string.Join("; ", insp.TelemetryPortConflicts) : "无冲突")}");
         }
         return sb.ToString();
     }

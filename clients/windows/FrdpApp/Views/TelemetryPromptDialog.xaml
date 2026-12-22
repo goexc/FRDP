@@ -1,0 +1,62 @@
+<Window x:Class="FrdpApp.Views.TelemetryPromptDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource AppWindowStyle}"
+        Title="FRDP 排障模式选择" Width="580" SizeToContent="Height" MinHeight="290" MaxHeight="520"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
+    <Grid Margin="22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Border Grid.Column="0" Width="36" Height="36" CornerRadius="18"
+                    Background="{StaticResource BrandSoftBg}" BorderBrush="#BFDBFE" BorderThickness="1"
+                    VerticalAlignment="Top">
+                <TextBlock Text="&#xE9D9;" FontFamily="Segoe MDL2 Assets" FontSize="17"
+                           Foreground="{StaticResource BrandPrimary}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                <TextBlock x:Name="TxtTitle" Style="{StaticResource CardTitle}" TextWrapping="Wrap"/>
+                <TextBlock x:Name="TxtSubtitle" Style="{StaticResource PageSubtitle}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Grid>
+
+        <Border Grid.Row="1" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="8" Padding="15,13" Margin="0,0,0,16">
+            <StackPanel>
+                <TextBlock FontSize="12.5" Foreground="{StaticResource TextPrimary}" LineHeight="20" TextWrapping="Wrap" Margin="0,0,0,8"
+                           Text="开启「排障模式」后，本机无论是作为主控端还是被控端，都会自动将 QUIC/TCP 切换、STUN 探测与 P2P/STCP 回退等结构化诊断事件，通过加密通道汇聚到您的公网中转服务器（需中转端已开启汇聚口，默认端口为中转端口 + 3）。"/>
+                <Border Background="{StaticResource BrandSoftBg}" BorderBrush="#BFDBFE" BorderThickness="1"
+                        CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                    <TextBlock FontSize="11.5" Foreground="#1E3A8A" LineHeight="18" TextWrapping="Wrap"
+                               Text="安全承诺：所有事件均经过严格脱敏，绝不上传任何密码、Token、SecretKey 或远程桌面画面；排查完成后可随时在「设置」中一键关闭。"/>
+                </Border>
+                <TextBlock x:Name="TxtStatusNote" FontSize="11.5" Foreground="{StaticResource TextSecondary}" LineHeight="18" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
+
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="可随时在「设置」页修改此选项" FontSize="11.5"
+                       Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                <Button x:Name="BtnDisable" Content="暂不开启（仅本地记录）" Style="{StaticResource SecondaryButton}"
+                        MinWidth="136" Margin="0,0,10,0" Click="OnDisableClick"/>
+                <Button x:Name="BtnEnable" Content="开启排障模式" Style="{StaticResource PrimaryButton}"
+                        MinWidth="126" Click="OnEnableClick"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

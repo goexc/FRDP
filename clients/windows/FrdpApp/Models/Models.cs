@@ -44,6 +44,15 @@ public sealed class RelayServerInfo
     [JsonPropertyName("stunAltPort")]
     public int StunAltPort { get; set; }
 
+    [JsonPropertyName("telemetryEnabled")]
+    public bool TelemetryEnabled { get; set; }
+
+    [JsonPropertyName("telemetryPort")]
+    public int TelemetryPort { get; set; }
+
+    [JsonPropertyName("frpsLogLevel")]
+    public string FrpsLogLevel { get; set; } = string.Empty;
+
     [JsonPropertyName("hostFingerprint")]
     public string HostFingerprint { get; set; } = string.Empty;
 
@@ -131,6 +140,12 @@ public sealed class HostConnectionInfo
     [JsonPropertyName("stcpBandwidthLimit")]
     public string StcpBandwidthLimit { get; set; } = string.Empty;
 
+    [JsonPropertyName("telemetryEnabled")]
+    public bool TelemetryEnabled { get; set; }
+
+    [JsonPropertyName("telemetryPort")]
+    public int TelemetryPort { get; set; }
+
     [JsonIgnore]
     public string DisplaySubtitle => $"{RelayAddr}:{RelayPort} · {XtcpProxyName}";
 
@@ -190,6 +205,12 @@ public sealed class AppPreferences
 
     [JsonPropertyName("lastSeenRemoteRecordId")]
     public string LastSeenRemoteRecordId { get; set; } = string.Empty;
+
+    [JsonPropertyName("telemetryUploadEnabled")]
+    public bool TelemetryUploadEnabled { get; set; }
+
+    [JsonPropertyName("lastTelemetryPromptVersion")]
+    public string LastTelemetryPromptVersion { get; set; } = string.Empty;
 }
 
 public sealed class AppStoreData
@@ -317,6 +338,9 @@ public sealed class ServerInspection
     [JsonPropertyName("frpsRdpVersion")]
     public string FrpsRdpVersion { get; set; } = string.Empty;
 
+    [JsonPropertyName("frpsRdpLogLevel")]
+    public string FrpsRdpLogLevel { get; set; } = string.Empty;
+
     [JsonPropertyName("existingFrpsPath")]
     public string ExistingFrpsPath { get; set; } = string.Empty;
 
@@ -344,6 +368,18 @@ public sealed class ServerInspection
     [JsonPropertyName("frdpStunAltPort")]
     public int FrdpStunAltPort { get; set; }
 
+    [JsonPropertyName("frdpTelemetryInstalled")]
+    public bool FrdpTelemetryInstalled { get; set; }
+
+    [JsonPropertyName("frdpTelemetryActive")]
+    public bool FrdpTelemetryActive { get; set; }
+
+    [JsonPropertyName("frdpTelemetryPid")]
+    public int FrdpTelemetryPid { get; set; }
+
+    [JsonPropertyName("frdpTelemetryPort")]
+    public int FrdpTelemetryPort { get; set; }
+
     [JsonPropertyName("listeningPorts")]
     public List<int> ListeningPorts { get; set; } = [];
 
@@ -355,6 +391,9 @@ public sealed class ServerInspection
 
     [JsonPropertyName("stunPortConflicts")]
     public List<string> StunPortConflicts { get; set; } = [];
+
+    [JsonPropertyName("telemetryPortConflicts")]
+    public List<string> TelemetryPortConflicts { get; set; } = [];
 }
 
 public sealed class ProbeResult
@@ -445,6 +484,15 @@ public sealed class DeployResult
 
     [JsonPropertyName("stunMessage")]
     public string StunMessage { get; set; } = string.Empty;
+
+    [JsonPropertyName("telemetryDeployed")]
+    public bool TelemetryDeployed { get; set; }
+
+    [JsonPropertyName("telemetryPort")]
+    public int TelemetryPort { get; set; }
+
+    [JsonPropertyName("telemetryMessage")]
+    public string TelemetryMessage { get; set; } = string.Empty;
 
     [JsonPropertyName("message")]
     public string Message { get; set; } = string.Empty;

@@ -319,6 +319,26 @@ public sealed class EngineClient : IDisposable
         });
     }
 
+    public void SendVisitorTelemetryEvent(object telemetryEvent)
+    {
+        lock (_visitorLock)
+        {
+            if (_activeVisitor is null || _activeVisitor.HasExited || _visitorStdin is null)
+            {
+                return;
+            }
+            try
+            {
+                string jsonLine = JsonSerializer.Serialize(telemetryEvent, JsonOptions)
+                    .Replace("\r", string.Empty)
+                    .Replace("\n", string.Empty);
+                _visitorStdin.WriteLine("event " + jsonLine);
+                _visitorStdin.Flush();
+            }
+            catch { }
+        }
+    }
+
     public void StopVisitor(bool waitSynchronously = false)
     {
         Process? proc;

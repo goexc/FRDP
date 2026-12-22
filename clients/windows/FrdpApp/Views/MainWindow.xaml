@@ -696,6 +696,32 @@
                                             </Grid>
                                         </StackPanel>
 
+                                        <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
+                                                BorderThickness="1" CornerRadius="8" Padding="11,9" Margin="0,0,0,12">
+                                            <StackPanel>
+                                                <CheckBox x:Name="ChkDeployTelemetry"
+                                                          Content="开启全链路协议观测与服务端日志汇聚（排障模式，默认关闭）"
+                                                          FontWeight="Medium"
+                                                          Checked="OnDeployTelemetryOptionChanged" Unchecked="OnDeployTelemetryOptionChanged"/>
+                                                <StackPanel x:Name="PanelDeployTelemetryPort" Visibility="Collapsed" Margin="22,8,0,0">
+                                                    <Grid Margin="0,0,0,4">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="150"/>
+                                                            <ColumnDefinition Width="12"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <StackPanel Grid.Column="0">
+                                                            <TextBlock Text="日志汇聚端口 (TCP)" Style="{StaticResource FieldLabel}"/>
+                                                            <TextBox x:Name="TxtDeployTelemetryPort" Text="7103" TextChanged="OnDeployTelemetryPortChanged"/>
+                                                        </StackPanel>
+                                                        <TextBlock Grid.Column="2" FontSize="11.5" Foreground="{StaticResource TextSecondary}"
+                                                                   VerticalAlignment="Bottom" Margin="0,0,0,4" TextWrapping="Wrap"
+                                                                   Text="部署仅写不读 HTTPS 接收器（复用 TLS 证书与 Token）并将 frps 切为 debug 级；关闭后重部署即停用并回收端口。"/>
+                                                    </Grid>
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+
                                         <StackPanel Orientation="Horizontal">
                                             <Button x:Name="BtnInspectServer" Content="只读巡检" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnInspectServerClick"/>
                                             <Button x:Name="BtnUndeployRelay" Content="卸载远端服务" Style="{StaticResource DangerSoftButton}" Click="OnUndeployRelayClick"/>
@@ -1199,7 +1225,12 @@
 
                             <CheckBox x:Name="ChkAutoDisconnectOnMstscExit"
                                       Content="关闭远程桌面窗口 (mstsc) 后自动断开隧道（15 秒宽限期，防止后台长期挂起）"
-                                      IsChecked="True" Margin="0,0,0,12"
+                                      IsChecked="True" Margin="0,0,0,8"
+                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
+
+                            <CheckBox x:Name="ChkTelemetryUpload"
+                                      Content="排障模式：本机作为主控端和被控端时，均自动向中转服务端汇聚脱敏诊断日志（零密钥，需中转已开启汇聚口）"
+                                      IsChecked="False" Margin="0,0,0,12"
                                       Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
 
                             <TextBlock Text="远程桌面本地资源共享（默认关闭智能卡 / Windows Hello / WebAuthn）" Style="{StaticResource FieldLabel}"/>
@@ -1254,6 +1285,7 @@
                         <TextBlock Text="所有密码、Token 与访问密钥均已自动脱敏。" Style="{StaticResource PageSubtitle}" TextWrapping="Wrap"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Button Content="打开诊断目录" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnOpenDiagnosticsLogsClick"/>
                         <Button Content="复制日志" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnCopyLogsClick"/>
                         <Button Content="清空" Style="{StaticResource SecondaryButton}" Click="OnClearLogsClick"/>
                     </StackPanel>
