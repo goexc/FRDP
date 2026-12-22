@@ -425,8 +425,48 @@ WantedBy=multi-user.target
 `, RemoteSystemUser, RemoteSystemUser, py, RemoteStunScript, ip.To4().String(), stunPort, stunAltPort, RemoteFrpsDir), nil
 }
 
+func doProbeStunBinding(conn *net.UDPConn, client *stun.Client, target *net.UDPAddr, timeout time.Duration, maxAttempts int) (stun.BindingResponse, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	tx, err := stun.NewBindingTransaction(target)
+	if err != nil {
+		return stun.BindingResponse{}, err
+	}
+	overallDeadline := time.Now().Add(timeout)
+	perAttempt := timeout / time.Duration(maxAttempts)
+	if perAttempt < 500*time.Millisecond {
+		perAttempt = 500 * time.Millisecond
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		remaining := time.Until(overallDeadline)
+		if remaining <= 0 {
+			break
+		}
+		stepTimeout := perAttempt
+		if attempt == maxAttempts-1 || stepTimeout > remaining {
+			stepTimeout = remaining
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(stepTimeout)); err != nil {
+			return stun.BindingResponse{}, err
+		}
+		resp, err := client.Do(tx)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			return stun.BindingResponse{}, err
+		}
+	}
+	return stun.BindingResponse{}, lastErr
+}
+
 // ProbeStun executes a genuine two-step STUN discovery using the exact golib/net/stun codec
-// that embedded FRP v0.72.0 uses (primary -> OTHER-ADDRESS over the same UDP socket).
+// that embedded FRP v0.72.0 uses (primary -> OTHER-ADDRESS over the same UDP socket),
+// with 2-attempt UDP retransmission per step to avoid false failures on single-packet loss.
 func ProbeStun(stunServer string, timeout time.Duration) (ok bool, latencyMs int64, mappedAddr, otherAddr, errMsg string) {
 	target := strings.TrimSpace(stunServer)
 	if target == "" {
@@ -453,14 +493,7 @@ func ProbeStun(stunServer string, timeout time.Duration) (ok bool, latencyMs int
 	}
 
 	start := time.Now()
-	tx1, err := stun.NewBindingTransaction(primaryAddr)
-	if err != nil {
-		return false, 0, "", "", fmt.Sprintf("构造 STUN 请求失败: %v", err)
-	}
-	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return false, 0, "", "", err.Error()
-	}
-	resp1, err := client.Do(tx1)
+	resp1, err := doProbeStunBinding(conn, client, primaryAddr, timeout, 2)
 	if err != nil {
 		elapsed := time.Since(start).Milliseconds()
 		var netErr net.Error
@@ -478,14 +511,7 @@ func ProbeStun(stunServer string, timeout time.Duration) (ok bool, latencyMs int
 	}
 	otherAddr = resp1.OtherAddr.String()
 
-	tx2, err := stun.NewBindingTransaction(resp1.OtherAddr)
-	if err != nil {
-		return false, time.Since(start).Milliseconds(), mappedAddr, otherAddr, fmt.Sprintf("构造副端口 STUN 请求失败: %v", err)
-	}
-	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return false, time.Since(start).Milliseconds(), mappedAddr, otherAddr, err.Error()
-	}
-	resp2, err := client.Do(tx2)
+	resp2, err := doProbeStunBinding(conn, client, resp1.OtherAddr, timeout, 2)
 	elapsed := time.Since(start).Milliseconds()
 	if err != nil {
 		var netErr net.Error
