@@ -166,8 +166,17 @@ public static class RdpLauncher
     {
         if (string.IsNullOrWhiteSpace(endpoint)) return string.Empty;
         string trimmed = endpoint.Trim();
+        if (trimmed.StartsWith('['))
+        {
+            int closeBracket = trimmed.IndexOf(']');
+            if (closeBracket > 1)
+            {
+                return trimmed[1..closeBracket];
+            }
+            return trimmed;
+        }
         int lastColon = trimmed.LastIndexOf(':');
-        if (lastColon > 0 && !trimmed.StartsWith('['))
+        if (lastColon > 0 && trimmed.IndexOf(':') == lastColon)
         {
             return trimmed[..lastColon];
         }

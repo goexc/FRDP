@@ -1,6 +1,9 @@
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+using System.Windows.Threading;
 using FrdpApp.Views;
+using MessageBox = System.Windows.MessageBox;
 
 namespace FrdpApp;
 
@@ -56,8 +59,8 @@ public partial class App : System.Windows.Application
         {
             try
             {
-                // During elevated restart or post-upgrade relaunch, give the exiting old process a brief moment to release the mutex.
-                createdNew = _instanceMutex.WaitOne(TimeSpan.FromSeconds(5));
+                // During elevated restart or post-upgrade relaunch, give the exiting old process enough time to release the mutex.
+                createdNew = _instanceMutex.WaitOne(TimeSpan.FromSeconds(12));
             }
             catch (AbandonedMutexException)
             {
@@ -99,6 +102,8 @@ public partial class App : System.Windows.Application
             }
         }, token);
 
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+
         SessionEnding += (_, _) =>
         {
             if (MainWindow is MainWindow mw)
@@ -108,6 +113,26 @@ public partial class App : System.Windows.Application
         };
 
         base.OnStartup(e);
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        // Guard against transient Win32 clipboard/COM contention (e.g. rdpclip.exe lock) crashing the resident tray app.
+        if (e.Exception is COMException)
+        {
+            e.Handled = true;
+            return;
+        }
+        try
+        {
+            MessageBox.Show(
+                $"FRDP 遇到未预期界面异常：{e.Exception.Message}\n\n建议重启 FRDP；若持续复现请查看运行日志。",
+                "FRDP 异常提醒",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            e.Handled = true;
+        }
+        catch { }
     }
 
     protected override void OnExit(ExitEventArgs e)

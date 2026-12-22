@@ -23,6 +23,15 @@ public sealed class RelayServerInfo
     [JsonPropertyName("protocol")]
     public string Protocol { get; set; } = "quic";
 
+    [JsonPropertyName("wireProtocol")]
+    public string WireProtocol { get; set; } = "v2";
+
+    [JsonPropertyName("tlsCaCertPem")]
+    public string TlsCaCertPem { get; set; } = string.Empty;
+
+    [JsonPropertyName("tlsCertFingerprint")]
+    public string TlsCertFingerprint { get; set; } = string.Empty;
+
     [JsonPropertyName("stunServer")]
     public string StunServer { get; set; } = "stun.miwifi.com:3478";
 
@@ -86,6 +95,12 @@ public sealed class HostConnectionInfo
     [JsonPropertyName("protocol")]
     public string Protocol { get; set; } = "quic";
 
+    [JsonPropertyName("wireProtocol")]
+    public string WireProtocol { get; set; } = "v2";
+
+    [JsonPropertyName("tlsCaCertPem")]
+    public string TlsCaCertPem { get; set; } = string.Empty;
+
     [JsonPropertyName("stunServer")]
     public string StunServer { get; set; } = "stun.miwifi.com:3478";
 
@@ -137,7 +152,10 @@ public sealed class HostConnectionInfo
             if (!string.IsNullOrWhiteSpace(Name))
                 lines.Add(Name);
             if (!string.IsNullOrWhiteSpace(RelayAddr))
-                lines.Add($"中转：{RelayAddr}:{RelayPort} ({DisplayProtocol})");
+            {
+                string sec = !string.IsNullOrWhiteSpace(TlsCaCertPem) ? " · Wire v2 · TLS CA 强校验" : " · ⚠ 缺少 TLS CA";
+                lines.Add($"中转：{RelayAddr}:{RelayPort} ({DisplayProtocol}{sec})");
+            }
             if (!string.IsNullOrWhiteSpace(DisplayProxy))
                 lines.Add($"代理：{DisplayProxy}");
             if (!string.IsNullOrWhiteSpace(RdpUsername))
@@ -217,6 +235,15 @@ public sealed class EngineEvent
 
     [JsonPropertyName("natType")]
     public string NatType { get; set; } = string.Empty;
+
+    [JsonPropertyName("protocol")]
+    public string Protocol { get; set; } = string.Empty;
+
+    [JsonPropertyName("wireProtocol")]
+    public string WireProtocol { get; set; } = string.Empty;
+
+    [JsonPropertyName("tlsVerified")]
+    public bool TlsVerified { get; set; }
 
     [JsonPropertyName("message")]
     public string Message { get; set; } = string.Empty;
@@ -350,6 +377,12 @@ public sealed class ProbeResult
     [JsonPropertyName("quicError")]
     public string QuicError { get; set; } = string.Empty;
 
+    [JsonPropertyName("wireProtocol")]
+    public string WireProtocol { get; set; } = string.Empty;
+
+    [JsonPropertyName("tlsVerified")]
+    public bool TlsVerified { get; set; }
+
     [JsonPropertyName("stunTested")]
     public bool StunTested { get; set; }
 
@@ -412,6 +445,15 @@ public sealed class DeployResult
 
     [JsonPropertyName("stunMessage")]
     public string StunMessage { get; set; } = string.Empty;
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = string.Empty;
+}
+
+public sealed class UndeployResult
+{
+    [JsonPropertyName("cleaned")]
+    public bool Cleaned { get; set; }
 
     [JsonPropertyName("message")]
     public string Message { get; set; } = string.Empty;
@@ -550,6 +592,27 @@ public sealed class RemoteActivitySnapshot
 
     [JsonPropertyName("serviceRunning")]
     public bool ServiceRunning { get; set; }
+
+    [JsonPropertyName("tunnelOnline")]
+    public bool TunnelOnline { get; set; }
+
+    [JsonPropertyName("tunnelState")]
+    public string TunnelState { get; set; } = string.Empty;
+
+    [JsonPropertyName("tunnelProtocol")]
+    public string TunnelProtocol { get; set; } = string.Empty;
+
+    [JsonPropertyName("tunnelWireProtocol")]
+    public string TunnelWireProtocol { get; set; } = string.Empty;
+
+    [JsonPropertyName("tunnelTlsVerified")]
+    public bool TunnelTlsVerified { get; set; }
+
+    [JsonPropertyName("tunnelLastError")]
+    public string TunnelLastError { get; set; } = string.Empty;
+
+    [JsonPropertyName("tunnelConnectedAt")]
+    public string TunnelConnectedAt { get; set; } = string.Empty;
 
     [JsonPropertyName("legalNoticeEnabled")]
     public bool LegalNoticeEnabled { get; set; }

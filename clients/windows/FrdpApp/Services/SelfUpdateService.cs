@@ -83,6 +83,22 @@ public static class SelfUpdateService
                     catch { }
                 }
             }
+
+            if (Directory.Exists(StagingRootDir))
+            {
+                DateTime stagingCutoff = DateTime.UtcNow.AddHours(-24);
+                foreach (string dir in Directory.GetDirectories(StagingRootDir))
+                {
+                    try
+                    {
+                        if (Directory.GetLastWriteTimeUtc(dir) < stagingCutoff)
+                        {
+                            Directory.Delete(dir, recursive: true);
+                        }
+                    }
+                    catch { }
+                }
+            }
         }
         catch { }
     }

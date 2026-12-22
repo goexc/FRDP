@@ -20,6 +20,8 @@ public sealed class ProfileStore
 
     private readonly string _storePath;
 
+    public string? LastLoadWarning { get; private set; }
+
     public ProfileStore()
     {
         string baseDir = Path.Combine(
@@ -31,6 +33,7 @@ public sealed class ProfileStore
 
     public AppStoreData Load()
     {
+        LastLoadWarning = null;
         if (!File.Exists(_storePath))
         {
             return new AppStoreData();
@@ -44,22 +47,29 @@ public sealed class ProfileStore
             MigrateIfNeeded(data);
             return data;
         }
-        catch
+        catch (Exception ex)
         {
-            TryBackupCorruptStore();
+            string? backupPath = TryBackupCorruptStore();
+            LastLoadWarning = string.IsNullOrWhiteSpace(backupPath)
+                ? $"读取本地加密配置文件失败（{ex.Message}），已暂以空配置启动。"
+                : $"读取本地加密配置文件失败（{ex.Message}），原文件已备份至 {backupPath}，当前暂以空配置启动。";
             return new AppStoreData();
         }
     }
 
-    private void TryBackupCorruptStore()
+    private string? TryBackupCorruptStore()
     {
         try
         {
-            if (!File.Exists(_storePath)) return;
+            if (!File.Exists(_storePath)) return null;
             string backupPath = $"{_storePath}.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}.bak";
             File.Copy(_storePath, backupPath, overwrite: true);
+            return backupPath;
         }
-        catch { }
+        catch
+        {
+            return null;
+        }
     }
 
     private void MigrateIfNeeded(AppStoreData data)
@@ -140,6 +150,14 @@ public sealed class ProfileStore
         {
             data.Hosts.Insert(0, host);
         }
+        Save(data);
+    }
+
+    public void RemoveRelay(AppStoreData data, string serverAddr, int serverPort)
+    {
+        data.Relays.RemoveAll(r =>
+            string.Equals(r.ServerAddr, serverAddr, StringComparison.OrdinalIgnoreCase) &&
+            (serverPort <= 0 || r.ServerPort == serverPort));
         Save(data);
     }
 

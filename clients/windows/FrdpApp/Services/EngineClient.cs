@@ -272,6 +272,10 @@ public sealed class EngineClient : IDisposable
         {
             try
             {
+                // Drain stderr concurrently from the very beginning so a >4KB stderr burst
+                // can never deadlock the child process while stdout is being read.
+                var stderrTask = proc.StandardError.ReadToEndAsync();
+
                 while (true)
                 {
                     string? line = await proc.StandardOutput.ReadLineAsync();
@@ -287,7 +291,7 @@ public sealed class EngineClient : IDisposable
                         onEvent(new EngineEvent { Type = "log", Level = "info", Message = line });
                     }
                 }
-                string stderr = await proc.StandardError.ReadToEndAsync();
+                string stderr = await stderrTask;
                 if (!string.IsNullOrWhiteSpace(stderr))
                 {
                     onEvent(new EngineEvent { Type = "log", Level = "warn", Message = stderr.Trim() });
@@ -310,12 +314,12 @@ public sealed class EngineClient : IDisposable
                         _visitorStdin = null;
                     }
                 }
-                proc.Dispose();
+                try { proc.Dispose(); } catch { }
             }
         });
     }
 
-    public void StopVisitor()
+    public void StopVisitor(bool waitSynchronously = false)
     {
         Process? proc;
         StreamWriter? stdin;
@@ -339,21 +343,45 @@ public sealed class EngineClient : IDisposable
         }
         catch { }
 
-        try
+        if (waitSynchronously)
         {
-            if (!proc.WaitForExit(1500))
+            try
             {
-                proc.Kill(entireProcessTree: true);
+                if (!proc.WaitForExit(1500))
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
             }
+            catch { }
+            return;
         }
-        catch { }
+
+        // Wait & fallback-kill off the UI thread so Disconnect / Host switching never freezes WPF.
+        // Ownership of proc.Dispose() stays exclusively with the stdout reader task's finally block.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(1500);
+                await proc.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try
+                {
+                    if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+                }
+                catch { }
+            }
+            catch { }
+        });
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        StopVisitor();
+        StopVisitor(waitSynchronously: true);
         _jobObject.Dispose();
     }
 }

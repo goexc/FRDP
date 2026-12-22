@@ -13,6 +13,13 @@ public sealed class RemoteActivityState
     public bool IsCurrentSessionRemote { get; init; }
     public bool ServiceSnapshotAvailable { get; init; }
     public bool ServiceRunning { get; init; }
+    public bool TunnelOnline { get; init; }
+    public string TunnelState { get; init; } = string.Empty;
+    public string TunnelProtocol { get; init; } = string.Empty;
+    public string TunnelWireProtocol { get; init; } = string.Empty;
+    public bool TunnelTlsVerified { get; init; }
+    public string TunnelLastError { get; init; } = string.Empty;
+    public string TunnelConnectedAt { get; init; } = string.Empty;
     public bool LegalNoticeEnabled { get; init; }
     public bool LegalNoticeActive { get; init; }
     public List<ActiveRemoteSession> ActiveSessions { get; init; } = [];
@@ -52,6 +59,7 @@ public sealed class RemoteActivityMonitor : IDisposable
 
     private bool _wasCurrentSessionRemote;
     private ActiveRemoteSession? _lastKnownActivePrimary;
+    private DateTime _lastActivePrimaryAtUtc = DateTime.MinValue;
     private string _lastStateDigest = string.Empty;
     private bool _disposed;
 
@@ -117,6 +125,15 @@ public sealed class RemoteActivityMonitor : IDisposable
         if (state.PrimaryActiveSession is not null)
         {
             _lastKnownActivePrimary = state.PrimaryActiveSession;
+            _lastActivePrimaryAtUtc = DateTime.UtcNow;
+        }
+        else if (_lastKnownActivePrimary is not null &&
+                 (DateTime.UtcNow - _lastActivePrimaryAtUtc) > TimeSpan.FromSeconds(10))
+        {
+            // Clear stale primary session after a short grace window so an unrelated local unlock
+            // hours later never triggers a false "local takeover" alarm.
+            _lastKnownActivePrimary = null;
+            _lastActivePrimaryAtUtc = DateTime.MinValue;
         }
         _wasCurrentSessionRemote = state.IsCurrentSessionRemote;
 
@@ -133,7 +150,9 @@ public sealed class RemoteActivityMonitor : IDisposable
         if (_disposed) return;
 
         bool wasRemoteBefore = _wasCurrentSessionRemote;
-        ActiveRemoteSession? prevPrimary = _lastKnownActivePrimary;
+        bool hadRecentActivePrimary = _lastKnownActivePrimary is not null &&
+            (DateTime.UtcNow - _lastActivePrimaryAtUtc) <= TimeSpan.FromSeconds(10);
+        ActiveRemoteSession? prevPrimary = hadRecentActivePrimary ? _lastKnownActivePrimary : null;
 
         // Refresh UI and tray icon immediately on the WTS transition.
         RefreshNow(forceEmit: true);
@@ -144,6 +163,11 @@ public sealed class RemoteActivityMonitor : IDisposable
         {
             bool justTookOver = eventCode == WtsSessionMonitor.WtsConsoleConnect &&
                 (wasRemoteBefore || prevPrimary is not null);
+            if (justTookOver)
+            {
+                _lastKnownActivePrimary = null;
+                _lastActivePrimaryAtUtc = DateTime.MinValue;
+            }
             ScheduleLocalConsoleReturnCheck(justTookOver, prevPrimary);
         }
         else if (eventCode == WtsSessionMonitor.WtsRemoteConnect || eventCode == WtsSessionMonitor.WtsRemoteDisconnect)
@@ -300,11 +324,19 @@ public sealed class RemoteActivityMonitor : IDisposable
             _localFirstSeenAt.Remove(oldSid);
         }
 
+        bool svcRunning = snap?.ServiceRunning ?? false;
         return new RemoteActivityState
         {
             IsCurrentSessionRemote = cur.IsRemoteRdp,
             ServiceSnapshotAvailable = snap is not null,
-            ServiceRunning = snap?.ServiceRunning ?? false,
+            ServiceRunning = svcRunning,
+            TunnelOnline = svcRunning && (snap?.TunnelOnline ?? false),
+            TunnelState = svcRunning ? (snap?.TunnelState ?? string.Empty) : "stopped",
+            TunnelProtocol = snap?.TunnelProtocol ?? string.Empty,
+            TunnelWireProtocol = snap?.TunnelWireProtocol ?? string.Empty,
+            TunnelTlsVerified = snap?.TunnelTlsVerified ?? false,
+            TunnelLastError = svcRunning ? (snap?.TunnelLastError ?? string.Empty) : string.Empty,
+            TunnelConnectedAt = snap?.TunnelConnectedAt ?? string.Empty,
             LegalNoticeEnabled = snap?.LegalNoticeEnabled ?? false,
             LegalNoticeActive = snap?.LegalNoticeActive ?? false,
             ActiveSessions = active,
@@ -319,7 +351,7 @@ public sealed class RemoteActivityMonitor : IDisposable
         var recentTop = s.RecentSessions.Count > 0
             ? $"{s.RecentSessions[0].Id}|{s.RecentSessions[0].DisconnectedAt}|{s.RecentSessions[0].EndReason}|{s.RecentSessions[0].AccessChannel}|{s.RecentSessions.Count}"
             : "0";
-        return $"{s.IsCurrentSessionRemote}|{s.ServiceRunning}|{s.LegalNoticeEnabled}|{s.LegalNoticeActive}|{activePart}|{recentTop}";
+        return $"{s.IsCurrentSessionRemote}|{s.ServiceRunning}|{s.TunnelOnline}|{s.TunnelState}|{s.TunnelProtocol}|{s.TunnelWireProtocol}|{s.TunnelTlsVerified}|{s.TunnelLastError}|{s.LegalNoticeEnabled}|{s.LegalNoticeActive}|{activePart}|{recentTop}";
     }
 
     public static string FormatAccessChannel(string? channel) => channel switch
