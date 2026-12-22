@@ -4,15 +4,24 @@
 
 ---
 
-## 1. 构建与重启动强制要求（极重要）
+## 1. 构建、版本升级与重启动强制要求（极重要）
 
-1. **构建后必须重启最新版客户端**：
+1. **每次更新内容重新构建前必须升级版本号**：
+   - 只要修改了应用或引擎代码并重新构建，**构建前必须递增版本号**（仅修改纯文档/规范且未重新构建应用时除外）。
+   - 采用语义化版本格式 `MAJOR.MINOR.PATCH`，**根据更新内容的重要程度决定升级小版本还是大版本**：
+     - **修订小版本（PATCH，`x.y.Z`）**：Bug 修复、小幅体验打磨、细节加固或局部优化；
+     - **功能小版本（MINOR，`x.Y.0`）**：新增向后兼容的功能特性、较重要的交互/运维能力增强；
+     - **重大大版本（MAJOR，`X.0.0`）**：重大架构升级、协议/连接码/配置 Schema 不兼容变更或里程碑级版本发布。
+   - 升级版本时必须**同步更新以下两处定义**，保持客户端、引擎与离线升级包（`dist\FRDP-Windows-x64-vX.Y.Z.zip`）版本一致：
+     - `clients/windows/FrdpApp/FrdpApp.csproj` 中的 `<Version>X.Y.Z</Version>`；
+     - `core/cmd/frdp-engine/main.go` 中的 `const EngineVersion = "X.Y.Z"`。
+2. **构建后必须重启最新版客户端**：
    - 每次重新构建 Windows 客户端（执行 `scripts/build.ps1` 或手动执行 `go build` / `dotnet publish`）时，若为解除文件占用关闭了旧版 `FRDP.exe`，**构建完成后必须立即启动最新版 `dist\FRDP-Windows-x64\FRDP.exe`**（切勿在构建或测试后将客户端停在关闭状态）。
    - 执行冒烟测试或截屏验证结束后，如中途关闭/结束了 `FRDP.exe`，也必须在收尾阶段重新拉起最新版 `FRDP.exe`。
-2. **确保本机被控服务持续在线**：
+3. **确保本机被控服务持续在线**：
    - 构建完成后须核查 Windows 服务 `FRDPHostService` 状态；若本机已安装该服务且 `frdp-engine.exe` 有更新（在管理员权限下），应同步更新 `C:\ProgramData\FRDP\frdp-engine.exe` 并确保 `FRDPHostService` 处于 `Running` 状态，避免远端主机无法访问本地主机。
-3. **默认构建脚本行为**：
-   - `scripts/build.ps1` 默认自动执行：关闭旧版 `FRDP.exe` → 运行 Go 单元测试与端到端测试 → 构建 `frdp-engine.exe` → 发布 WPF ReadyToRun 客户端 → 若本机已安装 `FRDPHostService` 则同步确保其 `Running` → 自动拉起最新版 `dist\FRDP-Windows-x64\FRDP.exe`（仅在明确传入 `-NoLaunch` 时跳过拉起）。
+4. **默认构建脚本行为**：
+   - `scripts/build.ps1` 默认自动执行：关闭旧版 `FRDP.exe` → 运行 Go 单元测试与端到端测试 → 构建 `frdp-engine.exe` → 发布 WPF ReadyToRun 客户端并按 `<Version>` 打包离线升级 ZIP → 若本机已安装 `FRDPHostService` 则同步确保其 `Running` → 自动拉起最新版 `dist\FRDP-Windows-x64\FRDP.exe`（仅在明确传入 `-NoLaunch` 时跳过拉起）。
 
 ---
 

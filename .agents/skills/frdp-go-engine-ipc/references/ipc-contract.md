@@ -26,8 +26,8 @@
 | `version` | 无 | `{ engineVersion, frpVersion }` | 返回引擎版本与嵌入 FRP 版本 |
 | `inspect` | `DeployRequest` | `ServerInspection` | SSH 只读巡检 Linux 系统、内核、端口、防火墙与现有 `frps` |
 | `deploy` | `DeployRequest` | `DeployResult` | 三级获取 `frps` + 隔离部署 `frps-rdp` + 防火墙 + 外网探测 |
-| `undeploy` | `UndeployRequest` | `{ cleaned: true }` | 隔离卸载 `frps-rdp` 与对应防火墙规则，不影响现网业务 |
-| `probe` | `ProbeRequest` | `ProbeResult` | 真实 FRP TLS + Token 登录探测 TCP 与 QUIC 连通性及延迟 |
+| `undeploy` | `UndeployRequest` | `UndeployResult` | 隔离卸载 `frps-rdp` 与独享 `frdp-stun` 及对应防火墙规则，不影响现网其他业务 |
+| `probe` | `ProbeRequest` | `ProbeResult` | 并行执行真实 FRP TLS（强校验固定 CA）+ Wire v2 + Token 登录探测 TCP/QUIC 与 STUN |
 | `host-status` | 无 | `WindowsHostStatus` | 检测管理员态、RDP/NLA/H.264/AVC444、锁定阈值、服务与 TUN 网卡 |
 | `host-setup` | `HostSetupRequest` | `HostConnectionInfo` | 配置 RDP/H.264、DPAPI 持久化 `host.dat`、注册并启动 `FRDPHostService` |
 | `host-uninstall` | 无 | `{ uninstalled: true }` | 停止删除 `FRDPHostService` 并清理 `C:\ProgramData\FRDP\` |
@@ -63,5 +63,6 @@
 | `DefaultBindPort` | `7100` | `schema.go` / `Models.cs` |
 | `DefaultStunServer` | `stun.miwifi.com:3478` | `schema.go` / `Models.cs` |
 | `DefaultProtocol` | `quic` | `schema.go` / `Models.cs` |
+| `DefaultWireProtocol` | `v2`（FRDP v2.0+ 强制唯一协议，且强制要求 `tlsCaCertPem`） | `schema.go` / `Models.cs` |
 | `DefaultFallbackMs` | `5000` | `schema.go` / `Models.cs` / `ProfileStore.cs` (v2 migration) |
 | `DefaultServiceName` | `FRDPHostService` | `schema.go` / `hostsvc/service_windows.go` |

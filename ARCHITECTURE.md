@@ -22,9 +22,9 @@ flowchart LR
         MSTSC -->|"RDP over 127.27.x.y:23400-38399"| ENG_V
     end
 
-    subgraph Relay["公网 Linux 中转节点 (隔离账户 frp-rdp)"]
-        FRPS["frps-rdp.service\nTCP/QUIC :7100 (强制 TLS)"]
-        STUN["frdp-stun.service\n双端口 UDP :7101 / :7102"]
+    subgraph Relay["公网 Linux 中转节点"]
+        FRPS["frps-rdp.service (账户 frp-rdp)\nTCP/QUIC :7100 (强制 TLS + ECDSA CA + Wire v2)"]
+        STUN["frdp-stun.service (独享隔离 · 账户 frp-rdp)\n双端口 UDP :7101 / :7102"]
     end
 
     subgraph Controlled["被控端 Windows"]
@@ -60,8 +60,8 @@ FRDP 将远程桌面会话按职责拆分为 **6 类协同协议**，各层独�
 | 协议层 | 采用协议 | 承载传输 | 加密与鉴权 | 代码位置 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. 远程桌面应用层** | **Windows 原生 RDP**（含 H.264/AVC 硬件编码、可选 AVC 444） | 本地回环 TCP（主控 `127.27.x.y:23400–38399` → 被控 `127.0.0.1:3389`） | CredSSP/NLA 或 TLS 协商 + Windows 账户认证 | `clients/windows/FrdpApp/Services/RdpLauncher.cs`、`core/internal/winrdp/` |
-| **2. 穿透控制平面** | **FRP v0.72.0 控制协议** | **QUIC (UDP, 默认优先)** 或 **TCP (自动/手动回退)**，默认端口 `7100` | **强制 TLS**（`transport.tls.force = true`）+ 256-bit `AuthToken` | `core/internal/tunnel/host.go`、`core/internal/tunnel/visitor.go`、`core/internal/deploy/deployer.go` |
-| **3. NAT 探测协议** | **STUN (RFC 5389 / RFC 5780 / RFC 3489)** | UDP 双端口（自建默认 `7101/7102`，公共回退 `stun.miwifi.com:3478`） | 无状态纯 Binding 请求，严格报文校验、无 TURN 中继 | `core/internal/deploy/stun.go` |
+| **2. 穿透控制平面** | **FRP v0.72.0 控制协议（强制 Wire v2）** | **QUIC (UDP, 默认优先)** 或 **TCP (方案 A 运行期自动无感回退)**，默认端口 `7100` | **强制 TLS + 每中转独立 ECDSA P-256 CA 纯内存强校验（`InsecureSkipVerify=false`）** + Wire v2 AEAD + 256-bit `AuthToken` | `core/internal/tunnel/connector.go`、`core/internal/tunnel/host.go`、`core/internal/tunnel/visitor.go`、`core/internal/deploy/cert.go` |
+| **3. NAT 探测协议** | **STUN (RFC 5389 / RFC 5780 / RFC 3489)** | UDP 双端口（FRDP 独享自建默认 `7101/7102`，运行期不可达时自动回退 `stun.miwifi.com:3478`） | 无状态纯 Binding 请求，严格报文校验、单源 IP 令牌桶限速防 UDP 反射、无 TURN 中继 | `core/internal/deploy/stun.go` |
 | **4. P2P 直连数据平面** | **FRP `xtcp` (P2P)** | **QUIC over UDP**（UDP 打洞直连后建立多路复用会话） | QUIC 内置 TLS + `SecretKey` 双向签名鉴权 + `UseEncryption=true`（关闭重复压缩） | `core/internal/tunnel/visitor.go`、`core/internal/tunnel/host.go` |
 | **5. 加密中转数据平面** | **FRP `stcp` (Relay)** | 复用公网中转节点 TCP / QUIC 通道 | 传输层 TLS + 端到端 `UseEncryption=true` + `SecretKey` 鉴权（中转机仅转发密文） | `core/internal/tunnel/visitor.go`、`core/internal/tunnel/host.go` |
 | **6. 运维与分享协议** | **SSH/SFTP**、**`frdp://v1.` 连接码**、**NDJSON IPC** | SSH TCP 22 / 文本分享码 / 匿名管道 stdin+stdout | SSH TOFU SHA-256 指纹钉住；分享码采用 `zlib` + Argon2id (`t=3, 64MiB, p=4`) + AES-256-GCM (带 AAD) | `core/internal/deploy/ssh.go`、`core/internal/sharecode/sharecode.go`、`core/internal/schema/schema.go` |
@@ -75,16 +75,17 @@ FRDP 将远程桌面会话按职责拆分为 **6 类协同协议**，各层独�
 
 系统在运行期存在 **四处关键协议/路径决策点**，全部遵循 **“低延迟优先、异常自动无感回退、安全底线不可降级”** 原则。
 
-### 决策 1：控制平面传输协议（QUIC vs TCP）
+### 决策 1：控制平面传输协议（QUIC vs TCP，方案 A 运行期回退 + 零安全降级）
 
-1. **公网中转部署完成时自动探测**（`core/internal/deploy/deployer.go` → `ProbeRelay`）：
-   - 引擎从本机分别使用 `tcp` 和 `quic` 向公网中转节点发起**真实 FRP TLS + Token 登录握手**。
+1. **公网中转部署完成时并行实测**（`core/internal/deploy/deployer.go` → `ProbeRelay`）：
+   - 引擎并行从本机分别使用 `tcp`、`quic` 和 `STUN` 向公网中转节点发起**真实 FRP TLS（强校验固定 ECDSA CA）+ Wire v2 + Token 登录握手**，且不污染全局日志。
    - **选择规则**：
      - `QUIC` 可达（无论 TCP 通不通）→ 选用 **`quic`**（连接与弱网重连更快，无 TCP 队头阻塞）；
      - `QUIC` 不通但 `TCP` 通（常见于云安全组漏放 UDP 端口或运营商限制 UDP）→ 自动切换为 **`tcp`**；
      - 两者均不通 → 提示用户在云厂商安全组放行 `bindPort/tcp` 与 `bindPort/udp`。
-2. **被控端与访客端配置**：
-   - 支持在「本机与部署」第 2 步或主机编辑中手动在 `QUIC` 与 `TCP` 间切换；未指定时默认使用 `quic`（`schema.DefaultProtocol`）。
+2. **方案 A 运行期透明回退（不篡改持久化配置）**：
+   - 被控端（`RunHostWithHooks`）与访客端（`RunVisitor`）在 `QUIC` 控制面拨号/握手失败，或在线期间 QUIC 断线持续超时（主控 18s / 被控 20s）时，**仅在当前会话内透明回退至 `TCP + TLS`**，绝不回写修改 `host.dat` / `profiles.json`，待下次连接或网络恢复后继续优先 `QUIC`。
+   - **安全底线不可降级（FRDP v2.0+）**：若失败原因为 **Token 认证失败、TLS CA 证书不匹配、缺少 CA 或服务端不支持 Wire v2**，立即中止并明确报错，**绝不**绕过证书校验（已彻底移除 `InsecureSkipVerify` 与 Wire v1 兼容回退）。
 
 ---
 
@@ -143,14 +144,18 @@ flowchart TD
 
 ---
 
-### 决策 3：STUN 服务端选择（自建双端口 STUN vs 公共 STUN）
+### 决策 3：STUN 服务端选择（FRDP 独享自建双端口 STUN vs 公共 STUN）
 
-1. **默认一步自建 STUN（推荐）**：
-   - 在「本机与部署」点击「一键部署中转与 STUN」时，部署器只读巡检目标 Linux 服务器：
-     - 若检测到 `python3` 且可解析公网 IPv4、且 `bindPort+1` / `bindPort+2` 两个 UDP 端口（默认 `7101`/`7102`，自动跳过保留端口）无异构进程占用 → 自动部署隔离的 `/opt/frp-rdp/frdp-stun.py` 与 `frdp-stun.service`，并将中转配置的 `StunServer` 设为 `<公网地址>:<stunPort>`。
-     - 若目标机极端精简未安装 `python3` 或无 IPv4 地址 → **不阻断 `frps-rdp` 部署**，告警并自动回退至公共 STUN（`stun.miwifi.com:3478`）。
-2. **协议兼容性要求**：
-   - FRP v0.72.0 的 `nathole.Prepare` 要求单次发现至少获得 **2 个映射地址**（`len(addrs) >= 2`），因此 STUN 响应必须携带 `OTHER-ADDRESS` (`0x802c`) 或 `CHANGED-ADDRESS` (`0x0005`)。自建 `frdp-stun.py` 在双 UDP 端口互指对方地址，天然满足该要求。
+1. **隔离独享自建（`frdp-stun.service`）**：
+   - 在「本机与部署」点击「一键部署中转与 STUN」时，部署器先只读巡检目标 Linux 服务器：
+     - 若检测到 `python3`、可解析公网 IPv4 且两个 UDP 端口（默认 `7101`/`7102`，紧随 `bindPort` 并自动跳过保留端口）无其他业务占用 → 在同一隔离账户 `frp-rdp` 与目录 `/opt/frp-rdp` 下部署 `/opt/frp-rdp/frdp-stun.py` 与硬化单元 `frdp-stun.service`，校验 `--self-test` 后启动，并将中转配置的 `StunServer` 设为 `<公网地址>:<stunPort>`。
+     - 若目标机精简未安装 `python3` 或无 IPv4 地址 → **不阻断 `frps-rdp` 部署**，告警并自动回退至公共 STUN（`stun.miwifi.com:3478`）。
+     - 若运行期自建 STUN 暂时不可达（如云安全组尚未放行对应 UDP 端口），主被控引擎自动做 1.2s 探活并在当前会话临时回退公共 STUN 保障 P2P 打洞。
+2. **协议兼容性与 UDP 反射防护**：
+   - FRP v0.72.0 的 `nathole.Prepare` 要求单次发现至少获得 **2 个映射地址**（`len(addrs) >= 2`），因此 STUN 响应必须携带 `OTHER-ADDRESS` (`0x802c`) 或 `CHANGED-ADDRESS` (`0x0005`)。独享 `frdp-stun.py` 在双 UDP 端口互指对方地址，天然满足该要求。
+   - 脚本内置轻量**单源 IP 令牌桶限速**（默认突发 20 包、稳态 5 包/秒、源 IP 表上限 4096 项做定时与 LRU 满载淘汰），防止公网 UDP 反射滥用拖垮中转机出口带宽。
+3. **严格隔离卸载**：
+   - 卸载 FRDP 中转时对称清理 `frps-rdp.service`、`frdp-stun.service`、`/opt/frp-rdp`、`/etc/frp-rdp`、`frp-rdp` 账户及对应防火墙规则，绝不触碰同机其他项目（如 PhotoGallery）的任何独立服务或端口规则。
 
 ---
 
@@ -183,8 +188,8 @@ flowchart TD
 - **实时被控感知与审计**：同时监听 WTS 远程会话与 FRP 入站回调（`HandleWorkConnCb` 识别 `stcp` 中转来源，`LogHook` 识别 `xtcp` P2P 来源），将非敏感会话快照写入 `C:\ProgramData\FRDP\public\remote-activity.json`，驱动桌面端告警横幅、托盘红点图标、历史审计日志以及可选的被控期间动态 Windows `LegalNoticeText` 锁屏提示。
 
 ### 4. 公网机隔离部署与合规防误报（`core/internal/deploy/`）
-- **严格隔离**：公网机独立创建无登录权限系统账户 `frp-rdp`，文件集中于 `/opt/frp-rdp` 与 `/etc/frp-rdp`（`0600`），仅管理独立单元 `frps-rdp.service` 与 `frdp-stun.service`，巡检阶段严格拦截端口冲突，绝不触碰同机其他业务与内核 `sysctl`（`fq`+`bbr`）。
-- **杀软合规**：Windows 端不编译、不预置任何 Linux `frps` 二进制，改由服务端三级获取（① 只读复用同机兼容版 `frps >= v0.58.0` → ② 目标 Linux 机直接下载官方 Release 或自定义镜像并做 SHA-256 校验 → ③ 用户主动 SFTP 上传离线包）；自建 STUN 采用纯 Python 3 标准库文本脚本通过 SFTP 下发并执行 `--self-test`。Go 编译 `frdp-engine.exe` 保留正常符号表（`-trimpath -tags "frpc,noweb"`，不使用 `-ldflags "-s -w"`）。
+- **严格隔离**：公网机独立创建无登录权限系统账户 `frp-rdp`，文件集中于 `/opt/frp-rdp` 与 `/etc/frp-rdp`（`0600`），仅管理独立单元 `frps-rdp.service` 与独享 `frdp-stun.service`，巡检阶段严格拦截异构端口冲突，卸载时仅清理 FRDP 自身隔离资产，绝不触碰同机其他业务与内核 `sysctl`（`fq`+`bbr`）。
+- **杀软合规**：Windows 端不编译、不预置任何 Linux `frps` 二进制，改由服务端三级获取（① 只读复用同机兼容版 `frps >= v0.72.0` → ② 目标 Linux 机直接下载官方 Release 或自定义镜像并做 SHA-256 校验 → ③ 用户主动 SFTP 上传离线包）；自建 STUN 采用纯 Python 3 标准库文本脚本通过 SFTP 下发并执行 `--self-test`。Go 编译 `frdp-engine.exe` 保留正常符号表（`-trimpath -tags "frpc,noweb"`，不使用 `-ldflags "-s -w"`）。
 
 ---
 

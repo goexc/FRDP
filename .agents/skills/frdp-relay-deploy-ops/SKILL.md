@@ -16,13 +16,13 @@ description: >-
 
 1. **严禁 Windows 本地预置或交叉编译 Linux `frps`**：
    - 为避免 Windows 杀软触发 `HackTool/Linux.Frp` 误报，部署一律走**服务端三级获取策略**（`FrpsSourceMode`）：
-     1. `reuse`（`auto` 优先）：只读复制目标机已有兼容版 `frps`（`>= v0.58.0`，按 `/opt/frp-rdp/frps` → `/usr/local/bin/frps` → `/usr/bin/frps` → `PATH` 顺序发现），**绝不修改源文件**；
+     1. `reuse`（`auto` 优先）：只读复制目标机已有兼容版 `frps`（FRDP v2.0+ 强制要求 `>= v0.72.0` 以支持 WireProtocol v2，按 `/opt/frp-rdp/frps` → `/usr/local/bin/frps` → `/usr/bin/frps` → `PATH` 顺序发现），**绝不修改源文件**；
      2. `download`（`auto` 回退）：由目标 Linux 机侧执行 `curl`/`wget` 拉取官方 GitHub Release（`v0.72.0`）或用户自定义镜像 URL，并支持 64 位十六进制 SHA-256 校验；
      3. `sftp_upload`（用户主动选择）：通过 SFTP 上传用户指定的本地离线 `.tar.gz` 或二进制并做端到端 SHA-256 校验。
 2. **与现网业务严格隔离**：
-   - 仅使用独立系统账户 `frp-rdp`（nologin）、独立目录 `/opt/frp-rdp` 与 `/etc/frp-rdp`、独立单元 `frps-rdp.service`；
-   - **绝不**修改、重启或删除同机其他服务（如 PhotoGallery、`caddy`、系统既有 `frps`/`frps-prod`、`/usr/local/bin/frps`、`/etc/frp`）以及现有内核防 Bufferbloat `sysctl` 参数（`fq` + `bbr`）；
-   - `UndeployRelay` 仅清理上述隔离资源及所部署的单个 `bindPort` 防火墙规则。
+   - 仅使用独立系统账户 `frp-rdp`（nologin）、独立目录 `/opt/frp-rdp` 与 `/etc/frp-rdp`、独立单元 `frps-rdp.service` 与独享自建 STUN 单元 `frdp-stun.service`；
+   - **绝不**修改、重启或删除同机其他服务（如 PhotoGallery 及其独立 STUN、`caddy`、系统既有 `frps`/`frps-prod`、`/usr/local/bin/frps`、`/etc/frp`）以及现有内核防 Bufferbloat `sysctl` 参数（`fq` + `bbr`）；
+   - `UndeployRelay` 仅清理上述 FRDP 专属隔离资源（`frps-rdp`、`frdp-stun`、`/opt/frp-rdp`、`/etc/frp-rdp`、`frp-rdp` 账户）及对应 `bindPort` 与 STUN UDP 防火墙规则。
 3. **保留端口与最小权限**：
    - `bindPort` 必须在 `1024–65535` 且避开 `ReservedPorts`（`22, 80, 443, 1443, 3389, 8080, 8443, 8444`，默认 `7100`）；
    - 敏感配置 `/etc/frp-rdp/frps.toml`（含 `auth.token`）必须通过 `WriteBytesSFTP(..., 0o600)` 写入并 `chown frp-rdp:frp-rdp`，**严禁**拼接在 shell 命令行参数中（防止泄露至 `ps` 或日志）。
