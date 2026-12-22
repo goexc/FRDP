@@ -36,6 +36,9 @@ type RelayServerInfo struct {
 	SelfHostedStun     bool   `json:"selfHostedStun,omitempty"`
 	StunPort           int    `json:"stunPort,omitempty"`
 	StunAltPort        int    `json:"stunAltPort,omitempty"`
+	TelemetryEnabled   bool   `json:"telemetryEnabled,omitempty"`
+	TelemetryPort      int    `json:"telemetryPort,omitempty"`
+	FrpsLogLevel       string `json:"frpsLogLevel,omitempty"`
 	HostFingerprint    string `json:"hostFingerprint,omitempty"`
 	StcpLimit          string `json:"stcpBandwidthLimit,omitempty"`
 	DeployedAt         string `json:"deployedAt,omitempty"`
@@ -62,6 +65,8 @@ type HostConnectionInfo struct {
 	FallbackTimeoutMs int    `json:"fallbackTimeoutMs"`
 	PreferredPreset   string `json:"preferredPreset,omitempty"` // "p2p_hq" or "relay_lite"
 	StcpLimit         string `json:"stcpBandwidthLimit,omitempty"`
+	TelemetryEnabled  bool   `json:"telemetryEnabled,omitempty"`
+	TelemetryPort     int    `json:"telemetryPort,omitempty"`
 }
 
 // ShareBundle is the versioned payload serialized inside an encrypted frdp://v1.<payload> share code.
@@ -90,6 +95,8 @@ type LocalHostServiceConfig struct {
 	StcpLimit          string `json:"stcpBandwidthLimit,omitempty"`
 	RdpUsername        string `json:"rdpUsername,omitempty"`
 	LegalNoticeEnabled bool   `json:"legalNoticeEnabled,omitempty"`
+	TelemetryEnabled   bool   `json:"telemetryEnabled,omitempty"`
+	TelemetryPort      int    `json:"telemetryPort,omitempty"`
 	UpdatedAt          string `json:"updatedAt,omitempty"`
 }
 
@@ -121,6 +128,9 @@ type DeployRequest struct {
 	DeployStun         *bool          `json:"deployStun,omitempty"`  // nil/true = deploy lightweight self-hosted STUN alongside frps-rdp
 	StunPort           int            `json:"stunPort,omitempty"`    // primary UDP STUN port (0 = bindPort+1)
 	StunAltPort        int            `json:"stunAltPort,omitempty"` // secondary UDP STUN port for OTHER-ADDRESS (0 = stunPort+1)
+	DeployTelemetry    *bool          `json:"deployTelemetry,omitempty"`
+	TelemetryPort      int            `json:"telemetryPort,omitempty"` // optional HTTPS write-only telemetry ingest TCP port (0 = auto)
+	FrpsLogLevel       string         `json:"frpsLogLevel,omitempty"`  // "info" (default) or "debug" (default when deployTelemetry=true)
 	StcpLimit          string         `json:"stcpBandwidthLimit,omitempty"`
 	ServerName         string         `json:"serverName,omitempty"`
 	ForceReplace       bool           `json:"forceReplace,omitempty"`
@@ -128,10 +138,11 @@ type DeployRequest struct {
 
 // UndeployRequest cleanly removes frps-rdp and dedicated frdp-stun from a remote server.
 type UndeployRequest struct {
-	SSH         SSHCredentials `json:"ssh"`
-	BindPort    int            `json:"bindPort"`
-	StunPort    int            `json:"stunPort,omitempty"`
-	StunAltPort int            `json:"stunAltPort,omitempty"`
+	SSH           SSHCredentials `json:"ssh"`
+	BindPort      int            `json:"bindPort"`
+	StunPort      int            `json:"stunPort,omitempty"`
+	StunAltPort   int            `json:"stunAltPort,omitempty"`
+	TelemetryPort int            `json:"telemetryPort,omitempty"`
 }
 
 // UndeployResult reports the cleanup outcome for isolated frps-rdp and frdp-stun assets.
@@ -189,21 +200,27 @@ type ServerInspection struct {
 	FirewallPorts       string   `json:"firewallPorts"`
 	FrpsRdpInstalled    bool     `json:"frpsRdpInstalled"`
 	FrpsRdpActive       bool     `json:"frpsRdpActive"`
-	FrpsRdpPID          int      `json:"frpsRdpPid,omitempty"`
-	FrpsRdpVersion      string   `json:"frpsRdpVersion,omitempty"`
-	ExistingFrpsPath    string   `json:"existingFrpsPath,omitempty"`
-	ExistingFrpsVersion string   `json:"existingFrpsVersion,omitempty"`
-	Python3Path         string   `json:"python3Path,omitempty"`
-	Python3Version      string   `json:"python3Version,omitempty"`
-	FrdpStunInstalled   bool     `json:"frdpStunInstalled,omitempty"`
-	FrdpStunActive      bool     `json:"frdpStunActive,omitempty"`
-	FrdpStunPID         int      `json:"frdpStunPid,omitempty"`
-	FrdpStunPort        int      `json:"frdpStunPort,omitempty"`
-	FrdpStunAltPort     int      `json:"frdpStunAltPort,omitempty"`
-	ListeningPorts      []int    `json:"listeningPorts"`
-	ExistingServices    []string `json:"existingServices"`
-	PortConflicts       []string `json:"portConflicts,omitempty"`
-	StunPortConflicts   []string `json:"stunPortConflicts,omitempty"`
+	FrpsRdpPID             int      `json:"frpsRdpPid,omitempty"`
+	FrpsRdpVersion         string   `json:"frpsRdpVersion,omitempty"`
+	FrpsRdpLogLevel        string   `json:"frpsRdpLogLevel,omitempty"`
+	ExistingFrpsPath       string   `json:"existingFrpsPath,omitempty"`
+	ExistingFrpsVersion    string   `json:"existingFrpsVersion,omitempty"`
+	Python3Path            string   `json:"python3Path,omitempty"`
+	Python3Version         string   `json:"python3Version,omitempty"`
+	FrdpStunInstalled      bool     `json:"frdpStunInstalled,omitempty"`
+	FrdpStunActive         bool     `json:"frdpStunActive,omitempty"`
+	FrdpStunPID            int      `json:"frdpStunPid,omitempty"`
+	FrdpStunPort           int      `json:"frdpStunPort,omitempty"`
+	FrdpStunAltPort        int      `json:"frdpStunAltPort,omitempty"`
+	FrdpTelemetryInstalled bool     `json:"frdpTelemetryInstalled,omitempty"`
+	FrdpTelemetryActive    bool     `json:"frdpTelemetryActive,omitempty"`
+	FrdpTelemetryPID       int      `json:"frdpTelemetryPid,omitempty"`
+	FrdpTelemetryPort      int      `json:"frdpTelemetryPort,omitempty"`
+	ListeningPorts         []int    `json:"listeningPorts"`
+	ExistingServices       []string `json:"existingServices"`
+	PortConflicts          []string `json:"portConflicts,omitempty"`
+	StunPortConflicts      []string `json:"stunPortConflicts,omitempty"`
+	TelemetryPortConflicts []string `json:"telemetryPortConflicts,omitempty"`
 }
 
 // DeployResult returns deployment outcome + connection details for the relay server.
@@ -218,18 +235,26 @@ type DeployResult struct {
 	StunDeployed bool             `json:"stunDeployed,omitempty"`
 	StunServer   string           `json:"stunServer,omitempty"`
 	StunPort     int              `json:"stunPort,omitempty"`
-	StunAltPort  int              `json:"stunAltPort,omitempty"`
-	StunMessage  string           `json:"stunMessage,omitempty"`
-	Message      string           `json:"message"`
+	StunAltPort       int              `json:"stunAltPort,omitempty"`
+	StunMessage       string           `json:"stunMessage,omitempty"`
+	TelemetryDeployed bool             `json:"telemetryDeployed,omitempty"`
+	TelemetryPort     int              `json:"telemetryPort,omitempty"`
+	TelemetryMessage  string           `json:"telemetryMessage,omitempty"`
+	Message           string           `json:"message"`
 }
 
 // VisitorRequest starts an on-demand local visitor tunnel via stdin JSON.
 type VisitorRequest struct {
-	Host            HostConnectionInfo `json:"host"`
-	LocalBindAddr   string             `json:"localBindAddr,omitempty"`
-	LocalBindPort   int                `json:"localBindPort,omitempty"` // 0 = auto pick free port
-	ForceRelayOnly  bool               `json:"forceRelayOnly,omitempty"`
-	PrewarmTimeoutS int                `json:"prewarmTimeoutSec,omitempty"`
+	Host             HostConnectionInfo `json:"host"`
+	LocalBindAddr    string             `json:"localBindAddr,omitempty"`
+	LocalBindPort    int                `json:"localBindPort,omitempty"` // 0 = auto pick free port
+	ForceRelayOnly   bool               `json:"forceRelayOnly,omitempty"`
+	PrewarmTimeoutS  int                `json:"prewarmTimeoutSec,omitempty"`
+	SessionID        string             `json:"sessionId,omitempty"`
+	TelemetryEnabled bool               `json:"telemetryEnabled,omitempty"`
+	TelemetryPort    int                `json:"telemetryPort,omitempty"`
+	RdpPreset        string             `json:"rdpPreset,omitempty"`
+	TunDetected      bool               `json:"tunDetected,omitempty"`
 }
 
 // HostSetupRequest configures Windows RDP settings and installs/updates FRDPHostService.
@@ -253,6 +278,8 @@ type HostSetupRequest struct {
 	EnableAVC444       bool   `json:"enableAvc444"`
 	InstallService     bool   `json:"installService"`
 	LegalNoticeEnabled *bool  `json:"legalNoticeEnabled,omitempty"`
+	TelemetryEnabled   *bool  `json:"telemetryEnabled,omitempty"`
+	TelemetryPort      int    `json:"telemetryPort,omitempty"`
 	EngineExePath      string `json:"engineExePath,omitempty"`
 }
 
@@ -272,6 +299,20 @@ type HostFixRdpResult struct {
 // HostLegalNoticeRequest toggles dynamic LegalNoticeText protection on the local host without dropping tunnels.
 type HostLegalNoticeRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+// HostTelemetryRequest toggles FRDPHostService diagnostic upload without dropping active tunnels.
+type HostTelemetryRequest struct {
+	Enabled       bool `json:"enabled"`
+	TelemetryPort int  `json:"telemetryPort,omitempty"`
+}
+
+// HostTelemetryResult reports the updated host-service telemetry state after hot-reload.
+type HostTelemetryResult struct {
+	Enabled       bool   `json:"enabled"`
+	TelemetryPort int    `json:"telemetryPort"`
+	ServiceSynced bool   `json:"serviceSynced"`
+	Message       string `json:"message"`
 }
 
 // ActiveRemoteSession describes an active inbound RDP session currently controlling this Windows host.
