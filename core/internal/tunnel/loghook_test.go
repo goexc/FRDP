@@ -2,9 +2,12 @@ package tunnel
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,4 +247,202 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+func TestLogHookXtcpActiveStreamConfirmationAndCancellation(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		out bytes.Buffer
+	)
+	emitter := schema.NewEventEmitter(&syncWriter{mu: &mu, buf: &out})
+	hook := NewLogHook(emitter, "127.27.194.22:24083")
+	hook.SetVisitorMode(true)
+	hook.SetP2PConfirmDelay(40 * time.Millisecond)
+	hook.SetXtcpActiveDelay(50 * time.Millisecond)
+	defer hook.Close()
+
+	// Simulate real-world scenario:
+	// 1. Short initial RDP handshake falls back to stcp.
+	hook.ProcessLine("2026-12-22 12:17:30.232 [I] [visitor/visitor_manager.go:135] [abc] [frdp-test-xtcp-visitor] start visitor success")
+	hook.ProcessLine("2026-12-22 12:17:36.711 [D] [visitor/xtcp.go:156] [abc] [frdp-test-xtcp-visitor] get a new xtcp user connection")
+	hook.ProcessLine("2026-12-22 12:17:41.711 [E] [visitor/xtcp.go:168] [abc] [frdp-test-xtcp-visitor] open tunnel error: open tunnel timeout")
+	hook.ProcessLine("2026-12-22 12:17:41.711 [D] [visitor/xtcp.go:176] [abc] [frdp-test-xtcp-visitor] try to transfer connection to visitor: frdp-test-stcp-visitor")
+	hook.ProcessLine("2026-12-22 12:17:41.711 [D] [visitor/stcp.go:67] [abc] [frdp-test-stcp-visitor] get a new stcp user connection")
+
+	// 2. Background P2P hole-punching succeeds.
+	hook.ProcessLine("2026-12-22 12:17:43.122 [I] [visitor/xtcp.go:312] [abc] [frdp-test-xtcp-visitor] establishing nat hole connection successful, sid [s1], remoteAddr [119.176.95.37:56170]")
+	time.Sleep(80 * time.Millisecond)
+
+	// 3. A short-lived probe xtcp connection opens and immediately closes -> MUST NOT emit p2p_active.
+	hook.ProcessLine("2026-12-22 12:17:43.200 [D] [visitor/xtcp.go:156] [abc] [frdp-test-xtcp-visitor] get a new xtcp user connection")
+	hook.ProcessLine("2026-12-22 12:17:43.220 [D] [visitor/xtcp.go:195] [abc] [frdp-test-xtcp-visitor] join connections closed")
+	time.Sleep(80 * time.Millisecond)
+
+	mu.Lock()
+	afterShortProbe := out.String()
+	mu.Unlock()
+	if strings.Contains(afterShortProbe, `"step":"p2p_active"`) {
+		t.Fatalf("short closed xtcp probe must not emit p2p_active, got:\n%s", afterShortProbe)
+	}
+
+	// 4. An xtcp connection hitting get tunnel connection error -> MUST NOT emit p2p_active.
+	hook.ProcessLine("2026-12-22 12:17:43.300 [D] [visitor/xtcp.go:156] [abc] [frdp-test-xtcp-visitor] get a new xtcp user connection")
+	hook.ProcessLine("2026-12-22 12:17:43.301 [W] [visitor/xtcp.go:223] [abc] [frdp-test-xtcp-visitor] get tunnel connection error: Application error 0x0 (remote)")
+	time.Sleep(80 * time.Millisecond)
+
+	mu.Lock()
+	afterTunnelErr := out.String()
+	mu.Unlock()
+	if strings.Contains(afterTunnelErr, `"step":"p2p_active"`) {
+		t.Fatalf("failed xtcp getTunnelConn must not emit p2p_active, got:\n%s", afterTunnelErr)
+	}
+
+	// 5. Real long-lived RDP desktop TCP connection arrives over healthy xtcp -> MUST emit p2p_active!
+	hook.ProcessLine("2026-12-22 12:17:43.664 [D] [visitor/xtcp.go:156] [abc] [frdp-test-xtcp-visitor] get a new xtcp user connection")
+	time.Sleep(90 * time.Millisecond)
+
+	mu.Lock()
+	finalOut := out.String()
+	mu.Unlock()
+	if !strings.Contains(finalOut, `"step":"p2p_ready"`) {
+		t.Fatalf("expected p2p_ready event, got:\n%s", finalOut)
+	}
+	if !strings.Contains(finalOut, `"step":"p2p_active"`) || !strings.Contains(finalOut, `"remoteAddr":"119.176.95.37:56170"`) {
+		t.Fatalf("expected confirmed p2p_active event for active xtcp stream, got:\n%s", finalOut)
+	}
+}
+
+func TestLogHookXtcpActiveDuringPendingP2PConfirmWindow(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		out bytes.Buffer
+	)
+	emitter := schema.NewEventEmitter(&syncWriter{mu: &mu, buf: &out})
+	hook := NewLogHook(emitter, "127.27.194.22:24083")
+	hook.SetVisitorMode(true)
+	hook.SetP2PConfirmDelay(60 * time.Millisecond)
+	hook.SetXtcpActiveDelay(30 * time.Millisecond)
+	defer hook.Close()
+
+	hook.ProcessLine("2026-12-22 12:17:41.711 [D] [visitor/stcp.go:67] [abc] [frdp-test-stcp-visitor] get a new stcp user connection")
+	hook.ProcessLine("2026-12-22 12:17:43.122 [I] [visitor/xtcp.go:312] [abc] [frdp-test-xtcp-visitor] establishing nat hole connection successful, sid [s1], remoteAddr [119.176.95.37:56170]")
+	// User connection arrives BEFORE p2pConfirmDelay finishes!
+	hook.ProcessLine("2026-12-22 12:17:43.150 [D] [visitor/xtcp.go:156] [abc] [frdp-test-xtcp-visitor] get a new xtcp user connection")
+
+	time.Sleep(220 * time.Millisecond)
+
+	mu.Lock()
+	s := out.String()
+	mu.Unlock()
+	readyIdx := strings.Index(s, `"step":"p2p_ready"`)
+	activeIdx := strings.Index(s, `"step":"p2p_active"`)
+	if readyIdx < 0 || activeIdx < 0 || activeIdx < readyIdx {
+		t.Fatalf("expected p2p_ready followed by p2p_active when xtcp user conn arrives inside confirm window, got:\n%s", s)
+	}
+}
+
+func TestLogHookStunPrepareTimeoutFastRetryOnce(t *testing.T) {
+	var out bytes.Buffer
+	emitter := schema.NewEventEmitter(&out)
+	hook := NewLogHook(emitter, "127.27.194.22:24083")
+	hook.SetVisitorMode(true)
+	defer hook.Close()
+
+	retryCalls := 0
+	hook.SetOnStunPrepareTimeout(func() bool {
+		retryCalls++
+		return retryCalls == 1
+	})
+
+	hook.ProcessLine("2026-12-22 12:17:30.232 [I] [visitor/visitor_manager.go:135] [abc] [frdp-test-xtcp-visitor] start visitor success")
+	// First STUN timeout -> should invoke callback and emit p2p_stun_retry (NOT p2p_attempt_failed).
+	hook.ProcessLine("2026-12-22 12:17:33.686 [W] [visitor/xtcp.go:271] [abc] [frdp-test-xtcp-visitor] nathole prepare error: discover error: wait response from stun server timeout")
+
+	afterFirst := out.String()
+	if retryCalls != 1 {
+		t.Fatalf("expected 1 stun retry callback, got %d", retryCalls)
+	}
+	if !strings.Contains(afterFirst, `"step":"p2p_stun_retry"`) {
+		t.Fatalf("expected p2p_stun_retry on first STUN timeout, got:\n%s", afterFirst)
+	}
+	if strings.Contains(afterFirst, `"step":"p2p_attempt_failed"`) {
+		t.Fatalf("must not emit p2p_attempt_failed when fast STUN retry is accepted, got:\n%s", afterFirst)
+	}
+
+	// Second STUN timeout -> callback returns false -> MUST emit p2p_attempt_failed immediately.
+	hook.ProcessLine("2026-12-22 12:17:36.800 [W] [visitor/xtcp.go:271] [abc] [frdp-test-xtcp-visitor] nathole prepare error: discover error: wait response from stun server timeout")
+	afterSecond := out.String()
+	if !strings.Contains(afterSecond, `"step":"p2p_attempt_failed"`) {
+		t.Fatalf("expected p2p_attempt_failed on second STUN timeout, got:\n%s", afterSecond)
+	}
+}
+
+func TestQuickCheckStunReachableRetriesSinglePacketDrop(t *testing.T) {
+	p1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp1: %v", err)
+	}
+	defer p1.Close()
+	p2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp2: %v", err)
+	}
+	defer p2.Close()
+
+	altPort := p2.LocalAddr().(*net.UDPAddr).Port
+	primaryPort := p1.LocalAddr().(*net.UDPAddr).Port
+
+	buildMockStunResp := func(req []byte, peer *net.UDPAddr, otherPort int) []byte {
+		const magicCookie = uint32(0x2112A442)
+		ip4 := peer.IP.To4()
+		resp := make([]byte, 20+12+12)
+		binary.BigEndian.PutUint16(resp[0:2], 0x0101) // Binding Success
+		binary.BigEndian.PutUint16(resp[2:4], 24)
+		binary.BigEndian.PutUint32(resp[4:8], magicCookie)
+		copy(resp[8:20], req[8:20])
+		// MAPPED-ADDRESS (0x0001)
+		binary.BigEndian.PutUint16(resp[20:22], 0x0001)
+		binary.BigEndian.PutUint16(resp[22:24], 8)
+		resp[24] = 0
+		resp[25] = 1
+		binary.BigEndian.PutUint16(resp[26:28], uint16(peer.Port))
+		copy(resp[28:32], ip4)
+		// OTHER-ADDRESS (0x802C)
+		binary.BigEndian.PutUint16(resp[32:34], 0x802C)
+		binary.BigEndian.PutUint16(resp[34:36], 8)
+		resp[36] = 0
+		resp[37] = 1
+		binary.BigEndian.PutUint16(resp[38:40], uint16(otherPort))
+		copy(resp[40:44], net.IPv4(127, 0, 0, 1).To4())
+		return resp
+	}
+
+	var p1Count atomic.Int32
+	var p2Count atomic.Int32
+	serve := func(conn *net.UDPConn, counter *atomic.Int32, otherPort int) {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n < 20 {
+				continue
+			}
+			// Intentionally drop packet #1 on each port to simulate transient UDP packet loss!
+			if counter.Add(1) == 1 {
+				continue
+			}
+			_, _ = conn.WriteToUDP(buildMockStunResp(buf[:n], addr, otherPort), addr)
+		}
+	}
+	go serve(p1, &p1Count, altPort)
+	go serve(p2, &p2Count, primaryPort)
+
+	if !QuickCheckStunReachable(p1.LocalAddr().String(), 1400*time.Millisecond) {
+		t.Fatalf("expected QuickCheckStunReachable to succeed via UDP retry after single packet drop (p1=%d, p2=%d)", p1Count.Load(), p2Count.Load())
+	}
+	if p1Count.Load() < 2 || p2Count.Load() < 2 {
+		t.Fatalf("expected >=2 attempts on each port due to dropped packet #1, got p1=%d p2=%d", p1Count.Load(), p2Count.Load())
+	}
 }

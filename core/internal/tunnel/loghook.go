@@ -13,7 +13,10 @@ import (
 	"github.com/frdp/core/internal/schema"
 )
 
-const defaultP2PConfirmDelay = 350 * time.Millisecond
+const (
+	defaultP2PConfirmDelay = 350 * time.Millisecond
+	defaultXtcpActiveDelay = 350 * time.Millisecond
+)
 
 var (
 	reNatPrepare    = regexp.MustCompile(`nathole prepare success, nat type:\s*([^,]+),\s*behavior:\s*([^,]+)`)
@@ -21,8 +24,11 @@ var (
 	reInitSessErr   = regexp.MustCompile(`init tunnel session error:\s*(.+)$`)
 	reKeepAliveErr  = regexp.MustCompile(`keepTunnelOpenWorker get tunnel connection error:\s*(.+)$`)
 	reOpenTunnelErr = regexp.MustCompile(`open tunnel error:\s*(.+)$`)
+	reGetTunnelErr  = regexp.MustCompile(`get tunnel connection error:\s*(.+)$`)
 	reFallback      = regexp.MustCompile(`try to transfer connection to visitor:\s*(\S+)`)
 	reStcpConn      = regexp.MustCompile(`get a new stcp user connection`)
+	reXtcpUserConn  = regexp.MustCompile(`get a new xtcp user connection`)
+	reJoinClosed    = regexp.MustCompile(`join connections closed`)
 	reProxyStart    = regexp.MustCompile(`\[([^\]]+)\] start proxy success`)
 	reVisitorRun    = regexp.MustCompile(`\[([^\]]+)\] start visitor success`)
 	reStartErr      = regexp.MustCompile(`start error:\s*(.+)$`)
@@ -36,28 +42,33 @@ var (
 // LogHook implements io.Writer to intercept FRP v0.72.0 internal logs and emit
 // structured state transitions for the native desktop UI.
 type LogHook struct {
-	mu              sync.Mutex
-	buf             bytes.Buffer
-	emitter         *schema.EventEmitter
-	localAddr       string
-	isVisitor       bool
-	protocol        string
-	wireProtocol    string
-	tlsVerified     bool
-	natType         string
-	mode            string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
-	remote          string
-	closed          bool
-	p2pConfirmDelay time.Duration
-	pendingP2PTimer *time.Timer
-	pendingP2PSeq   uint64
+	mu               sync.Mutex
+	buf              bytes.Buffer
+	emitter          *schema.EventEmitter
+	localAddr        string
+	isVisitor        bool
+	protocol         string
+	wireProtocol     string
+	tlsVerified      bool
+	natType          string
+	mode             string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
+	remote           string
+	closed           bool
+	hasUserConn      bool
+	p2pConfirmDelay  time.Duration
+	pendingP2PTimer  *time.Timer
+	pendingP2PSeq    uint64
+	xtcpActiveDelay  time.Duration
+	pendingXtcpTimer *time.Timer
+	pendingXtcpSeq   uint64
 
-	onReady       func()
-	readyOnce     sync.Once
-	onP2P         func(remoteAddr string)
-	onJoinConn    func(workRemoteAddr string)
-	onStartError  func(errMsg string)
-	onTunnelState func(online bool, errMsg string)
+	onReady              func()
+	readyOnce            sync.Once
+	onP2P                func(remoteAddr string)
+	onJoinConn           func(workRemoteAddr string)
+	onStartError         func(errMsg string)
+	onTunnelState        func(online bool, errMsg string)
+	onStunPrepareTimeout func() bool
 }
 
 func NewLogHook(emitter *schema.EventEmitter, localAddr string) *LogHook {
@@ -75,12 +86,27 @@ func (h *LogHook) SetVisitorMode(isVisitor bool) {
 	if isVisitor && h.p2pConfirmDelay == 0 {
 		h.p2pConfirmDelay = defaultP2PConfirmDelay
 	}
+	if isVisitor && h.xtcpActiveDelay == 0 {
+		h.xtcpActiveDelay = defaultXtcpActiveDelay
+	}
 	h.mu.Unlock()
 }
 
 func (h *LogHook) SetP2PConfirmDelay(d time.Duration) {
 	h.mu.Lock()
 	h.p2pConfirmDelay = d
+	h.mu.Unlock()
+}
+
+func (h *LogHook) SetXtcpActiveDelay(d time.Duration) {
+	h.mu.Lock()
+	h.xtcpActiveDelay = d
+	h.mu.Unlock()
+}
+
+func (h *LogHook) SetOnStunPrepareTimeout(fn func() bool) {
+	h.mu.Lock()
+	h.onStunPrepareTimeout = fn
 	h.mu.Unlock()
 }
 
@@ -127,6 +153,7 @@ func (h *LogHook) Close() {
 	h.mu.Lock()
 	h.closed = true
 	h.cancelPendingP2PLocked()
+	h.cancelPendingXtcpLocked()
 	h.mu.Unlock()
 }
 
@@ -135,6 +162,14 @@ func (h *LogHook) cancelPendingP2PLocked() {
 	if h.pendingP2PTimer != nil {
 		h.pendingP2PTimer.Stop()
 		h.pendingP2PTimer = nil
+	}
+}
+
+func (h *LogHook) cancelPendingXtcpLocked() {
+	h.pendingXtcpSeq++
+	if h.pendingXtcpTimer != nil {
+		h.pendingXtcpTimer.Stop()
+		h.pendingXtcpTimer = nil
 	}
 }
 
@@ -188,17 +223,20 @@ func (h *LogHook) Write(p []byte) (int, error) {
 }
 
 // mightMatchAnyState performs a fast substring pre-filter before running regexes,
-// avoiding 15 regex evaluations on every high-frequency heartbeat/stream debug line.
+// avoiding 18 regex evaluations on every high-frequency heartbeat/stream debug line.
 func mightMatchAnyState(line string) bool {
 	return strings.Contains(line, "join connections,") ||
+		strings.Contains(line, "join connections closed") ||
 		strings.Contains(line, "login to server") ||
 		strings.Contains(line, "nathole") ||
 		strings.Contains(line, "nat hole") ||
 		strings.Contains(line, "init tunnel session error") ||
 		strings.Contains(line, "keepTunnelOpenWorker") ||
 		strings.Contains(line, "open tunnel error") ||
+		strings.Contains(line, "get tunnel connection error") ||
 		strings.Contains(line, "transfer connection to visitor") ||
 		strings.Contains(line, "stcp user connection") ||
+		strings.Contains(line, "xtcp user connection") ||
 		strings.Contains(line, "start proxy success") ||
 		strings.Contains(line, "start visitor success") ||
 		strings.Contains(line, "start error:") ||
@@ -230,6 +268,7 @@ func (h *LogHook) ProcessLine(line string) {
 	if reControlExit.MatchString(line) {
 		h.mu.Lock()
 		h.cancelPendingP2PLocked()
+		h.cancelPendingXtcpLocked()
 		h.mode = "connecting"
 		h.remote = ""
 		local := h.localAddr
@@ -248,6 +287,7 @@ func (h *LogHook) ProcessLine(line string) {
 		errTxt := strings.TrimSpace(m[1])
 		h.mu.Lock()
 		h.cancelPendingP2PLocked()
+		h.cancelPendingXtcpLocked()
 		h.mode = "connecting"
 		h.remote = ""
 		local := h.localAddr
@@ -313,6 +353,7 @@ func (h *LogHook) ProcessLine(line string) {
 		h.mu.Lock()
 		hadPending := h.pendingP2PTimer != nil
 		h.cancelPendingP2PLocked()
+		h.cancelPendingXtcpLocked()
 		wasP2P := h.mode == "p2p_xtcp"
 		if wasP2P {
 			h.mode = "ready"
@@ -333,6 +374,7 @@ func (h *LogHook) ProcessLine(line string) {
 		errTxt := strings.TrimSpace(m[1])
 		h.mu.Lock()
 		h.cancelPendingP2PLocked()
+		h.cancelPendingXtcpLocked()
 		wasP2P := h.mode == "p2p_xtcp"
 		if wasP2P {
 			h.mode = "ready"
@@ -402,7 +444,9 @@ func (h *LogHook) ProcessLine(line string) {
 
 	if m := reFallback.FindStringSubmatch(line); len(m) >= 2 {
 		h.mu.Lock()
+		h.hasUserConn = true
 		h.cancelPendingP2PLocked()
+		h.cancelPendingXtcpLocked()
 		h.mode = "relay_stcp"
 		h.remote = ""
 		nat := h.natType
@@ -415,7 +459,9 @@ func (h *LogHook) ProcessLine(line string) {
 
 	if reStcpConn.MatchString(line) {
 		h.mu.Lock()
+		h.hasUserConn = true
 		h.cancelPendingP2PLocked()
+		h.cancelPendingXtcpLocked()
 		h.mode = "relay_stcp"
 		h.remote = ""
 		nat := h.natType
@@ -423,6 +469,75 @@ func (h *LogHook) ProcessLine(line string) {
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
 		h.emitState("relay_stcp", "stcp_active", local, "", nat, proto, wireProto, tlsVer, "当前会话正在通过公网加密中转 (stcp) 传输")
+		return
+	}
+
+	if reJoinClosed.MatchString(line) {
+		h.mu.Lock()
+		h.cancelPendingXtcpLocked()
+		h.mu.Unlock()
+		return
+	}
+
+	if reGetTunnelErr.MatchString(line) {
+		h.mu.Lock()
+		h.cancelPendingXtcpLocked()
+		h.mu.Unlock()
+		return
+	}
+
+	if reXtcpUserConn.MatchString(line) {
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			return
+		}
+		h.hasUserConn = true
+		if !h.isVisitor || (h.mode != "p2p_xtcp" && h.pendingP2PTimer == nil) {
+			h.mu.Unlock()
+			return
+		}
+		delay := h.xtcpActiveDelay
+		if h.pendingP2PTimer != nil {
+			minDelay := h.p2pConfirmDelay + 80*time.Millisecond
+			if delay < minDelay {
+				delay = minDelay
+			}
+		}
+		if delay <= 0 {
+			if h.mode != "p2p_xtcp" {
+				h.mu.Unlock()
+				return
+			}
+			h.cancelPendingXtcpLocked()
+			local := h.localAddr
+			remote := h.remote
+			nat := h.natType
+			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+			h.mu.Unlock()
+			h.emitState("p2p_xtcp", "p2p_active", local, remote, nat, proto, wireProto, tlsVer, "当前远程桌面会话已通过 P2P 直连 (xtcp) 传输: "+remote)
+			return
+		}
+
+		// Confirm that the newly accepted xtcp user connection actually stays open over P2P
+		// without falling back to stcp, failing getTunnelConn, or closing immediately as a short probe.
+		h.cancelPendingXtcpLocked()
+		seq := h.pendingXtcpSeq
+		h.pendingXtcpTimer = time.AfterFunc(delay, func() {
+			h.mu.Lock()
+			if h.closed || h.pendingXtcpSeq != seq || h.mode != "p2p_xtcp" {
+				h.mu.Unlock()
+				return
+			}
+			h.pendingXtcpTimer = nil
+			local := h.localAddr
+			remote := h.remote
+			nat := h.natType
+			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+			h.mu.Unlock()
+			h.emitState("p2p_xtcp", "p2p_active", local, remote, nat, proto, wireProto, tlsVer, "当前远程桌面会话已通过 P2P 直连 (xtcp) 传输: "+remote)
+		})
+		h.mu.Unlock()
 		return
 	}
 
@@ -477,19 +592,31 @@ func (h *LogHook) ProcessLine(line string) {
 	}
 
 	if m := reOpenTunnelErr.FindStringSubmatch(line); len(m) >= 2 {
+		h.mu.Lock()
+		h.cancelPendingXtcpLocked()
+		h.mu.Unlock()
 		h.emitLog("warn", "打开 P2P 隧道失败，准备回退 stcp: "+strings.TrimSpace(m[1]))
 		return
 	}
 
 	if m := reMakeHoleEr.FindStringSubmatch(line); len(m) >= 2 {
 		errTxt := strings.TrimSpace(m[1])
+		isStunPrepareTimeout := strings.Contains(line, "nathole prepare error") &&
+			strings.Contains(strings.ToLower(errTxt), "wait response from stun server timeout")
 		h.mu.Lock()
 		mode := h.mode
+		hasUserConn := h.hasUserConn
 		local := h.localAddr
 		remote := h.remote
 		nat := h.natType
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		onStunTimeout := h.onStunPrepareTimeout
 		h.mu.Unlock()
+		if isStunPrepareTimeout && mode == "ready" && !hasUserConn && onStunTimeout != nil && onStunTimeout() {
+			h.emitLog("warn", "首轮 STUN 探测因 UDP 偶发丢包超时，正在跳过冷却期立即重试 P2P 打洞: "+errTxt)
+			h.emitState("ready", "p2p_stun_retry", local, remote, nat, proto, wireProto, tlsVer, "首轮 STUN 探测偶发超时，正在立即重试 P2P 直连...")
+			return
+		}
 		h.emitLog("warn", "P2P 打洞尝试未成功，将在连接时自动回退 stcp: "+errTxt)
 		// Signal early prewarm failure so UI does not waste the rest of the 4s prewarm window
 		// while FRP's processTunnelStartEvents is sleeping for its 10s cooldown.

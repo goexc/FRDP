@@ -84,6 +84,22 @@ func buildVisitorFRPConfigsWithTransport(
 	overrideStun string,
 	dialTimeoutSec int64,
 ) (*v1.ClientCommonConfig, []v1.VisitorConfigurer, error) {
+	return buildVisitorFRPConfigsWithOptions(req, bindAddr, bindPort, overrideProto, overrideWireProto, overrideStun, dialTimeoutSec, visitorXtcpMinRetryInterval)
+}
+
+func buildVisitorFRPConfigsWithOptions(
+	req schema.VisitorRequest,
+	bindAddr string,
+	bindPort int,
+	overrideProto string,
+	overrideWireProto string,
+	overrideStun string,
+	dialTimeoutSec int64,
+	xtcpMinRetryInterval int,
+) (*v1.ClientCommonConfig, []v1.VisitorConfigurer, error) {
+	if xtcpMinRetryInterval <= 0 {
+		xtcpMinRetryInterval = visitorXtcpMinRetryInterval
+	}
 	h := req.Host
 	if strings.TrimSpace(h.RelayAddr) == "" || h.RelayPort <= 0 {
 		return nil, nil, fmt.Errorf("无效的中转服务器地址或端口")
@@ -197,7 +213,7 @@ func buildVisitorFRPConfigsWithTransport(
 			},
 			Protocol:          "quic",
 			KeepTunnelOpen:    h.KeepTunnelOpen,
-			MinRetryInterval:  visitorXtcpMinRetryInterval,
+			MinRetryInterval:  xtcpMinRetryInterval,
 			MaxRetriesAnHour:  visitorXtcpMaxRetriesAnHour,
 			FallbackTo:        stcpFallbackName,
 			FallbackTimeoutMs: fallbackMs,
@@ -247,8 +263,10 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 	if effectiveStun == "" {
 		effectiveStun = schema.DefaultStunServer
 	}
+	stunReachable := false
 	if !req.ForceRelayOnly {
-		resolvedStun, stunFellBack := ResolveEffectiveStunServer(effectiveStun, schema.DefaultStunServer)
+		resolvedStun, stunFellBack, reachable := ResolveEffectiveStunServerWithStatus(effectiveStun, schema.DefaultStunServer)
+		stunReachable = reachable
 		if stunFellBack && emitter != nil {
 			emitter.Log("warn", fmt.Sprintf("自建 STUN (%s) 探测不可达，本次会话已自动回退至公共 STUN (%s) 以保障 P2P 打洞。", effectiveStun, resolvedStun))
 		}
@@ -283,10 +301,12 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		var (
-			reasonMu         sync.Mutex
-			bindErrMsg       string
-			midSessionSwitch bool
-			offlineTimer     *time.Timer
+			reasonMu          sync.Mutex
+			bindErrMsg        string
+			midSessionSwitch  bool
+			stunFastRetryUsed bool
+			offlineTimer      *time.Timer
+			reloadWg          sync.WaitGroup
 		)
 		stopOfflineTimer := func() {
 			reasonMu.Lock()
@@ -367,10 +387,53 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 			return err
 		}
 
+		// When STUN was already verified healthy at startup, a first-round nathole prepare STUN timeout
+		// (before any RDP client connects) is typically transient single-packet UDP loss (e.g. Clash TUN cold path).
+		// Reload only the xtcp visitor once with a distinct MinRetryInterval so FRP immediately restarts
+		// makeNatHole() instead of sleeping through its hardcoded 10s cooldown.
+		var closingService bool
+		if !req.ForceRelayOnly && req.Host.KeepTunnelOpen && stunReachable {
+			curBindPort := bindPort
+			curProto := proto
+			curDialTimeout := dialTimeout
+			hook.SetOnStunPrepareTimeout(func() bool {
+				_, retryVisitors, buildErr := buildVisitorFRPConfigsWithOptions(
+					req, bindAddr, curBindPort, curProto, wireProto, effectiveStun, curDialTimeout, visitorXtcpMinRetryInterval+1,
+				)
+				if buildErr != nil {
+					return false
+				}
+
+				reasonMu.Lock()
+				if stunFastRetryUsed || closingService || attemptCtx.Err() != nil {
+					reasonMu.Unlock()
+					return false
+				}
+				stunFastRetryUsed = true
+				reloadWg.Add(1)
+				reasonMu.Unlock()
+
+				go func() {
+					defer reloadWg.Done()
+					if attemptCtx.Err() != nil {
+						return
+					}
+					if uerr := svr.UpdateAllConfigurer(nil, retryVisitors); uerr != nil && emitter != nil {
+						emitter.Log("warn", fmt.Sprintf("快速重载 xtcp 访客以跳过冷却期失败: %v", uerr))
+					}
+				}()
+				return true
+			})
+		}
+
 		closeDone := make(chan struct{})
 		go func() {
 			defer close(closeDone)
 			<-attemptCtx.Done()
+			reasonMu.Lock()
+			closingService = true
+			reasonMu.Unlock()
+			reloadWg.Wait()
 			svr.Close()
 		}()
 

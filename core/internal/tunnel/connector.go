@@ -278,15 +278,67 @@ func IsQuicTransportFallbackEligible(err error) bool {
 	return true
 }
 
+func doStunBindingWithRetry(
+	conn *net.UDPConn,
+	stClient *stun.Client,
+	target *net.UDPAddr,
+	totalTimeout time.Duration,
+	maxAttempts int,
+) (stun.BindingResponse, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if totalTimeout <= 0 {
+		totalTimeout = 1200 * time.Millisecond
+	}
+	tx, err := stun.NewBindingTransaction(target)
+	if err != nil {
+		return stun.BindingResponse{}, err
+	}
+
+	overallDeadline := time.Now().Add(totalTimeout)
+	perAttempt := totalTimeout / time.Duration(maxAttempts)
+	if perAttempt < 350*time.Millisecond {
+		perAttempt = 350 * time.Millisecond
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		remaining := time.Until(overallDeadline)
+		if remaining <= 0 {
+			break
+		}
+		stepTimeout := perAttempt
+		if attempt == maxAttempts-1 || stepTimeout > remaining {
+			stepTimeout = remaining
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(stepTimeout))
+		resp, err := stClient.Do(tx)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			return stun.BindingResponse{}, err
+		}
+	}
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
+	}
+	return stun.BindingResponse{}, lastErr
+}
+
 // QuickCheckStunReachable tests whether stunServer responds to a two-step RFC 5780 STUN Binding
-// request within timeout. Used for fast runtime fallback when a self-hosted STUN becomes unreachable.
+// request within timeout (with 2-attempt UDP retransmission per step to absorb transient packet loss
+// and warm up Clash TUN / router UDP mappings).
 func QuickCheckStunReachable(stunServer string, timeout time.Duration) bool {
 	target := strings.TrimSpace(stunServer)
 	if target == "" {
 		return false
 	}
 	if timeout <= 0 {
-		timeout = 1200 * time.Millisecond
+		timeout = 1400 * time.Millisecond
 	}
 	conn, err := net.ListenUDP("udp4", nil)
 	if err != nil {
@@ -302,46 +354,49 @@ func QuickCheckStunReachable(stunServer string, timeout time.Duration) bool {
 	if err != nil {
 		return false
 	}
-	tx1, err := stun.NewBindingTransaction(primaryAddr)
-	if err != nil {
-		return false
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	resp1, err := stClient.Do(tx1)
+	resp1, err := doStunBindingWithRetry(conn, stClient, primaryAddr, timeout, 2)
 	if err != nil || resp1.MappedAddr == nil || resp1.OtherAddr == nil {
 		return false
 	}
-	tx2, err := stun.NewBindingTransaction(resp1.OtherAddr)
-	if err != nil {
-		return false
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	resp2, err := stClient.Do(tx2)
+	resp2, err := doStunBindingWithRetry(conn, stClient, resp1.OtherAddr, timeout, 2)
 	return err == nil && resp2.MappedAddr != nil
+}
+
+// ResolveEffectiveStunServerWithStatus verifies and warms up the configured STUN server with
+// fast UDP retries; if a custom/self-hosted STUN is unreachable while fallbackStun is reachable,
+// transparently falls back for the current session (Plan A style). Also reports whether the
+// resulting STUN server responded healthy (used to distinguish transient single-packet drops
+// from networks where UDP STUN is completely blocked).
+func ResolveEffectiveStunServerWithStatus(configuredStun, defaultStun string) (effective string, fellBack bool, reachable bool) {
+	cfg := strings.TrimSpace(configuredStun)
+	def := strings.TrimSpace(defaultStun)
+	if cfg == "" {
+		cfg = def
+	}
+	if cfg == "" {
+		return "", false, false
+	}
+	// Never add extra delay or override when using loopback (unit/E2E tests).
+	if host, _, err := net.SplitHostPort(cfg); err == nil && IsLoopbackIP(host) {
+		return cfg, false, false
+	}
+	if strings.EqualFold(cfg, def) {
+		return cfg, false, QuickCheckStunReachable(cfg, 1400*time.Millisecond)
+	}
+	if QuickCheckStunReachable(cfg, 1400*time.Millisecond) {
+		return cfg, false, true
+	}
+	if def != "" && QuickCheckStunReachable(def, 1400*time.Millisecond) {
+		return def, true, true
+	}
+	return cfg, false, false
 }
 
 // ResolveEffectiveStunServer verifies a custom/self-hosted STUN server quickly; if unreachable
 // while fallbackStun is reachable, transparently falls back for the current session (Plan A style).
 func ResolveEffectiveStunServer(configuredStun, defaultStun string) (effective string, fellBack bool) {
-	cfg := strings.TrimSpace(configuredStun)
-	def := strings.TrimSpace(defaultStun)
-	if cfg == "" {
-		return def, false
-	}
-	// Never add extra delay or override when using loopback (unit/E2E tests) or already using default STUN.
-	if strings.EqualFold(cfg, def) {
-		return cfg, false
-	}
-	if host, _, err := net.SplitHostPort(cfg); err == nil && IsLoopbackIP(host) {
-		return cfg, false
-	}
-	if QuickCheckStunReachable(cfg, 1200*time.Millisecond) {
-		return cfg, false
-	}
-	if def != "" && QuickCheckStunReachable(def, 1200*time.Millisecond) {
-		return def, true
-	}
-	return cfg, false
+	effective, fellBack, _ = ResolveEffectiveStunServerWithStatus(configuredStun, defaultStun)
+	return effective, fellBack
 }
 
 // ProbeFRPHandshake executes a strict, race-free FRP TLS (pinned CA) + WireProtocol v2 + Token Login handshake
