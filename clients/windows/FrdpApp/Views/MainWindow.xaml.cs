@@ -84,14 +84,19 @@ public partial class MainWindow : Window
     private string _pinnedSshFingerprint = string.Empty;
 
     private const int PrewarmP2PDelayMs = 4000;
+    private const int StunRetryPrewarmDelayMs = 3500;
+    private const int P2PSwitchTakeoverWaitMs = 25000;
     private const int AutoDisconnectGraceSeconds = 15;
 
     private string _activeLocalEndpoint = string.Empty;
     private bool _autoLaunchPending;
     private bool _mstscLaunchedForSession;
     private bool _prewarmScheduled;
+    private bool _stunRetryInProgress;
     private bool _hasFallenBackToRelay;
     private bool _p2pReadyInBackground;
+    private bool _p2pSwitchInProgress;
+    private int _p2pSwitchNewPid;
     private string _p2pBackgroundRemoteAddr = string.Empty;
     private bool _sessionForceRelay;
     private bool _sessionKeepTunnelOpen = true;
@@ -108,13 +113,16 @@ public partial class MainWindow : Window
     private string _liveTunnelMessage = "点击下方按钮将自动建立安全加密隧道并启动 Windows 远程桌面。";
     private long _tunnelSessionId;
     private int _activeMstscCount;
+    private readonly HashSet<int> _trackedMstscPids = [];
     private HostConnectionInfo? _connectingHost;
     private CancellationTokenSource? _prewarmCts;
+    private CancellationTokenSource? _p2pSwitchCts;
     private CancellationTokenSource? _autoDisconnectCts;
     private CancellationTokenSource? _deployOpCts;
 
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ToolStripMenuItem? _trayRemoteStatusItem;
+    private Forms.ToolStripMenuItem? _traySwitchP2PItem;
     private Forms.ToolStripMenuItem? _trayDisconnectItem;
     private Forms.ToolStripMenuItem? _trayCancelUpgradeItem;
     private Icon? _trayAppIcon;
@@ -218,6 +226,17 @@ public partial class MainWindow : Window
         _trayRemoteStatusItem.Font = _trayBoldFont;
         openItem.Click += (_, _) => RunOnUi(RestoreFromTray);
 
+        _traySwitchP2PItem = new Forms.ToolStripMenuItem("立即切换 P2P 直连（保留桌面）") { Visible = false };
+        _traySwitchP2PItem.ForeColor = System.Drawing.Color.FromArgb(5, 150, 105);
+        _traySwitchP2PItem.Font = _trayBoldFont;
+        _traySwitchP2PItem.Click += (_, _) => RunOnUi(() =>
+        {
+            if (_engine.IsVisitorRunning && _p2pReadyInBackground && !_p2pSwitchInProgress)
+            {
+                LaunchMstscAndTrack(_tunnelSessionId, isAutoLaunch: false);
+            }
+        });
+
         _trayDisconnectItem = new Forms.ToolStripMenuItem("断开当前隧道") { Enabled = false };
         _trayDisconnectItem.Click += (_, _) => RunOnUi(() => OnDisconnectClick(this, new RoutedEventArgs()));
 
@@ -244,6 +263,7 @@ public partial class MainWindow : Window
 
         menu.Items.Add(_trayRemoteStatusItem);
         menu.Items.Add(openItem);
+        menu.Items.Add(_traySwitchP2PItem);
         menu.Items.Add(_trayDisconnectItem);
         menu.Items.Add(_trayCancelUpgradeItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -337,6 +357,7 @@ public partial class MainWindow : Window
         }
 
         _prewarmCts?.Cancel();
+        CancelP2PSwitchMonitor();
         CancelAutoDisconnectTimer();
         EndDeployOpCts(cancelFirst: true);
         StopUpgradeTimer();
@@ -560,7 +581,8 @@ public partial class MainWindow : Window
         {
             BtnConnectMstsc.Visibility = Visibility.Collapsed;
             BtnLaunchMstscNow.Visibility = Visibility.Visible;
-            BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+            BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint) && !_p2pSwitchInProgress;
+            UpdateLaunchMstscButtonAppearance();
             BtnDisconnect.Content = "断开连接";
             BtnDisconnect.Visibility = Visibility.Visible;
             BtnConnectOnly.IsEnabled = false;
@@ -768,6 +790,7 @@ public partial class MainWindow : Window
         {
             _tunnelSessionId++;
             _prewarmCts?.Cancel();
+            CancelP2PSwitchMonitor();
             CancelAutoDisconnectTimer();
             _engine.StopVisitor();
             ResetTunnelUi($"已删除「{h.Name}」并自动断开远程隧道。");
@@ -790,6 +813,7 @@ public partial class MainWindow : Window
     {
         _tunnelSessionId++;
         _prewarmCts?.Cancel();
+        CancelP2PSwitchMonitor();
         CancelAutoDisconnectTimer();
         _engine.StopVisitor();
         ResetTunnelUi("已断开远程隧道。");
@@ -811,13 +835,17 @@ public partial class MainWindow : Window
         long sessionId = ++_tunnelSessionId;
         _prewarmCts?.Cancel();
         _prewarmCts = new CancellationTokenSource();
+        CancelP2PSwitchMonitor();
         CancelAutoDisconnectTimer();
         _connectingHost = host;
         _autoLaunchPending = autoLaunchMstsc;
         _mstscLaunchedForSession = false;
         _prewarmScheduled = false;
+        _stunRetryInProgress = false;
         _hasFallenBackToRelay = false;
         _p2pReadyInBackground = false;
+        _p2pSwitchInProgress = false;
+        _p2pSwitchNewPid = 0;
         _p2pBackgroundRemoteAddr = string.Empty;
         _sessionForceRelay = ChkForceRelay.IsChecked == true;
         _sessionKeepTunnelOpen = host.KeepTunnelOpen;
@@ -825,11 +853,13 @@ public partial class MainWindow : Window
         _sessionWireProtocol = "v2";
         _sessionTlsVerified = true;
         _activeMstscCount = 0;
+        _trackedMstscPids.Clear();
         _activeLocalEndpoint = string.Empty;
 
         BtnConnectMstsc.Visibility = Visibility.Collapsed;
         BtnLaunchMstscNow.Visibility = Visibility.Visible;
         BtnLaunchMstscNow.IsEnabled = false;
+        UpdateLaunchMstscButtonAppearance();
         BtnDisconnect.Visibility = Visibility.Visible;
         BtnConnectOnly.IsEnabled = false;
 
@@ -927,12 +957,19 @@ public partial class MainWindow : Window
             }
             if (!string.IsNullOrWhiteSpace(ev.Message) && _autoDisconnectCts is null)
             {
-                SetLiveTunnelMessage(ev.Message);
+                bool skipStunReloadReadyMsg = _stunRetryInProgress
+                    && string.Equals(ev.State, "ready", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(ev.Step, "visitor_ready", StringComparison.OrdinalIgnoreCase);
+                if (!skipStunReloadReadyMsg)
+                {
+                    SetLiveTunnelMessage(ev.Message);
+                }
             }
 
             switch (ev.State)
             {
                 case "connecting":
+                    _stunRetryInProgress = false;
                     if (string.Equals(ev.Step, "proto_fallback_tcp", StringComparison.OrdinalIgnoreCase))
                     {
                         SetTunnelBadge("TCP 回退重连中...", "WarningBg", "WarningText");
@@ -942,10 +979,18 @@ public partial class MainWindow : Window
                              string.Equals(ev.Step, "login_retry", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(ev.Step, "reconnecting", StringComparison.OrdinalIgnoreCase))
                     {
+                        CancelP2PSwitchMonitor();
                         _p2pReadyInBackground = false;
+                        _p2pSwitchInProgress = false;
+                        _p2pSwitchNewPid = 0;
                         _p2pBackgroundRemoteAddr = string.Empty;
                         _liveRemoteAddrText = "-";
-                        if (isSelected) TxtLiveRemoteAddr.Text = "-";
+                        if (isSelected)
+                        {
+                            TxtLiveRemoteAddr.Text = "-";
+                            BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+                        }
+                        UpdateLaunchMstscButtonAppearance();
                         SetTunnelBadge("中转重连中...", "WarningBg", "WarningText");
                         SetSidebarTunnel("主动连接：重连中", DotWarning, _connectingHost?.Name);
                     }
@@ -959,10 +1004,28 @@ public partial class MainWindow : Window
                 case "ready":
                     if (isSelected)
                     {
-                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint) && !_p2pSwitchInProgress;
+                    }
+                    if (string.Equals(ev.Step, "p2p_stun_retry", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _stunRetryInProgress = true;
+                        if (!_hasFallenBackToRelay && !_p2pReadyInBackground)
+                        {
+                            SetTunnelBadge("STUN 重试中...", "BrandSoftBg", "BrandPrimary");
+                            SetSidebarTunnel("主动连接：P2P 重试", DotBrand, _connectingHost?.Name);
+                        }
+                        if (_autoLaunchPending && !_mstscLaunchedForSession)
+                        {
+                            ReschedulePrewarmLaunch(
+                                sessionId,
+                                StunRetryPrewarmDelayMs,
+                                $"首轮 STUN 探测偶发超时，正在立即重试连向「{_connectingHost?.Name}」的 P2P 直连（最多再等 {StunRetryPrewarmDelayMs / 1000} 秒后自动打开桌面）...");
+                        }
+                        break;
                     }
                     if (string.Equals(ev.Step, "p2p_attempt_failed", StringComparison.OrdinalIgnoreCase))
                     {
+                        _stunRetryInProgress = false;
                         // P2P prewarm attempt already failed and FRP entered its 10s cooldown:
                         // skip the remaining prewarm delay and launch mstsc immediately so STCP fallback takes over smoothly.
                         if (_autoLaunchPending && !_mstscLaunchedForSession)
@@ -972,7 +1035,7 @@ public partial class MainWindow : Window
                         }
                         break;
                     }
-                    if (!_hasFallenBackToRelay && !_p2pReadyInBackground)
+                    if (!_stunRetryInProgress && !_hasFallenBackToRelay && !_p2pReadyInBackground)
                     {
                         SetTunnelBadge(_sessionForceRelay ? "中转就绪" : "P2P 探测中...", "BrandSoftBg", "BrandPrimary");
                         SetSidebarTunnel(_sessionForceRelay ? "主动连接：中转就绪" : "主动连接：P2P 探测", DotBrand, _connectingHost?.Name);
@@ -985,13 +1048,48 @@ public partial class MainWindow : Window
                     break;
 
                 case "p2p_xtcp":
+                    _stunRetryInProgress = false;
                     if (isSelected)
                     {
-                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+                        BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint) && !_p2pSwitchInProgress;
                     }
                     _prewarmCts?.Cancel();
+
+                    if (string.Equals(ev.Step, "p2p_active", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.IsNullOrWhiteSpace(ev.RemoteAddr))
+                        {
+                            _p2pBackgroundRemoteAddr = ev.RemoteAddr;
+                            _liveRemoteAddrText = ev.RemoteAddr;
+                            if (isSelected) TxtLiveRemoteAddr.Text = _liveRemoteAddrText;
+                        }
+                        if (_p2pSwitchInProgress)
+                        {
+                            if (_autoDisconnectCts is null)
+                            {
+                                SetLiveTunnelMessage($"新桌面已通过 P2P 直连 ({ev.RemoteAddr}) 建流，等待会话接管完成后将自动关闭旧中转窗口...");
+                            }
+                            break;
+                        }
+                        // Confirmed active RDP TCP stream flowing directly over XTCP P2P:
+                        // automatically clear any stale "中转中 · 可切 P2P" state (e.g. when mstsc's
+                        // short initial NLA handshake used STCP and its desktop session hit P2P).
+                        bool wasRelayOrPendingSwitch = _hasFallenBackToRelay || _p2pReadyInBackground;
+                        _hasFallenBackToRelay = false;
+                        _p2pReadyInBackground = false;
+                        SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
+                        SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost?.Name);
+                        if (_autoDisconnectCts is null && wasRelayOrPendingSwitch)
+                        {
+                            SetLiveTunnelMessage($"当前远程桌面会话已自动通过 P2P 直连 ({ev.RemoteAddr}) 传输，低延迟运行中。");
+                        }
+                        UpdateLaunchMstscButtonAppearance();
+                        break;
+                    }
+
+                    // step == "p2p_ready": background hole-punching succeeded.
                     // If an active relay RDP session is open (either tracked auto-launched mstsc or user-initiated via Connect Only),
-                    // do not falsely claim the existing TCP stream upgraded in-place; offer 1-click switch via "再次打开桌面".
+                    // do not falsely claim the existing TCP stream upgraded in-place; offer 1-click switch & auto-close.
                     bool existingRelaySessionOpen = _hasFallenBackToRelay && (_activeMstscCount > 0 || !_mstscLaunchedForSession);
                     if (existingRelaySessionOpen)
                     {
@@ -1001,8 +1099,9 @@ public partial class MainWindow : Window
                         SetSidebarTunnel("主动连接：可切 P2P", DotWarning, _connectingHost?.Name);
                         if (_autoDisconnectCts is null)
                         {
-                            SetLiveTunnelMessage($"后台 P2P 打洞已成功 ({ev.RemoteAddr})；当前已打开的桌面仍沿用原加密中转，点击「再次打开桌面」即可切换到 P2P 直连。");
+                            SetLiveTunnelMessage($"后台 P2P 打洞已成功 ({ev.RemoteAddr})；当前已打开的桌面仍沿用原加密中转，点击「立即切换 P2P（保留桌面）」即可无缝接管并自动关闭旧窗口。");
                         }
+                        UpdateLaunchMstscButtonAppearance();
                     }
                     else
                     {
@@ -1010,6 +1109,7 @@ public partial class MainWindow : Window
                         _p2pReadyInBackground = false;
                         SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
                         SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost?.Name);
+                        UpdateLaunchMstscButtonAppearance();
                         if (_autoLaunchPending && !_mstscLaunchedForSession)
                         {
                             LaunchMstscOnce(sessionId);
@@ -1018,10 +1118,12 @@ public partial class MainWindow : Window
                     break;
 
                 case "p2p_lost":
+                    _stunRetryInProgress = false;
                     _p2pReadyInBackground = false;
                     _p2pBackgroundRemoteAddr = string.Empty;
                     _liveRemoteAddrText = "-";
                     if (isSelected) TxtLiveRemoteAddr.Text = "-";
+                    UpdateLaunchMstscButtonAppearance();
                     if (_hasFallenBackToRelay)
                     {
                         SetTunnelBadge("加密中转 · 已加密", "WarningBg", "WarningText");
@@ -1035,8 +1137,12 @@ public partial class MainWindow : Window
                     break;
 
                 case "relay_stcp":
+                    _stunRetryInProgress = false;
+                    CancelP2PSwitchMonitor();
                     _hasFallenBackToRelay = true;
                     _p2pReadyInBackground = false;
+                    _p2pSwitchInProgress = false;
+                    _p2pSwitchNewPid = 0;
                     _p2pBackgroundRemoteAddr = string.Empty;
                     _liveRemoteAddrText = "-";
                     if (isSelected)
@@ -1044,6 +1150,7 @@ public partial class MainWindow : Window
                         TxtLiveRemoteAddr.Text = "-";
                         BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
                     }
+                    UpdateLaunchMstscButtonAppearance();
                     SetTunnelBadge("加密中转 · 已加密", "WarningBg", "WarningText");
                     SetSidebarTunnel("主动连接：加密中转", DotWarning, _connectingHost?.Name);
                     break;
@@ -1057,12 +1164,24 @@ public partial class MainWindow : Window
 
     private void SchedulePrewarmLaunch(long sessionId)
     {
-        var ct = _prewarmCts?.Token ?? CancellationToken.None;
         bool shouldPrewarmP2P = !_sessionForceRelay && _sessionKeepTunnelOpen;
         int delayMs = shouldPrewarmP2P ? PrewarmP2PDelayMs : 150;
-        if (shouldPrewarmP2P && _autoDisconnectCts is null)
+        string? statusMsg = shouldPrewarmP2P
+            ? $"隧道已就绪，正在优先探测连向「{_connectingHost?.Name}」的 P2P 直连（最多等待 {PrewarmP2PDelayMs / 1000} 秒后自动打开桌面）..."
+            : null;
+        ReschedulePrewarmLaunch(sessionId, delayMs, statusMsg);
+    }
+
+    private void ReschedulePrewarmLaunch(long sessionId, int delayMs, string? statusMessage)
+    {
+        try { _prewarmCts?.Cancel(); } catch { }
+        try { _prewarmCts?.Dispose(); } catch { }
+        _prewarmCts = new CancellationTokenSource();
+        var ct = _prewarmCts.Token;
+
+        if (!string.IsNullOrWhiteSpace(statusMessage) && _autoDisconnectCts is null)
         {
-            SetLiveTunnelMessage($"隧道已就绪，正在优先探测连向「{_connectingHost?.Name}」的 P2P 直连（最多等待 {PrewarmP2PDelayMs / 1000} 秒后自动打开桌面）...");
+            SetLiveTunnelMessage(statusMessage);
         }
 
         _ = Task.Run(async () =>
@@ -1101,6 +1220,10 @@ public partial class MainWindow : Window
         _mstscLaunchedForSession = true;
         _autoLaunchPending = false;
 
+        bool isOneClickP2PSwitch = !isAutoLaunch && _p2pReadyInBackground && !_p2pSwitchInProgress;
+        List<int> oldRelayPids = isOneClickP2PSwitch ? _trackedMstscPids.ToList() : [];
+        string switchTargetRemote = _p2pBackgroundRemoteAddr;
+
         string preset = IsSelectedHostActiveTunnel()
             ? ((CmbRdpPreset.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? _connectingHost.PreferredPreset ?? "p2p_hq")
             : (!string.IsNullOrWhiteSpace(_connectingHost.PreferredPreset) ? _connectingHost.PreferredPreset : (_data.Preferences?.DefaultRdpPreset ?? "p2p_hq"));
@@ -1118,26 +1241,17 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_p2pReadyInBackground)
-        {
-            _hasFallenBackToRelay = false;
-            _p2pReadyInBackground = false;
-            SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
-            SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost.Name);
-            SetLiveTunnelMessage($"已通过新会话切换至 P2P 直连 ({_p2pBackgroundRemoteAddr}) 并打开远程桌面。");
-        }
-        else if (!isAutoLaunch)
-        {
-            SetLiveTunnelMessage($"已再次打开连向「{_connectingHost.Name}」的远程桌面。");
-        }
-
-        AppendLog("info", isAutoLaunch
-            ? $"隧道已就绪，已自动打开原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）"
-            : $"已唤起原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）");
-
+        int? launchedPid = null;
         if (proc is not null)
         {
+            try
+            {
+                launchedPid = proc.Id;
+                _trackedMstscPids.Add(proc.Id);
+            }
+            catch { }
             _activeMstscCount++;
+            int pidForWait = launchedPid ?? 0;
             _ = Task.Run(async () =>
             {
                 try
@@ -1152,19 +1266,271 @@ public partial class MainWindow : Window
 
                 try
                 {
-                    await Dispatcher.InvokeAsync(() => OnTrackedMstscExited(sessionId));
+                    await Dispatcher.InvokeAsync(() => OnTrackedMstscExited(sessionId, pidForWait));
                 }
                 catch { }
             });
         }
+
+        if (isOneClickP2PSwitch && oldRelayPids.Count > 0 && launchedPid is int newPid && newPid > 0)
+        {
+            _p2pReadyInBackground = false;
+            _p2pSwitchInProgress = true;
+            _p2pSwitchNewPid = newPid;
+            if (IsSelectedHostActiveTunnel())
+            {
+                BtnLaunchMstscNow.IsEnabled = false;
+            }
+            SetTunnelBadge("正在切换 P2P...", "BrandSoftBg", "BrandPrimary");
+            SetSidebarTunnel("主动连接：切换 P2P", DotBrand, _connectingHost.Name);
+            SetLiveTunnelMessage($"正在通过 P2P 直连 ({switchTargetRemote}) 打开新桌面接管当前会话，接管成功后将自动关闭旧中转窗口...");
+            UpdateLaunchMstscButtonAppearance();
+            AppendLog("info", $"开始一键切换至 P2P 直连 ({switchTargetRemote})：新 mstsc PID={newPid}，待自动清理旧中转窗口 PID=[{string.Join(", ", oldRelayPids)}]");
+            StartP2PSwitchTakeoverMonitor(sessionId, newPid, oldRelayPids, _activeLocalEndpoint, switchTargetRemote);
+            return;
+        }
+
+        if (_p2pReadyInBackground)
+        {
+            _hasFallenBackToRelay = false;
+            _p2pReadyInBackground = false;
+            SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
+            SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost.Name);
+            SetLiveTunnelMessage($"已通过新会话切换至 P2P 直连 ({switchTargetRemote}) 并打开远程桌面。");
+            UpdateLaunchMstscButtonAppearance();
+        }
+        else if (!isAutoLaunch)
+        {
+            SetLiveTunnelMessage($"已再次打开连向「{_connectingHost.Name}」的远程桌面。");
+        }
+
+        AppendLog("info", isAutoLaunch
+            ? $"隧道已就绪，已自动打开原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）"
+            : $"已唤起原生 mstsc.exe -> {_activeLocalEndpoint}（预设：{preset}）");
     }
 
-    private void OnTrackedMstscExited(long sessionId)
+    private void StartP2PSwitchTakeoverMonitor(
+        long sessionId,
+        int newPid,
+        List<int> oldRelayPids,
+        string localEndpoint,
+        string targetRemote)
+    {
+        CancelP2PSwitchMonitor();
+        var cts = new CancellationTokenSource();
+        _p2pSwitchCts = cts;
+        var ct = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            var remainingOld = new List<int>(oldRelayPids);
+            var sw = Stopwatch.StartNew();
+            DateTime? newEstablishedSince = null;
+            int closedCount = 0;
+
+            try
+            {
+                while (!ct.IsCancellationRequested && sw.ElapsedMilliseconds < P2PSwitchTakeoverWaitMs)
+                {
+                    await Task.Delay(350, ct);
+
+                    if (!IsProcessAlive(newPid))
+                    {
+                        RunOnUi(() => OnP2PSwitchAborted(sessionId, newPid, targetRemote));
+                        return;
+                    }
+
+                    bool newEstab = TcpConnectionHelper.HasEstablishedTcpTo(newPid, localEndpoint);
+                    if (newEstab)
+                    {
+                        newEstablishedSince ??= DateTime.UtcNow;
+                    }
+                    else
+                    {
+                        newEstablishedSince = null;
+                    }
+
+                    // Only close an old relay mstsc window once the new P2P mstsc holds a continuous Established TCP stream
+                    // for >= 500ms AND the old relay mstsc has lost its Established TCP stream (confirming remote RDP takeover),
+                    // preventing any accidental termination if the user is still typing credentials or cancels.
+                    if (newEstab && newEstablishedSince.HasValue && (DateTime.UtcNow - newEstablishedSince.Value).TotalMilliseconds >= 500)
+                    {
+                        for (int i = remainingOld.Count - 1; i >= 0; i--)
+                        {
+                            int oldPid = remainingOld[i];
+                            if (!IsProcessAlive(oldPid))
+                            {
+                                remainingOld.RemoveAt(i);
+                                continue;
+                            }
+                            if (!TcpConnectionHelper.HasEstablishedTcpTo(oldPid, localEndpoint))
+                            {
+                                if (CloseMstscProcessSafely(oldPid))
+                                {
+                                    closedCount++;
+                                }
+                                remainingOld.RemoveAt(i);
+                            }
+                        }
+
+                        if (remainingOld.Count == 0)
+                        {
+                            int totalClosed = closedCount;
+                            RunOnUi(() => OnP2PSwitchCompleted(sessionId, newPid, targetRemote, totalClosed, oldWindowsRemaining: false));
+                            return;
+                        }
+                    }
+                }
+
+                if (ct.IsCancellationRequested) return;
+
+                bool finalNewEstab = IsProcessAlive(newPid) && TcpConnectionHelper.HasEstablishedTcpTo(newPid, localEndpoint);
+                int finalClosed = closedCount;
+                RunOnUi(() =>
+                {
+                    if (finalNewEstab)
+                    {
+                        OnP2PSwitchCompleted(sessionId, newPid, targetRemote, finalClosed, oldWindowsRemaining: remainingOld.Count > 0);
+                    }
+                    else
+                    {
+                        OnP2PSwitchAborted(sessionId, newPid, targetRemote, timedOut: true);
+                    }
+                });
+            }
+            catch (TaskCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    private void OnP2PSwitchCompleted(long sessionId, int newPid, string targetRemote, int closedCount, bool oldWindowsRemaining)
+    {
+        if (sessionId != _tunnelSessionId || !_p2pSwitchInProgress || _p2pSwitchNewPid != newPid)
+            return;
+
+        CancelP2PSwitchMonitor();
+        _p2pSwitchInProgress = false;
+        _p2pSwitchNewPid = 0;
+        _hasFallenBackToRelay = false;
+        _p2pReadyInBackground = false;
+        if (IsSelectedHostActiveTunnel())
+        {
+            BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+        }
+        SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
+        SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost?.Name);
+        UpdateLaunchMstscButtonAppearance();
+
+        string msg = oldWindowsRemaining
+            ? $"已切换至 P2P 直连 ({targetRemote})；旧桌面仍保持独立会话未强制关闭，可按需手动关闭。"
+            : (closedCount > 0
+                ? $"已切换至 P2P 直连 ({targetRemote})，并自动关闭了 {closedCount} 个旧中转窗口。"
+                : $"已切换至 P2P 直连 ({targetRemote}) 并接管远程桌面。");
+        SetLiveTunnelMessage(msg);
+        AppendLog("info", msg);
+    }
+
+    private void OnP2PSwitchAborted(long sessionId, int newPid, string targetRemote, bool timedOut = false)
+    {
+        if (sessionId != _tunnelSessionId || !_p2pSwitchInProgress || _p2pSwitchNewPid != newPid)
+            return;
+
+        CancelP2PSwitchMonitor();
+        _p2pSwitchInProgress = false;
+        _p2pSwitchNewPid = 0;
+        if (IsSelectedHostActiveTunnel())
+        {
+            BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
+        }
+
+        if (_trackedMstscPids.Count > 0)
+        {
+            _hasFallenBackToRelay = true;
+            _p2pReadyInBackground = true;
+            _p2pBackgroundRemoteAddr = targetRemote;
+            SetTunnelBadge("中转中 · 可切 P2P", "WarningBg", "WarningText");
+            SetSidebarTunnel("主动连接：可切 P2P", DotWarning, _connectingHost?.Name);
+            string msg = timedOut
+                ? "等待新 P2P 桌面接管超时，已保留原加密中转窗口；可随时再次点击「立即切换 P2P（保留桌面）」。"
+                : "新 P2P 桌面窗口已关闭，已保留原加密中转桌面；可随时再次点击「立即切换 P2P（保留桌面）」。";
+            SetLiveTunnelMessage(msg);
+            AppendLog("warn", msg);
+        }
+        UpdateLaunchMstscButtonAppearance();
+    }
+
+    private void CancelP2PSwitchMonitor()
+    {
+        if (_p2pSwitchCts is null) return;
+        try { _p2pSwitchCts.Cancel(); } catch { }
+        try { _p2pSwitchCts.Dispose(); } catch { }
+        _p2pSwitchCts = null;
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool CloseMstscProcessSafely(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (proc.HasExited) return true;
+            if (!string.Equals(proc.ProcessName, "mstsc", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            try
+            {
+                if (proc.CloseMainWindow() && proc.WaitForExit(500))
+                    return true;
+            }
+            catch { }
+
+            if (!proc.HasExited)
+            {
+                proc.Kill();
+                proc.WaitForExit(1000);
+            }
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void OnTrackedMstscExited(long sessionId, int exitedPid)
     {
         if (sessionId != _tunnelSessionId || !_engine.IsVisitorRunning)
             return;
 
+        if (exitedPid > 0)
+        {
+            _trackedMstscPids.Remove(exitedPid);
+        }
         _activeMstscCount = Math.Max(0, _activeMstscCount - 1);
+
+        if (_p2pSwitchInProgress && exitedPid > 0 && exitedPid == _p2pSwitchNewPid)
+        {
+            OnP2PSwitchAborted(sessionId, exitedPid, _p2pBackgroundRemoteAddr);
+        }
+
         if (_activeMstscCount > 0)
             return;
 
@@ -1244,6 +1610,7 @@ public partial class MainWindow : Window
     private void ResetTunnelUi(string message)
     {
         _prewarmCts?.Cancel();
+        CancelP2PSwitchMonitor();
         CancelAutoDisconnectTimer();
         _connectingHost = null;
         BtnConnectMstsc.Content = "连接远程桌面";
@@ -1256,8 +1623,11 @@ public partial class MainWindow : Window
         _autoLaunchPending = false;
         _mstscLaunchedForSession = false;
         _prewarmScheduled = false;
+        _stunRetryInProgress = false;
         _hasFallenBackToRelay = false;
         _p2pReadyInBackground = false;
+        _p2pSwitchInProgress = false;
+        _p2pSwitchNewPid = 0;
         _p2pBackgroundRemoteAddr = string.Empty;
         _sessionForceRelay = false;
         _sessionKeepTunnelOpen = true;
@@ -1269,10 +1639,12 @@ public partial class MainWindow : Window
         _liveNatTypeText = "-";
         _liveTransportText = "-";
         _activeMstscCount = 0;
+        _trackedMstscPids.Clear();
         _liveBadgeText = "未连接";
         _liveBadgeBgKey = "NeutralPillBg";
         _liveBadgeFgKey = "TextSecondary";
         _liveTunnelMessage = message;
+        UpdateLaunchMstscButtonAppearance();
         ApplyTunnelBadge(_liveBadgeText, _liveBadgeBgKey, _liveBadgeFgKey);
         TxtLiveLocalAddr.Text = "-";
         TxtLiveRemoteAddr.Text = "-";
@@ -1280,6 +1652,30 @@ public partial class MainWindow : Window
         TxtLiveTransport.Text = "-";
         TxtTunnelMessage.Text = message;
         SetSidebarTunnel("主动连接：未连接", DotNeutral, targetHostName: null);
+    }
+
+    private void UpdateLaunchMstscButtonAppearance()
+    {
+        if (_p2pSwitchInProgress)
+        {
+            BtnLaunchMstscNow.Content = "正在切换 P2P...";
+            BtnLaunchMstscNow.ToolTip = "正在通过 P2P 直连打开新桌面接管当前会话，接管完成后将自动关闭旧中转窗口。";
+        }
+        else if (_p2pReadyInBackground)
+        {
+            BtnLaunchMstscNow.Content = "立即切换 P2P（保留桌面）";
+            BtnLaunchMstscNow.ToolTip = "通过已打通的 P2P 通道打开新桌面无缝接管当前会话，并自动关闭旧中转窗口（远端已打开的程序和窗口均保留）。";
+        }
+        else
+        {
+            BtnLaunchMstscNow.Content = "再次打开桌面";
+            BtnLaunchMstscNow.ToolTip = "重新打开一个指向当前加密隧道的 Windows 远程桌面窗口。";
+        }
+
+        if (_traySwitchP2PItem is not null)
+        {
+            _traySwitchP2PItem.Visible = _engine.IsVisitorRunning && _p2pReadyInBackground && !_p2pSwitchInProgress;
+        }
     }
 
     private void SetLiveTunnelMessage(string message)
