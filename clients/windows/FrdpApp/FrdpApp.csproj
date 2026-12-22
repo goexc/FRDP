@@ -13,7 +13,7 @@
     <RootNamespace>FrdpApp</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\frdp.ico</ApplicationIcon>
-    <Version>2.0.0</Version>
+    <Version>2.0.1</Version>
     <Product>FRDP 远程桌面穿透工具</Product>
     <Description>基于 FRP xtcp/stcp 与 Windows 原生 RDP 的一体化穿透部署与连接工具</Description>
   </PropertyGroup>
