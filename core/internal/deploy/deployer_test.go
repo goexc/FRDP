@@ -2,9 +2,12 @@ package deploy
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +21,7 @@ import (
 	"github.com/fatedier/frp/server"
 
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 )
 
 func TestRenderFrpsTomlAndSystemd(t *testing.T) {
@@ -206,7 +210,9 @@ func TestRenderStunScriptAndSystemdUnit(t *testing.T) {
 	script := RenderStunScript()
 	for _, want := range []string{
 		"#!/usr/bin/env python3",
-		"from typing import Optional, Tuple",
+		"from typing import Optional, Set, Tuple",
+		"class StunWindowStats:",
+		"stun_window",
 		"MAGIC_COOKIE = 0x2112A442",
 		"ATTR_XOR_MAPPED_ADDRESS = 0x0020",
 		"ATTR_OTHER_ADDRESS = 0x802C",
@@ -764,5 +770,237 @@ func TestParallelProbeRelayWithPinnedTLSAndSTUN(t *testing.T) {
 	})
 	if noCARes.TCPOK || noCARes.QUICOK || noCARes.TlsVerified || !strings.Contains(noCARes.Summary, "TLS CA") {
 		t.Fatalf("expected ProbeRelay without CA to fail cleanly with TLS CA error, got %+v", noCARes)
+	}
+}
+
+func TestResolveValidateAndRenderTelemetryService(t *testing.T) {
+	if ShouldDeployTelemetry(schema.DeployRequest{}) {
+		t.Fatalf("ShouldDeployTelemetry must default to false when nil")
+	}
+	yes := true
+	if !ShouldDeployTelemetry(schema.DeployRequest{DeployTelemetry: &yes}) {
+		t.Fatalf("ShouldDeployTelemetry must be true when explicitly enabled")
+	}
+	if got := NormalizeFrpsLogLevel("", true); got != "debug" {
+		t.Fatalf("expected debug default when telemetry enabled, got %q", got)
+	}
+	if got := NormalizeFrpsLogLevel("", false); got != "info" {
+		t.Fatalf("expected info default when telemetry disabled, got %q", got)
+	}
+	if got := NormalizeFrpsLogLevel("info", true); got != "info" {
+		t.Fatalf("explicit info must be respected, got %q", got)
+	}
+
+	tp := ResolveTelemetryPort(7100, 7101, 7102, 0)
+	if tp != 7103 {
+		t.Fatalf("expected default telemetry port 7103, got %d", tp)
+	}
+	if err := ValidateTelemetryPort(7100, 7101, 7102, tp); err != nil {
+		t.Fatalf("expected valid telemetry port 7103, got %v", err)
+	}
+	for _, bad := range []int{7100, 7101, 7102, 8080, 443, 3389, 80, 70000} {
+		if err := ValidateTelemetryPort(7100, 7101, 7102, bad); err == nil {
+			t.Fatalf("expected telemetry port %d to be rejected", bad)
+		}
+	}
+
+	tomlDebug := RenderFrpsTomlWithOptions(7100, "tok", RemoteServerCertFile, RemoteServerKeyFile, "debug")
+	if !strings.Contains(tomlDebug, `log.level = "debug"`) {
+		t.Fatalf("expected log.level = debug in frps.toml:\n%s", tomlDebug)
+	}
+
+	script := RenderTelemetryScript()
+	if strings.Contains(script, "bytes | None") || strings.Contains(script, "str | None") {
+		t.Fatalf("frdp-telemetry.py must stay compatible with Python 3.8+")
+	}
+	for _, want := range []string{"/v1/ingest", "X-FRDP-Signature", "X-FRDP-Timestamp", "write-only endpoint", "--self-test"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("frdp-telemetry.py missing %q", want)
+		}
+	}
+
+	unit, err := RenderTelemetrySystemdUnit("/usr/bin/python3", 7103)
+	if err != nil {
+		t.Fatalf("RenderTelemetrySystemdUnit failed: %v", err)
+	}
+	for _, want := range []string{
+		"User=frp-rdp",
+		"StateDirectory=frp-rdp",
+		"ProtectSystem=strict",
+		"ReadOnlyPaths=/etc/frp-rdp /opt/frp-rdp",
+		"--port 7103",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("frdp-telemetry.service missing %q:\n%s", want, unit)
+		}
+	}
+
+	// Verify undeploy cleans telemetry unit/state/firewall rule too.
+	undeploy := RenderUndeployScript(7100, 7101, 7102, 7103)
+	for _, want := range []string{
+		"systemctl disable --now frdp-telemetry.service",
+		"rm -rf /var/lib/frp-rdp",
+		`remove-port="${TELEM_PORT}/tcp"`,
+	} {
+		if !strings.Contains(undeploy, want) {
+			t.Fatalf("undeploy missing %q:\n%s", want, undeploy)
+		}
+	}
+}
+
+func TestPythonTelemetryScriptSelfTestAndLiveIngest(t *testing.T) {
+	pyBin := ""
+	for _, cand := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(cand); err == nil {
+			out, vErr := exec.Command(p, "--version").CombinedOutput()
+			if vErr == nil && strings.Contains(string(out), "Python 3.") {
+				pyBin = p
+				break
+			}
+		}
+	}
+	if pyBin == "" {
+		t.Skip("python3 not installed on build host; skipping live telemetry python test")
+	}
+
+	tmp := t.TempDir()
+	scriptPath := filepath.Join(tmp, "frdp-telemetry.py")
+	if err := os.WriteFile(scriptPath, []byte(RenderTelemetryScript()), 0o700); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	// 1. Run built-in --self-test.
+	out, err := exec.Command(pyBin, scriptPath, "--self-test").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "SELF_TEST_OK") {
+		t.Fatalf("frdp-telemetry.py --self-test failed: err=%v out=%s", err, string(out))
+	}
+
+	// 2. Launch live HTTPS frdp-telemetry.py with generated ECDSA cert + frps.toml token.
+	caPEM, srvPEM, srvKeyPEM, _, err := GenerateRelayTLSBundle("127.0.0.1", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GenerateRelayTLSBundle: %v", err)
+	}
+	wrongCA, _, _, _, _ := GenerateRelayTLSBundle("127.0.0.1", "127.0.0.1")
+
+	certPath := filepath.Join(tmp, "server.crt")
+	keyPath := filepath.Join(tmp, "server.key")
+	tomlPath := filepath.Join(tmp, "frps.toml")
+	dataDir := filepath.Join(tmp, "data")
+	token := "live-telemetry-test-token-0123456789abcdef"
+
+	_ = os.WriteFile(certPath, []byte(srvPEM), 0o644)
+	_ = os.WriteFile(keyPath, []byte(srvKeyPEM), 0o600)
+	_ = os.WriteFile(tomlPath, []byte(RenderFrpsTomlWithOptions(7100, token, certPath, keyPath, "debug")), 0o600)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cmd := exec.Command(pyBin, "-u", scriptPath,
+		"--listen", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--cert", certPath,
+		"--key", keyPath,
+		"--frps-config", tomlPath,
+		"--data-dir", dataDir,
+		"--max-total-mb", "2",
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start frdp-telemetry.py: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+
+	// Wait until live HTTPS endpoint responds to signed probe.
+	ready := false
+	var lastErr string
+	for i := 0; i < 30; i++ {
+		ok, _, errMsg := telemetry.ProbeIngestEndpoint(context.Background(), "127.0.0.1", port, token, caPEM, 500*time.Millisecond)
+		if ok {
+			ready = true
+			break
+		}
+		lastErr = errMsg
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("live frdp-telemetry.py did not become ready: %s", lastErr)
+	}
+
+	// Wrong pinned CA must fail.
+	if okWrong, _, _ := telemetry.ProbeIngestEndpoint(context.Background(), "127.0.0.1", port, token, wrongCA, time.Second); okWrong {
+		t.Fatalf("expected wrong CA to be rejected")
+	}
+
+	// Wrong token must be rejected with 401.
+	if okBadTok, _, _ := telemetry.ProbeIngestEndpoint(context.Background(), "127.0.0.1", port, "wrong-token-value", caPEM, time.Second); okBadTok {
+		t.Fatalf("expected wrong token to be rejected")
+	}
+
+	// Write-only check: GET /v1/ingest MUST return 405.
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM([]byte(caPEM))
+	hc := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12},
+		},
+	}
+	getResp, err := hc.Get(fmt.Sprintf("https://127.0.0.1:%d/v1/ingest", port))
+	if err != nil {
+		t.Fatalf("GET check failed: %v", err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected GET /v1/ingest to return 405 write-only, got %d", getResp.StatusCode)
+	}
+
+	// Real Go telemetry.Recorder Flush -> persisted JSONL on disk with serverReceivedAt and ZERO token leak!
+	rec := telemetry.NewRecorder(telemetry.Config{
+		Role:          "visitor",
+		NodeID:        "win-dev-01",
+		AppVersion:    "2.1.0",
+		SessionID:     "s-live-1",
+		FilePath:      filepath.Join(tmp, "local-vis.jsonl"),
+		UploadEnabled: true,
+		RelayAddr:     "127.0.0.1",
+		TelemetryPort: port,
+		AuthToken:     token,
+		TlsCaCertPem:  caPEM,
+		Secrets:       []string{token},
+	})
+	rec.SetRunID("run-live-42")
+	rec.SetSID("sid-live-99")
+	rec.Record(telemetry.Event{
+		Event:  "data_path",
+		Path:   "stcp",
+		Stage:  "fallback_stcp",
+		Reason: "xtcp_fallback_timeout",
+		Error:  "secret leak guard " + token,
+	})
+	if err := rec.Flush(context.Background()); err != nil {
+		t.Fatalf("Recorder.Flush to live frdp-telemetry.py failed: %v", err)
+	}
+	rec.Close(time.Second)
+
+	files, err := filepath.Glob(filepath.Join(dataDir, "visitor-win-dev-01-*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected 1 persisted server telemetry file, got %v (err=%v)", files, err)
+	}
+	saved, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	savedStr := string(saved)
+	if !strings.Contains(savedStr, `"sid":"sid-live-99"`) || !strings.Contains(savedStr, `"serverReceivedAt"`) {
+		t.Fatalf("expected enriched jsonl content, got:\n%s", savedStr)
+	}
+	if strings.Contains(savedStr, token) {
+		t.Fatalf("token leaked into server telemetry file!")
 	}
 }

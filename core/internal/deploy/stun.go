@@ -129,14 +129,16 @@ func RenderStunScript() string {
 
 import argparse
 from collections import OrderedDict
+from datetime import datetime, timezone
 import ipaddress
+import json
 import selectors
 import signal
 import socket
 import struct
 import sys
 import time
-from typing import Optional, Tuple
+from typing import Optional, Set, Tuple
 
 MAGIC_COOKIE = 0x2112A442
 BINDING_REQUEST = 0x0001
@@ -152,6 +154,52 @@ DEFAULT_BURST = 20.0
 DEFAULT_MAX_IPS = 4096
 DEFAULT_IDLE_TTL = 60.0
 DEFAULT_CLEANUP_INTERVAL = 30.0
+DEFAULT_STATS_INTERVAL = 60.0
+
+
+class StunWindowStats:
+    """Bounded 60-second window telemetry counter for asymmetric port & rate-limit diagnosis."""
+
+    def __init__(self, max_ips: int = DEFAULT_MAX_IPS) -> None:
+        self.max_ips = max(1, int(max_ips))
+        self.reset()
+
+    def reset(self) -> None:
+        self.primary_reqs = 0
+        self.alt_reqs = 0
+        self.responses = 0
+        self.rate_limited = 0
+        self.malformed = 0
+        self.send_errors = 0
+        self.unique_ips = set()  # type: Set[str]
+
+    def has_activity(self) -> bool:
+        return (
+            self.primary_reqs > 0
+            or self.alt_reqs > 0
+            or self.rate_limited > 0
+            or self.malformed > 0
+            or self.send_errors > 0
+        )
+
+    def note_ip(self, ip: str) -> None:
+        if len(self.unique_ips) < self.max_ips:
+            self.unique_ips.add(ip)
+
+    def to_json_line(self, window_sec: float) -> str:
+        payload = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "event": "stun_window",
+            "windowSec": int(round(window_sec)),
+            "primaryReqs": self.primary_reqs,
+            "altReqs": self.alt_reqs,
+            "responses": self.responses,
+            "rateLimited": self.rate_limited,
+            "malformed": self.malformed,
+            "sendErrors": self.send_errors,
+            "uniqueIps": len(self.unique_ips),
+        }
+        return json.dumps(payload, separators=(",", ":"))
 
 
 class PerIPRateLimiter:
@@ -292,6 +340,18 @@ def run_self_test(public_ip_bytes: bytes, port: int, alt_port: int) -> int:
         sys.stderr.write("self-test failed: idle rate limiter entries were not evicted\n")
         return 1
 
+    # Window telemetry aggregation check.
+    stats = StunWindowStats(max_ips=4)
+    stats.primary_reqs += 2
+    stats.alt_reqs += 1
+    stats.responses += 3
+    stats.note_ip("198.51.100.1")
+    line = stats.to_json_line(60.0)
+    parsed = json.loads(line)
+    if parsed.get("event") != "stun_window" or parsed.get("primaryReqs") != 2 or parsed.get("uniqueIps") != 1:
+        sys.stderr.write("self-test failed: stun_window json summary mismatch\n")
+        return 1
+
     print("SELF_TEST_OK port={0} alt_port={1}".format(port, alt_port))
     return 0
 
@@ -339,11 +399,13 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_stop)
 
     limiter = PerIPRateLimiter(rate=args.rate, burst=args.burst, max_entries=args.max_ips)
+    stats = StunWindowStats(max_ips=args.max_ips)
+    last_stats_flush = time.monotonic()
     sock_primary = bind_udp(args.listen, args.port)
     sock_alt = bind_udp(args.listen, args.alt_port)
     sel = selectors.DefaultSelector()
-    sel.register(sock_primary, selectors.EVENT_READ, args.alt_port)
-    sel.register(sock_alt, selectors.EVENT_READ, args.port)
+    sel.register(sock_primary, selectors.EVENT_READ, (args.alt_port, True))
+    sel.register(sock_alt, selectors.EVENT_READ, (args.port, False))
 
     print(
         "frdp-stun listening on {0}:{1} and {0}:{2} (public-ip={3}, rate={4}/s, burst={5}, max-ips={6})".format(
@@ -357,7 +419,7 @@ def main() -> int:
             events = sel.select(timeout=1.0)
             for key, _ in events:
                 sock = key.fileobj
-                other_port = key.data
+                other_port, is_primary = key.data
                 while True:
                     try:
                         data, addr = sock.recvfrom(2048)
@@ -365,15 +427,32 @@ def main() -> int:
                         break
                     except OSError:
                         break
+                    if is_primary:
+                        stats.primary_reqs += 1
+                    else:
+                        stats.alt_reqs += 1
+                    stats.note_ip(addr[0])
                     if not limiter.allow(addr[0]):
+                        stats.rate_limited += 1
                         continue
                     resp = build_binding_response(data, addr[0], addr[1], public_ip_bytes, other_port)
-                    if resp is not None:
-                        try:
-                            sock.sendto(resp, addr)
-                        except OSError:
-                            pass
+                    if resp is None:
+                        stats.malformed += 1
+                        continue
+                    try:
+                        sock.sendto(resp, addr)
+                        stats.responses += 1
+                    except OSError:
+                        stats.send_errors += 1
+            now_mono = time.monotonic()
+            if (now_mono - last_stats_flush) >= DEFAULT_STATS_INTERVAL:
+                if stats.has_activity():
+                    print(stats.to_json_line(now_mono - last_stats_flush), flush=True)
+                    stats.reset()
+                last_stats_flush = now_mono
     finally:
+        if stats.has_activity():
+            print(stats.to_json_line(max(1.0, time.monotonic() - last_stats_flush)), flush=True)
         sel.close()
         sock_primary.close()
         sock_alt.close()

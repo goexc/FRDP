@@ -46,6 +46,11 @@ if [ -x /opt/frp-rdp/frps ]; then
 else
   echo "KEY:FRPSRDP_VER="
 fi
+if [ -f /etc/frp-rdp/frps.toml ]; then
+  echo "KEY:FRPSRDP_LOG_LEVEL=$(grep -E '^[[:space:]]*log\.level[[:space:]]*=' /etc/frp-rdp/frps.toml 2>/dev/null | head -n1 | sed -nE 's/.*=[[:space:]]*"?([a-zA-Z]+)"?.*/\1/p' || true)"
+else
+  echo "KEY:FRPSRDP_LOG_LEVEL="
+fi
 EXISTING_FRPS=""
 for cand in /opt/frp-rdp/frps /usr/local/bin/frps /usr/bin/frps $(command -v frps 2>/dev/null || true); do
   if [ -n "$cand" ] && [ -x "$cand" ]; then
@@ -82,21 +87,41 @@ else
   echo "KEY:FRDPSTUN_ACTIVE=0"
   echo "KEY:FRDPSTUN_PID=0"
 fi
+if [ -f /etc/systemd/system/frdp-telemetry.service ]; then
+  echo "KEY:FRDPTELEM_INSTALLED=1"
+  echo "KEY:FRDPTELEM_PORT=$(grep -E '^ExecStart=' /etc/systemd/system/frdp-telemetry.service 2>/dev/null | head -n1 | sed -nE 's/.*--port[[:space:]=]+([0-9]+).*/\1/p' || true)"
+else
+  echo "KEY:FRDPTELEM_INSTALLED=0"
+  echo "KEY:FRDPTELEM_PORT=0"
+fi
+if systemctl is-active frdp-telemetry.service >/dev/null 2>&1; then
+  echo "KEY:FRDPTELEM_ACTIVE=1"
+  echo "KEY:FRDPTELEM_PID=$(systemctl show -p MainPID --value frdp-telemetry.service 2>/dev/null || true)"
+else
+  echo "KEY:FRDPTELEM_ACTIVE=0"
+  echo "KEY:FRDPTELEM_PID=0"
+fi
 echo "SECTION:PORTS"
 ss -tulpn 2>/dev/null || true
 echo "SECTION:SERVICES"
-systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE 'frp|stun|photo|caddy|nginx|mongo|redis|mysql|postgres|docker' || true
+systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE 'frp|stun|telemetry|photo|caddy|nginx|mongo|redis|mysql|postgres|docker' || true
 echo "SECTION:END"
 `
 
 // InspectServer performs a strictly read-only preflight audit of the remote Linux server.
 // Optional stunPorts checks UDP port conflicts for dedicated self-hosted FRDP STUN deployment.
 func InspectServer(sess *SSHSession, host string, desiredPort int, stunPorts ...int) (schema.ServerInspection, error) {
-	insp, _, err := inspectServerWithPortLines(sess, host, desiredPort, stunPorts...)
+	insp, _, err := inspectServerWithPortLines(sess, host, desiredPort, stunPorts, 0)
 	return insp, err
 }
 
-func inspectServerWithPortLines(sess *SSHSession, host string, desiredPort int, stunPorts ...int) (schema.ServerInspection, []string, error) {
+// InspectServerWithTelemetry extends InspectServer to also check TCP port conflicts for frdp-telemetry.service.
+func InspectServerWithTelemetry(sess *SSHSession, host string, desiredPort int, stunPorts []int, telemetryPort int) (schema.ServerInspection, error) {
+	insp, _, err := inspectServerWithPortLines(sess, host, desiredPort, stunPorts, telemetryPort)
+	return insp, err
+}
+
+func inspectServerWithPortLines(sess *SSHSession, host string, desiredPort int, stunPorts []int, telemetryPort int) (schema.ServerInspection, []string, error) {
 	stdout, stderr, err := sess.RunScript(inspectScript)
 	if err != nil {
 		return schema.ServerInspection{
@@ -104,11 +129,15 @@ func inspectServerWithPortLines(sess *SSHSession, host string, desiredPort int, 
 			HostFingerprint: sess.Fingerprint,
 		}, nil, fmt.Errorf("远程巡检脚本执行失败: %w (%s)", err, strings.TrimSpace(stderr))
 	}
-	insp, portLines := parseInspectOutput(stdout, host, sess.Fingerprint, desiredPort, stunPorts...)
+	insp, portLines := parseInspectOutputFull(stdout, host, sess.Fingerprint, desiredPort, stunPorts, telemetryPort)
 	return insp, portLines, nil
 }
 
 func parseInspectOutput(stdout, host, fingerprint string, desiredPort int, stunPorts ...int) (schema.ServerInspection, []string) {
+	return parseInspectOutputFull(stdout, host, fingerprint, desiredPort, stunPorts, 0)
+}
+
+func parseInspectOutputFull(stdout, host, fingerprint string, desiredPort int, stunPorts []int, telemetryPort int) (schema.ServerInspection, []string) {
 	insp := schema.ServerInspection{
 		Host:            host,
 		HostFingerprint: fingerprint,
@@ -174,6 +203,8 @@ func parseInspectOutput(stdout, host, fingerprint string, desiredPort int, stunP
 				insp.FrpsRdpPID, _ = strconv.Atoi(v)
 			case "FRPSRDP_VER":
 				insp.FrpsRdpVersion = v
+			case "FRPSRDP_LOG_LEVEL":
+				insp.FrpsRdpLogLevel = strings.ToLower(v)
 			case "EXISTING_FRPS_PATH":
 				insp.ExistingFrpsPath = v
 			case "EXISTING_FRPS_VER":
@@ -192,6 +223,14 @@ func parseInspectOutput(stdout, host, fingerprint string, desiredPort int, stunP
 				insp.FrdpStunPort, _ = strconv.Atoi(v)
 			case "FRDPSTUN_ALT_PORT":
 				insp.FrdpStunAltPort, _ = strconv.Atoi(v)
+			case "FRDPTELEM_INSTALLED":
+				insp.FrdpTelemetryInstalled = (v == "1")
+			case "FRDPTELEM_ACTIVE":
+				insp.FrdpTelemetryActive = (v == "1")
+			case "FRDPTELEM_PID":
+				insp.FrdpTelemetryPID, _ = strconv.Atoi(v)
+			case "FRDPTELEM_PORT":
+				insp.FrdpTelemetryPort, _ = strconv.Atoi(v)
 			}
 		}
 	}
@@ -200,6 +239,9 @@ func parseInspectOutput(stdout, host, fingerprint string, desiredPort int, stunP
 	insp.ListeningPorts, insp.PortConflicts = parseSSPorts(portLines, desiredPort)
 	if len(stunPorts) > 0 {
 		insp.StunPortConflicts = parseSSUDPConflicts(portLines, stunPorts...)
+	}
+	if telemetryPort > 0 {
+		insp.TelemetryPortConflicts = parseSSTCPConflicts(portLines, telemetryPort)
 	}
 	return insp, portLines
 }
@@ -267,6 +309,42 @@ func parseSSUDPConflicts(lines []string, targetPorts ...int) []string {
 			continue
 		}
 		if !strings.HasPrefix(strings.ToLower(fields[0]), "udp") {
+			continue
+		}
+		localAddr := fields[4]
+		idx := strings.LastIndex(localAddr, ":")
+		if idx < 0 || idx+1 >= len(localAddr) {
+			continue
+		}
+		p, err := strconv.Atoi(localAddr[idx+1:])
+		if err != nil || !targets[p] {
+			continue
+		}
+		conflicts = append(conflicts, fmt.Sprintf("%s %s (%s)", fields[0], localAddr, strings.Join(fields[5:], " ")))
+	}
+	return conflicts
+}
+
+func parseSSTCPConflicts(lines []string, targetPorts ...int) []string {
+	targets := make(map[int]bool, len(targetPorts))
+	for _, tp := range targetPorts {
+		if tp > 0 {
+			targets[tp] = true
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	var conflicts []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Netid") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(fields[0]), "tcp") {
 			continue
 		}
 		localAddr := fields[4]

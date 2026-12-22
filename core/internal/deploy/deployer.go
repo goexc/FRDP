@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 	"github.com/frdp/core/internal/tunnel"
 )
 
@@ -106,6 +107,12 @@ func RenderFrpsToml(bindPort int, authToken string) string {
 
 // RenderFrpsTomlWithTLS generates /etc/frp-rdp/frps.toml with optional pinned TLS cert/key files.
 func RenderFrpsTomlWithTLS(bindPort int, authToken, certFile, keyFile string) string {
+	return RenderFrpsTomlWithOptions(bindPort, authToken, certFile, keyFile, "info")
+}
+
+// RenderFrpsTomlWithOptions generates /etc/frp-rdp/frps.toml with pinned TLS and configurable log level ("info" or "debug").
+func RenderFrpsTomlWithOptions(bindPort int, authToken, certFile, keyFile, logLevel string) string {
+	level := NormalizeFrpsLogLevel(logLevel, false)
 	tlsLines := "transport.tls.force = true\n"
 	if strings.TrimSpace(certFile) != "" && strings.TrimSpace(keyFile) != "" {
 		tlsLines += fmt.Sprintf("transport.tls.certFile = %q\ntransport.tls.keyFile = %q\n", strings.TrimSpace(certFile), strings.TrimSpace(keyFile))
@@ -120,8 +127,8 @@ auth.token = %q
 %stransport.maxPoolCount = 16
 
 log.to = "console"
-log.level = "info"
-`, bindPort, bindPort, authToken, tlsLines)
+log.level = %q
+`, bindPort, bindPort, authToken, tlsLines, level)
 }
 
 // RenderSystemdUnit generates a hardened systemd service unit isolated to frp-rdp user and /opt/frp-rdp.
@@ -230,6 +237,15 @@ func allStunConflictsOwnedByFrdpStun(insp schema.ServerInspection) bool {
 	return allConflictsOwnedByPIDs(insp.StunPortConflicts, insp.FrdpStunPID)
 }
 
+// allTelemetryConflictsOwnedByFrdpTelemetry returns true only if frdp-telemetry is active with a known PID
+// and EVERY TCP conflict on the telemetry port belongs to that exact process.
+func allTelemetryConflictsOwnedByFrdpTelemetry(insp schema.ServerInspection) bool {
+	if !insp.FrdpTelemetryActive {
+		return false
+	}
+	return allConflictsOwnedByPIDs(insp.TelemetryPortConflicts, insp.FrdpTelemetryPID)
+}
+
 // DeployRelay executes the full isolated deployment of frps-rdp (and dedicated frdp-stun)
 // on a Linux server using the 3-tier frps acquisition strategy.
 func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema.DeployResult, error) {
@@ -248,6 +264,16 @@ func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema
 	if wantStun {
 		stunPort, stunAltPort = ResolveStunPorts(bindPort, req.StunPort, req.StunAltPort)
 		if err := ValidateStunPorts(bindPort, stunPort, stunAltPort); err != nil {
+			return res, err
+		}
+	}
+
+	wantTelemetry := ShouldDeployTelemetry(req)
+	frpsLogLevel := NormalizeFrpsLogLevel(req.FrpsLogLevel, wantTelemetry)
+	var telemetryPort int
+	if wantTelemetry {
+		telemetryPort = ResolveTelemetryPort(bindPort, stunPort, stunAltPort, req.TelemetryPort)
+		if err := ValidateTelemetryPort(bindPort, stunPort, stunAltPort, telemetryPort); err != nil {
 			return res, err
 		}
 	}
@@ -271,12 +297,11 @@ func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema
 	defer sess.Close()
 	emitter.Progress("inspect", 15, "SSH 连接与主机指纹校验通过，正在执行只读环境巡检...")
 
-	var insp schema.ServerInspection
+	var stunPortsToCheck []int
 	if wantStun {
-		insp, err = InspectServer(sess, req.SSH.Host, bindPort, stunPort, stunAltPort)
-	} else {
-		insp, err = InspectServer(sess, req.SSH.Host, bindPort)
+		stunPortsToCheck = []int{stunPort, stunAltPort}
 	}
+	insp, err := InspectServerWithTelemetry(sess, req.SSH.Host, bindPort, stunPortsToCheck, telemetryPort)
 	if err != nil {
 		return res, err
 	}
@@ -287,6 +312,9 @@ func DeployRelay(req schema.DeployRequest, emitter *schema.EventEmitter) (schema
 	}
 	if wantStun && len(insp.StunPortConflicts) > 0 && !(req.ForceReplace && allStunConflictsOwnedByFrdpStun(insp)) {
 		return res, fmt.Errorf("自建 STUN 端口 %d/%d 已被其他 UDP 服务占用：%s；请在高级部署选项中更换空闲 UDP 端口，或关闭自建 STUN", stunPort, stunAltPort, strings.Join(insp.StunPortConflicts, "; "))
+	}
+	if wantTelemetry && len(insp.TelemetryPortConflicts) > 0 && !(req.ForceReplace && allTelemetryConflictsOwnedByFrdpTelemetry(insp)) {
+		return res, fmt.Errorf("日志汇聚端口 %d 已被其他 TCP 服务占用：%s；请在高级部署选项中更换空闲端口，或关闭日志汇聚", telemetryPort, strings.Join(insp.TelemetryPortConflicts, "; "))
 	}
 
 	if insp.Arch != "amd64" && insp.Arch != "arm64" {
@@ -367,8 +395,8 @@ install -d -o root -g %s -m 0750 %s
 		emitter.Log("info", fmt.Sprintf("已签发中转专用 ECDSA P-256 TLS 证书链（CA 指纹 %s），客户端将严格校验证书身份。", caFingerprint))
 	}
 
-	emitter.Progress("write_config", 76, "正在通过 SFTP 写入受控配置 /etc/frp-rdp/frps.toml (0600) 与 systemd 单元...")
-	tomlContent := RenderFrpsTomlWithTLS(bindPort, token, RemoteServerCertFile, RemoteServerKeyFile)
+	emitter.Progress("write_config", 76, fmt.Sprintf("正在通过 SFTP 写入受控配置 /etc/frp-rdp/frps.toml (0600, log.level=%s) 与 systemd 单元...", frpsLogLevel))
+	tomlContent := RenderFrpsTomlWithOptions(bindPort, token, RemoteServerCertFile, RemoteServerKeyFile, frpsLogLevel)
 	if err := sess.WriteBytesSFTP([]byte(tomlContent), RemoteConfigFile, 0o600); err != nil {
 		return res, err
 	}
@@ -410,6 +438,11 @@ ss -tulpn | grep ':%d' || true
 
 	if wantStun {
 		deploySelfHostedStun(sess, insp, req.SSH.Host, stunPort, stunAltPort, &res, emitter)
+	}
+	if wantTelemetry {
+		deploySelfHostedTelemetry(sess, insp, req.SSH.Host, telemetryPort, token, caCertPEM, &res, emitter)
+	} else if insp.FrdpTelemetryInstalled {
+		disableSelfHostedTelemetry(sess, insp.FrdpTelemetryPort, &res, emitter)
 	}
 
 	effectiveStun := strings.TrimSpace(req.StunServer)
@@ -458,6 +491,9 @@ ss -tulpn | grep ':%d' || true
 		SelfHostedStun:     res.StunDeployed,
 		StunPort:           res.StunPort,
 		StunAltPort:        res.StunAltPort,
+		TelemetryEnabled:   res.TelemetryDeployed,
+		TelemetryPort:      res.TelemetryPort,
+		FrpsLogLevel:       frpsLogLevel,
 		HostFingerprint:    sess.Fingerprint,
 		StcpLimit:          strings.TrimSpace(req.StcpLimit),
 		DeployedAt:         time.Now().Format(time.RFC3339),
@@ -547,6 +583,110 @@ ss -ulpn | grep -E ':(%d|%d)([[:space:]]|$)' || true
 	emitter.Log("info", res.StunMessage+"\n"+strings.TrimSpace(stunOut))
 }
 
+func deploySelfHostedTelemetry(
+	sess *SSHSession,
+	insp schema.ServerInspection,
+	sshHost string,
+	telemetryPort int,
+	authToken string,
+	caCertPEM string,
+	res *schema.DeployResult,
+	emitter *schema.EventEmitter,
+) {
+	if strings.TrimSpace(insp.Python3Path) == "" {
+		res.TelemetryMessage = "目标服务器未检测到 python3，已跳过服务端日志汇聚部署"
+		emitter.Log("warn", res.TelemetryMessage)
+		return
+	}
+	unitContent, err := RenderTelemetrySystemdUnit(insp.Python3Path, telemetryPort)
+	if err != nil {
+		res.TelemetryMessage = "生成 frdp-telemetry.service 失败：" + err.Error()
+		emitter.Log("warn", res.TelemetryMessage)
+		return
+	}
+
+	emitter.Progress("deploy_telemetry", 89, fmt.Sprintf("正在部署 FRDP 仅写 HTTPS 日志汇聚服务 frdp-telemetry（TCP %d）...", telemetryPort))
+	if err := sess.WriteBytesSFTP([]byte(RenderTelemetryScript()), RemoteTelemetryScript, 0o750); err != nil {
+		res.TelemetryMessage = "写入日志汇聚脚本失败：" + err.Error()
+		emitter.Log("warn", res.TelemetryMessage)
+		return
+	}
+	if err := sess.WriteBytesSFTP([]byte(unitContent), RemoteTelemetrySystemdUnit, 0o644); err != nil {
+		res.TelemetryMessage = "写入 frdp-telemetry.service 失败：" + err.Error()
+		emitter.Log("warn", res.TelemetryMessage)
+		return
+	}
+
+	py := strings.TrimSpace(insp.Python3Path)
+	activateScript := fmt.Sprintf(`
+set -eu
+chown root:%s %s
+chmod 0750 %s
+su -s /bin/sh %s -c '%s %s --self-test'
+systemctl daemon-reload
+systemctl enable %s
+systemctl restart %s
+sleep 1
+systemctl is-active %s
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port=%d/tcp >/dev/null
+  firewall-cmd --reload >/dev/null
+elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  ufw allow %d/tcp >/dev/null
+fi
+ss -tlpn | grep -E ':%d([[:space:]]|$)' || true
+`, RemoteSystemUser, RemoteTelemetryScript, RemoteTelemetryScript,
+		RemoteSystemUser, py, RemoteTelemetryScript,
+		RemoteTelemetryServiceName, RemoteTelemetryServiceName, RemoteTelemetryServiceName,
+		telemetryPort, telemetryPort, telemetryPort)
+
+	tOut, tErr, err := sess.RunScript(activateScript)
+	if err != nil {
+		res.TelemetryMessage = fmt.Sprintf("启动日志汇聚服务失败：%v (%s)", err, strings.TrimSpace(tErr))
+		emitter.Log("warn", res.TelemetryMessage)
+		return
+	}
+
+	res.TelemetryDeployed = true
+	res.TelemetryPort = telemetryPort
+	ok, latMs, probeErr := telemetry.ProbeIngestEndpoint(context.Background(), sshHost, telemetryPort, authToken, caCertPEM, 4*time.Second)
+	if ok {
+		res.TelemetryMessage = fmt.Sprintf("已开启仅写 HTTPS 日志汇聚（TCP %d，外网探测通过 %dms）", telemetryPort, latMs)
+	} else {
+		res.TelemetryMessage = fmt.Sprintf("已启动日志汇聚服务（TCP %d），但外网探测未通（请在云安全组放行 %d/tcp：%s）", telemetryPort, telemetryPort, probeErr)
+	}
+	emitter.Log("info", res.TelemetryMessage+"\n"+strings.TrimSpace(tOut))
+}
+
+func disableSelfHostedTelemetry(sess *SSHSession, oldPort int, res *schema.DeployResult, emitter *schema.EventEmitter) {
+	emitter.Progress("disable_telemetry", 89, "检测到已关闭日志汇聚开关，正在停用 frdp-telemetry.service 并回收端口规则（保留历史日志直至卸载）...")
+	fwPort := 0
+	if oldPort >= 1024 && oldPort <= 65535 && ValidateBindPort(oldPort) == nil {
+		fwPort = oldPort
+	}
+	script := fmt.Sprintf(`
+set -u
+systemctl disable --now %s 2>/dev/null || true
+rm -f %s %s
+systemctl daemon-reload
+FW_PORT=%d
+if [ "$FW_PORT" -ge 1024 ] 2>/dev/null; then
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+    firewall-cmd --permanent --remove-port="${FW_PORT}/tcp" 2>/dev/null || true
+    firewall-cmd --reload 2>/dev/null || true
+  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw delete allow "${FW_PORT}/tcp" 2>/dev/null || true
+  fi
+fi
+echo "TELEM_DISABLED_OK"
+`, RemoteTelemetryServiceName, RemoteTelemetrySystemdUnit, RemoteTelemetryScript, fwPort)
+	_, _, _ = sess.RunScript(script)
+	res.TelemetryDeployed = false
+	res.TelemetryPort = 0
+	res.TelemetryMessage = "已关闭服务端日志汇聚并回收端口（历史文件仍保留在 /var/lib/frp-rdp/telemetry/，卸载服务时统一清理）"
+	emitter.Log("info", res.TelemetryMessage)
+}
+
 func buildDeploySummaryMessage(binSource string, bindPort int, res schema.DeployResult, probe schema.ProbeResult) string {
 	var parts []string
 	secTag := ""
@@ -578,6 +718,9 @@ func buildDeploySummaryMessage(binSource string, bindPort int, res schema.Deploy
 		}
 	} else if res.StunMessage != "" {
 		parts = append(parts, res.StunMessage)
+	}
+	if res.TelemetryMessage != "" {
+		parts = append(parts, res.TelemetryMessage)
 	}
 	return strings.Join(parts, "；") + "。"
 }
@@ -812,14 +955,19 @@ func parseResultKV(stdout string) (sha string, ver string) {
 }
 
 // RenderUndeployScript generates the POSIX sh cleanup script for UndeployRelay.
-// It cleanly removes ONLY FRDP's isolated frps-rdp & frdp-stun services, directories, frp-rdp user,
+// It cleanly removes ONLY FRDP's isolated frps-rdp, frdp-stun & frdp-telemetry services, directories, frp-rdp user,
 // and their firewall rules without touching any other services on the server.
-func RenderUndeployScript(bindPort, hintStunPort, hintStunAltPort int) string {
+func RenderUndeployScript(bindPort, hintStunPort, hintStunAltPort int, hintTelemetryPort ...int) string {
+	telemHint := 0
+	if len(hintTelemetryPort) > 0 && hintTelemetryPort[0] > 0 {
+		telemHint = hintTelemetryPort[0]
+	}
 	return fmt.Sprintf(`
 set -u
 FW_PORT=%d
 STUN_PORT=%d
 STUN_ALT_PORT=%d
+TELEM_PORT=%d
 if [ -f %s ]; then
   CFG_PORT=$(grep -E '^[[:space:]]*bindPort[[:space:]]*=' %s 2>/dev/null | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/' || true)
   case "$CFG_PORT" in
@@ -866,11 +1014,33 @@ if [ -f %s ]; then
   esac
 fi
 
+TELEM_HAD_ASSETS=0
+if [ -f %s ] || [ -f %s ] || [ -d %s ]; then
+  TELEM_HAD_ASSETS=1
+fi
+if [ -f %s ]; then
+  UNIT_TP=$(grep -E '^ExecStart=' %s 2>/dev/null | head -n1 | sed -nE 's/.*--port[[:space:]=]+([0-9]+).*/\1/p' || true)
+  case "$UNIT_TP" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$UNIT_TP" -ge 1024 ] && [ "$UNIT_TP" -le 65535 ]; then
+        case "$UNIT_TP" in
+          1443|3389|8080|8443|8444) ;;
+          *) TELEM_PORT="$UNIT_TP" ;;
+        esac
+      fi
+      ;;
+  esac
+fi
+
 systemctl disable --now frps-rdp.service 2>/dev/null || true
 systemctl disable --now %s 2>/dev/null || true
+systemctl disable --now %s 2>/dev/null || true
 rm -f %s %s
+rm -f %s
 systemctl daemon-reload
 rm -rf %s %s
+rm -rf %s
 if id -u %s >/dev/null 2>&1; then
   userdel %s 2>/dev/null || true
 fi
@@ -885,6 +1055,9 @@ if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/de
       firewall-cmd --permanent --remove-port="${STUN_ALT_PORT}/udp" 2>/dev/null || true
     fi
   fi
+  if [ "$TELEM_HAD_ASSETS" -eq 1 ] && [ "$TELEM_PORT" -ge 1024 ] 2>/dev/null; then
+    firewall-cmd --permanent --remove-port="${TELEM_PORT}/tcp" 2>/dev/null || true
+  fi
   firewall-cmd --reload 2>/dev/null || true
 elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
   ufw delete allow "${FW_PORT}/tcp" 2>/dev/null || true
@@ -897,20 +1070,27 @@ elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status
       ufw delete allow "${STUN_ALT_PORT}/udp" 2>/dev/null || true
     fi
   fi
+  if [ "$TELEM_HAD_ASSETS" -eq 1 ] && [ "$TELEM_PORT" -ge 1024 ] 2>/dev/null; then
+    ufw delete allow "${TELEM_PORT}/tcp" 2>/dev/null || true
+  fi
 fi
 echo "CLEANED_OK"
-`, bindPort, hintStunPort, hintStunAltPort,
+`, bindPort, hintStunPort, hintStunAltPort, telemHint,
 		RemoteConfigFile, RemoteConfigFile,
 		RemoteStunSystemdUnit, RemoteStunScript,
 		RemoteStunSystemdUnit, RemoteStunSystemdUnit, RemoteStunSystemdUnit,
-		RemoteStunServiceName,
+		RemoteTelemetrySystemdUnit, RemoteTelemetryScript, RemoteTelemetryStateDir,
+		RemoteTelemetrySystemdUnit, RemoteTelemetrySystemdUnit,
+		RemoteStunServiceName, RemoteTelemetryServiceName,
 		RemoteSystemdUnit, RemoteStunSystemdUnit,
+		RemoteTelemetrySystemdUnit,
 		RemoteConfigDir, RemoteFrpsDir,
+		RemoteTelemetryStateDir,
 		RemoteSystemUser, RemoteSystemUser)
 }
 
-// UndeployRelay cleanly removes frps-rdp, frdp-stun, /opt/frp-rdp, /etc/frp-rdp, frp-rdp user, and firewall rules
-// without touching /usr/local/bin/frps, /etc/frp, or any other server workloads.
+// UndeployRelay cleanly removes frps-rdp, frdp-stun, frdp-telemetry, /opt/frp-rdp, /etc/frp-rdp, /var/lib/frp-rdp,
+// frp-rdp user, and firewall rules without touching /usr/local/bin/frps, /etc/frp, or any other server workloads.
 func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) (schema.UndeployResult, error) {
 	var res schema.UndeployResult
 
@@ -923,11 +1103,15 @@ func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) (sc
 	}
 	hintStunPort := 0
 	hintStunAltPort := 0
+	hintTelemetryPort := 0
 	if req.StunPort > 0 && ValidateBindPort(req.StunPort) == nil {
 		hintStunPort = req.StunPort
 	}
 	if req.StunAltPort > 0 && ValidateBindPort(req.StunAltPort) == nil {
 		hintStunAltPort = req.StunAltPort
+	}
+	if req.TelemetryPort > 0 && ValidateBindPort(req.TelemetryPort) == nil {
+		hintTelemetryPort = req.TelemetryPort
 	}
 
 	emitter.Progress("ssh_connect", 10, fmt.Sprintf("正在连接 %s 执行隔离清理...", req.SSH.Host))
@@ -937,8 +1121,8 @@ func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) (sc
 	}
 	defer sess.Close()
 
-	emitter.Progress("cleanup", 50, "正在停止 frps-rdp 与 frdp-stun 服务并清理隔离目录与防火墙规则...")
-	script := RenderUndeployScript(bindPort, hintStunPort, hintStunAltPort)
+	emitter.Progress("cleanup", 50, "正在停止 frps-rdp、frdp-stun 与 frdp-telemetry 服务并清理隔离目录与防火墙规则...")
+	script := RenderUndeployScript(bindPort, hintStunPort, hintStunAltPort, hintTelemetryPort)
 
 	stdout, stderr, err := sess.RunScript(script)
 	if err != nil || !strings.Contains(stdout, "CLEANED_OK") {
@@ -946,7 +1130,7 @@ func UndeployRelay(req schema.UndeployRequest, emitter *schema.EventEmitter) (sc
 	}
 	res = schema.UndeployResult{
 		Cleaned: true,
-		Message: "远端 frps-rdp 与独享 frdp-stun 服务及防火墙规则已彻底清理（现网其他服务未受影响）。",
+		Message: "远端 frps-rdp、独享 frdp-stun 与日志汇聚服务及防火墙规则已彻底清理（现网其他服务未受影响）。",
 	}
 	emitter.Progress("done", 100, res.Message)
 	return res, nil
