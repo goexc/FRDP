@@ -456,23 +456,37 @@
                                         <!-- Subtle Telemetry Strip -->
                                         <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
                                                 BorderThickness="1" CornerRadius="8" Padding="12">
-                                            <UniformGrid Columns="3">
-                                                <StackPanel Margin="0,0,8,0">
-                                                    <TextBlock Text="本地回环入口" FontSize="11" Foreground="{StaticResource TextMuted}"/>
-                                                    <TextBlock x:Name="TxtLiveLocalAddr" Text="-" FontFamily="Consolas" FontSize="12" Margin="0,3,0,0"
+                                            <StackPanel>
+                                                <UniformGrid Columns="3">
+                                                    <StackPanel Margin="0,0,8,0">
+                                                        <TextBlock Text="本地回环入口" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                                        <TextBlock x:Name="TxtLiveLocalAddr" Text="-" FontFamily="Consolas" FontSize="12" Margin="0,3,0,0"
+                                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Margin="0,0,8,0">
+                                                        <TextBlock Text="P2P 对端地址" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                                        <TextBlock x:Name="TxtLiveRemoteAddr" Text="-" FontFamily="Consolas" FontSize="12" Margin="0,3,0,0"
+                                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                                                    </StackPanel>
+                                                    <StackPanel>
+                                                        <TextBlock Text="NAT 类型" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                                        <TextBlock x:Name="TxtLiveNatType" Text="-" FontFamily="Consolas" FontSize="12" Margin="0,3,0,0"
+                                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                                                    </StackPanel>
+                                                </UniformGrid>
+                                                <Border Height="1" Background="{StaticResource BorderSubtle}" Margin="0,8,0,8"/>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="10"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="实际传输与安全" FontSize="11" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
+                                                    <TextBlock x:Name="TxtLiveTransport" Grid.Column="2" Text="-" FontFamily="Consolas" FontSize="11.5"
+                                                               Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"
                                                                TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-                                                </StackPanel>
-                                                <StackPanel Margin="0,0,8,0">
-                                                    <TextBlock Text="P2P 对端地址" FontSize="11" Foreground="{StaticResource TextMuted}"/>
-                                                    <TextBlock x:Name="TxtLiveRemoteAddr" Text="-" FontFamily="Consolas" FontSize="12" Margin="0,3,0,0"
-                                                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-                                                </StackPanel>
-                                                <StackPanel>
-                                                    <TextBlock Text="NAT 类型" FontSize="11" Foreground="{StaticResource TextMuted}"/>
-                                                    <TextBlock x:Name="TxtLiveNatType" Text="-" FontFamily="Consolas" FontSize="12" Margin="0,3,0,0"
-                                                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-                                                </StackPanel>
-                                            </UniformGrid>
+                                                </Grid>
+                                            </StackPanel>
                                         </Border>
                                     </StackPanel>
                                 </Expander>
@@ -612,9 +626,23 @@
                                             <PasswordBox x:Name="PwdManualRelayToken"/>
                                         </StackPanel>
                                     </Grid>
-                                    <StackPanel>
+                                    <StackPanel Margin="0,0,0,10">
                                         <TextBlock Text="STUN 地址（可选，如中转机自建 203.0.113.10:7101，留空用默认）" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="TxtManualRelayStun" Text=""/>
+                                    </StackPanel>
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,4">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="中转 TLS CA 证书 (PEM，必填；推荐用连接码「复用此中转配置」自动带入)" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0" TextTrimming="CharacterEllipsis"/>
+                                            <Button Grid.Column="1" Content="从文件导入 (.crt/.pem)..." Style="{StaticResource GhostButton}" FontSize="11.5" Padding="8,2" Click="OnBrowseManualRelayCaClick"/>
+                                        </Grid>
+                                        <TextBox x:Name="TxtManualRelayCaPem" FontFamily="Consolas" FontSize="11" Height="72" AcceptsReturn="True"
+                                                 TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                                 VerticalContentAlignment="Top"
+                                                 ToolTip="粘贴中转服务器的 /etc/frp-rdp/ca.crt 内容或从文件导入（FRDP v2.0+ 强制校验）"/>
                                     </StackPanel>
                                 </StackPanel>
 
@@ -626,7 +654,7 @@
                                 </StackPanel>
 
                                 <TextBlock x:Name="TxtDeployPortHint"
-                                           Text="将自动部署中转 7100 (TCP/QUIC) + 自建 STUN 7101/7102 (UDP)，重部署自动保留原 Token。"
+                                           Text="将自动部署中转 7100 (TCP/QUIC) + 独享自建 STUN (7101/7102 UDP)，重部署自动保留原 Token。"
                                            FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
 
                                 <!-- Minimal Collapsible Advanced Server Options -->
@@ -683,7 +711,16 @@
                             <!-- Progress & Feedback (Visible both in Ready summary and Form mode) -->
                             <StackPanel x:Name="PanelDeployFeedback" Visibility="Collapsed" Margin="0,12,0,0">
                                 <ProgressBar x:Name="PrgDeploy" Height="6" Minimum="0" Maximum="100" Value="0" Background="#E2E8F0" Foreground="{StaticResource BrandPrimary}"/>
-                                <TextBlock x:Name="TxtDeployStatus" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                <Grid Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="TxtDeployStatus" Grid.Column="0" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                    <Button x:Name="BtnCancelDeployOp" Grid.Column="2" Content="取消操作" Style="{StaticResource GhostButton}"
+                                            FontSize="11.5" Padding="8,2" Visibility="Collapsed" VerticalAlignment="Center" Click="OnCancelDeployOpClick"/>
+                                </Grid>
                             </StackPanel>
                         </StackPanel>
                     </Border>
@@ -1012,7 +1049,7 @@
                                 </StackPanel>
                                 <Border x:Name="PillUpgradeState" Grid.Column="2" Background="{StaticResource NeutralPillBg}"
                                         CornerRadius="12" Padding="11,4" VerticalAlignment="Center">
-                                    <TextBlock x:Name="TxtPillUpgradeState" Text="当前 v1.0.0" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
+                                    <TextBlock x:Name="TxtPillUpgradeState" Text="当前版本" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
                                 </Border>
                             </Grid>
 

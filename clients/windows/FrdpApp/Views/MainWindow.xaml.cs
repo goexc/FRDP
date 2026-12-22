@@ -3,6 +3,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -91,6 +93,15 @@ public partial class MainWindow : Window
     private bool _hasFallenBackToRelay;
     private bool _p2pReadyInBackground;
     private string _p2pBackgroundRemoteAddr = string.Empty;
+    private bool _sessionForceRelay;
+    private bool _sessionKeepTunnelOpen = true;
+    private string _sessionEffectiveProtocol = string.Empty;
+    private string _sessionWireProtocol = string.Empty;
+    private bool _sessionTlsVerified;
+    private string _liveLocalAddrText = "-";
+    private string _liveRemoteAddrText = "-";
+    private string _liveNatTypeText = "-";
+    private string _liveTransportText = "-";
     private string _liveBadgeText = "未连接";
     private string _liveBadgeBgKey = "NeutralPillBg";
     private string _liveBadgeFgKey = "TextSecondary";
@@ -100,6 +111,7 @@ public partial class MainWindow : Window
     private HostConnectionInfo? _connectingHost;
     private CancellationTokenSource? _prewarmCts;
     private CancellationTokenSource? _autoDisconnectCts;
+    private CancellationTokenSource? _deployOpCts;
 
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ToolStripMenuItem? _trayRemoteStatusItem;
@@ -124,7 +136,7 @@ public partial class MainWindow : Window
     private string _lastLoggedControlledKey = string.Empty;
 
     // Offline ZIP self-upgrade state
-    private string _currentEngineVersion = "1.0.0";
+    private string _currentEngineVersion = GetAssemblyVersionString();
     private string _currentFrpVersion = string.Empty;
     private UpdateInspectResult? _stagedUpgrade;
     private bool _upgradeInspecting;
@@ -136,9 +148,16 @@ public partial class MainWindow : Window
     private DateTime _upgradeTargetUtc;
     private DispatcherTimer? _upgradeTimer;
 
+    private static string GetAssemblyVersionString()
+    {
+        var v = typeof(MainWindow).Assembly.GetName().Version;
+        return v is null ? "0.0.0" : $"{v.Major}.{v.Minor}.{Math.Max(v.Build, 0)}";
+    }
+
     public MainWindow()
     {
         InitializeComponent();
+        TxtPillUpgradeState.Text = $"当前 v{_currentEngineVersion}";
         InitializeTrayIcon();
         if (App.StartMinimized)
         {
@@ -319,6 +338,7 @@ public partial class MainWindow : Window
 
         _prewarmCts?.Cancel();
         CancelAutoDisconnectTimer();
+        EndDeployOpCts(cancelFirst: true);
         StopUpgradeTimer();
         _remoteMonitor?.Dispose();
         _remoteMonitor = null;
@@ -361,6 +381,15 @@ public partial class MainWindow : Window
     private void LoadPersistedData()
     {
         _data = _store.Load();
+        if (!string.IsNullOrWhiteSpace(_store.LastLoadWarning))
+        {
+            string warn = _store.LastLoadWarning;
+            AppendLog("warn", warn);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                MessageBox.Show(this, warn, "配置加载提醒", MessageBoxButton.OK, MessageBoxImage.Warning);
+            });
+        }
         RefreshRelayBindings();
         RefreshHostBindings();
 
@@ -369,6 +398,7 @@ public partial class MainWindow : Window
             _activeRelayInfo = _relays[0];
             CmbSavedRelaysDeploy.SelectedIndex = 0;
             _editingRelayForm = false;
+            SyncHostProtocolFromActiveRelay();
         }
         else
         {
@@ -414,9 +444,10 @@ public partial class MainWindow : Window
         var res = await _engine.RunCommandAsync("version", null);
         if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
         {
-            string eng = el.TryGetProperty("engineVersion", out var v1) ? v1.GetString() ?? "1.0.0" : "1.0.0";
+            string fallbackVer = GetAssemblyVersionString();
+            string eng = el.TryGetProperty("engineVersion", out var v1) ? v1.GetString() ?? fallbackVer : fallbackVer;
             string frp = el.TryGetProperty("frpVersion", out var v2) ? v2.GetString() ?? "" : "";
-            _currentEngineVersion = string.IsNullOrWhiteSpace(eng) ? "1.0.0" : eng;
+            _currentEngineVersion = string.IsNullOrWhiteSpace(eng) ? fallbackVer : eng;
             _currentFrpVersion = frp;
             TxtEngineVersion.Text = string.IsNullOrWhiteSpace(frp)
                 ? $"FRDP v{_currentEngineVersion}"
@@ -463,7 +494,10 @@ public partial class MainWindow : Window
 
         TxtSelectedHostTitle.Text = h.Name;
         string userHint = string.IsNullOrWhiteSpace(h.RdpUsername) ? "" : $" · 账号 {h.RdpUsername}";
-        TxtSelectedHostMeta.Text = $"中转 {h.RelayAddr}:{h.RelayPort} · {h.Protocol.ToUpperInvariant()}{userHint}";
+        string secHint = IsValidPemCertificateText(h.TlsCaCertPem)
+            ? " · Wire v2 · TLS CA 强校验"
+            : " · ⚠ 缺少 TLS CA（请重新导入新版连接码）";
+        TxtSelectedHostMeta.Text = $"中转 {h.RelayAddr}:{h.RelayPort} · {h.Protocol.ToUpperInvariant()}{secHint}{userHint}";
 
         _syncingHostSelection = true;
         try
@@ -515,6 +549,10 @@ public partial class MainWindow : Window
             BtnConnectOnly.IsEnabled = true;
             ApplyTunnelBadge(_liveBadgeText, _liveBadgeBgKey, _liveBadgeFgKey);
             TxtTunnelMessage.Text = _liveTunnelMessage;
+            TxtLiveLocalAddr.Text = "-";
+            TxtLiveRemoteAddr.Text = "-";
+            TxtLiveNatType.Text = "-";
+            TxtLiveTransport.Text = "-";
             return;
         }
 
@@ -528,10 +566,14 @@ public partial class MainWindow : Window
             BtnConnectOnly.IsEnabled = false;
             ApplyTunnelBadge(_liveBadgeText, _liveBadgeBgKey, _liveBadgeFgKey);
             TxtTunnelMessage.Text = _liveTunnelMessage;
+            TxtLiveLocalAddr.Text = _liveLocalAddrText;
+            TxtLiveRemoteAddr.Text = _liveRemoteAddrText;
+            TxtLiveNatType.Text = _liveNatTypeText;
+            TxtLiveTransport.Text = _liveTransportText;
         }
         else
         {
-            // Viewing another host while a tunnel is active: keep actions unambiguous.
+            // Viewing another host while a tunnel is active: keep actions and telemetry unambiguous.
             BtnConnectMstsc.Content = "切换并连接此电脑";
             BtnConnectMstsc.Visibility = Visibility.Visible;
             BtnLaunchMstscNow.Visibility = Visibility.Collapsed;
@@ -540,6 +582,10 @@ public partial class MainWindow : Window
             BtnConnectOnly.IsEnabled = true;
             ApplyTunnelBadge("未连接", "NeutralPillBg", "TextSecondary");
             TxtTunnelMessage.Text = $"当前活动隧道正连向「{_connectingHost.Name}」；点击「切换并连接此电脑」将自动断开旧隧道并连接「{selected.Name}」。";
+            TxtLiveLocalAddr.Text = "-";
+            TxtLiveRemoteAddr.Text = "-";
+            TxtLiveNatType.Text = "-";
+            TxtLiveTransport.Text = "-";
         }
     }
 
@@ -547,7 +593,8 @@ public partial class MainWindow : Window
     {
         if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
         string stun = string.IsNullOrWhiteSpace(h.StunServer) ? "stun.miwifi.com:3478" : h.StunServer;
-        TxtInfoRelayEndpoint.Text = $"{h.RelayAddr}:{h.RelayPort} ({h.Protocol.ToUpperInvariant()} · TLS · STUN {stun})";
+        string tlsNote = IsValidPemCertificateText(h.TlsCaCertPem) ? "TLS CA 强校验" : "⚠ 缺少 TLS CA";
+        TxtInfoRelayEndpoint.Text = $"{h.RelayAddr}:{h.RelayPort} ({h.Protocol.ToUpperInvariant()} · Wire v2 · {tlsNote} · STUN {stun})";
         TxtInfoAuthToken.Text = _showSelectedHostSecret ? h.AuthToken : MaskSecret(h.AuthToken);
         TxtInfoProxies.Text = $"{h.XtcpProxyName} / {h.StcpProxyName}";
         TxtInfoSecretKey.Text = _showSelectedHostSecret ? h.SecretKey : MaskSecret(h.SecretKey);
@@ -568,25 +615,48 @@ public partial class MainWindow : Window
         RenderSelectedHostInfoCard();
     }
 
+    private bool TrySetClipboardText(string text, out string error)
+    {
+        error = string.Empty;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Thread.Sleep(40);
+            }
+        }
+        AppendLog("warn", $"写入系统剪贴板失败（可能正被远程桌面 rdpclip 占用）: {error}");
+        return false;
+    }
+
     private void OnCopySelectedTokenClick(object sender, RoutedEventArgs e)
     {
         if (LstHosts.SelectedItem is not HostConnectionInfo h || string.IsNullOrWhiteSpace(h.AuthToken)) return;
-        Clipboard.SetText(h.AuthToken);
-        TxtSelectedInfoHint.Text = "已复制中转 Token 到剪贴板";
+        TxtSelectedInfoHint.Text = TrySetClipboardText(h.AuthToken, out _)
+            ? "已复制中转 Token 到剪贴板"
+            : "剪贴板正被占用，请重试或手动复制。";
     }
 
     private void OnCopySelectedSecretClick(object sender, RoutedEventArgs e)
     {
         if (LstHosts.SelectedItem is not HostConnectionInfo h || string.IsNullOrWhiteSpace(h.SecretKey)) return;
-        Clipboard.SetText(h.SecretKey);
-        TxtSelectedInfoHint.Text = "已复制主机访问密钥到剪贴板";
+        TxtSelectedInfoHint.Text = TrySetClipboardText(h.SecretKey, out _)
+            ? "已复制主机访问密钥到剪贴板"
+            : "剪贴板正被占用，请重试或手动复制。";
     }
 
     private void OnCopySelectedHostAllClick(object sender, RoutedEventArgs e)
     {
         if (LstHosts.SelectedItem is not HostConnectionInfo h) return;
-        Clipboard.SetText(BuildLocalHostSummary(h, reveal: true));
-        TxtSelectedInfoHint.Text = "已复制完整连接信息到剪贴板";
+        TxtSelectedInfoHint.Text = TrySetClipboardText(BuildLocalHostSummary(h, reveal: true), out _)
+            ? "已复制完整连接信息到剪贴板"
+            : "剪贴板正被占用，请重试或手动复制。";
     }
 
     private void OnReuseSelectedRelayClick(object sender, RoutedEventArgs e)
@@ -595,6 +665,11 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(h.RelayAddr) || h.RelayPort <= 0 || string.IsNullOrWhiteSpace(h.AuthToken))
         {
             MessageBox.Show(this, "当前主机缺少有效的中转服务器信息。", "无法复用", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (!IsValidPemCertificateText(h.TlsCaCertPem))
+        {
+            MessageBox.Show(this, "当前主机条目缺少中转 TLS CA 证书（FRDP v2.0+ 强制校验 CA），请先重新导入新版加密连接码后再复用。", "缺少 TLS CA 证书", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -608,6 +683,9 @@ public partial class MainWindow : Window
             ServerPort = h.RelayPort,
             AuthToken = h.AuthToken,
             Protocol = string.IsNullOrWhiteSpace(h.Protocol) ? "quic" : h.Protocol,
+            WireProtocol = "v2",
+            TlsCaCertPem = h.TlsCaCertPem.Trim() + "\n",
+            TlsCertFingerprint = ComputeCertSha256Fingerprint(h.TlsCaCertPem),
             StunServer = reuseStun,
             SelfHostedStun = reuseSelfHosted,
             StunPort = reuseStunPort,
@@ -619,6 +697,7 @@ public partial class MainWindow : Window
         RefreshRelayBindings();
         _activeRelayInfo = relay;
         _editingRelayForm = false;
+        SyncHostProtocolFromActiveRelay();
         UpdateRelayStepView();
 
         NavSetup.IsChecked = true;
@@ -719,6 +798,15 @@ public partial class MainWindow : Window
     private void StartSelectedHostTunnel(bool autoLaunchMstsc)
     {
         if (LstHosts.SelectedItem is not HostConnectionInfo host) return;
+        if (!IsValidPemCertificateText(host.TlsCaCertPem))
+        {
+            MessageBox.Show(this,
+                $"远程主机「{host.Name}」缺少有效的中转 TLS CA 证书（FRDP v2.0+ 已停用无 CA 兼容模式）。\n\n请由被控端重新生成加密连接码并导入，或点击左下角「编辑」补充 CA 证书。",
+                "需要中转 TLS CA 证书",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
 
         long sessionId = ++_tunnelSessionId;
         _prewarmCts?.Cancel();
@@ -731,6 +819,11 @@ public partial class MainWindow : Window
         _hasFallenBackToRelay = false;
         _p2pReadyInBackground = false;
         _p2pBackgroundRemoteAddr = string.Empty;
+        _sessionForceRelay = ChkForceRelay.IsChecked == true;
+        _sessionKeepTunnelOpen = host.KeepTunnelOpen;
+        _sessionEffectiveProtocol = string.IsNullOrWhiteSpace(host.Protocol) ? "quic" : host.Protocol.ToLowerInvariant();
+        _sessionWireProtocol = "v2";
+        _sessionTlsVerified = true;
         _activeMstscCount = 0;
         _activeLocalEndpoint = string.Empty;
 
@@ -741,9 +834,14 @@ public partial class MainWindow : Window
         BtnConnectOnly.IsEnabled = false;
 
         SetTunnelBadge("连接中...", "BrandSoftBg", "BrandPrimary");
-        TxtLiveLocalAddr.Text = "分配中...";
-        TxtLiveRemoteAddr.Text = "-";
-        TxtLiveNatType.Text = "探测中...";
+        _liveLocalAddrText = "分配中...";
+        _liveRemoteAddrText = "-";
+        _liveNatTypeText = _sessionForceRelay ? "已跳过 (强制中转)" : "探测中...";
+        _liveTransportText = FormatLiveTransport(host, _sessionEffectiveProtocol, _sessionWireProtocol, _sessionTlsVerified);
+        TxtLiveLocalAddr.Text = _liveLocalAddrText;
+        TxtLiveRemoteAddr.Text = _liveRemoteAddrText;
+        TxtLiveNatType.Text = _liveNatTypeText;
+        TxtLiveTransport.Text = _liveTransportText;
         SetLiveTunnelMessage($"正在建立连向「{host.Name}」的加密隧道...");
         SetSidebarTunnel("主动连接：连接中", DotBrand, host.Name);
         BtnDisconnect.Content = "断开连接";
@@ -754,13 +852,32 @@ public partial class MainWindow : Window
             host,
             localBindAddr = bindAddr,
             localBindPort = bindPort,
-            forceRelayOnly = ChkForceRelay.IsChecked == true
+            forceRelayOnly = _sessionForceRelay
         };
 
         _engine.StartVisitor(
             req,
             ev => OnVisitorEvent(sessionId, ev),
             exitCode => OnVisitorExited(sessionId, exitCode));
+    }
+
+    private static string FormatLiveTransport(HostConnectionInfo? host, string effectiveProto, string wireProto, bool tlsVerified)
+    {
+        var parts = new List<string>();
+        string prefProto = string.IsNullOrWhiteSpace(host?.Protocol) ? "quic" : host.Protocol.ToLowerInvariant();
+        string actualProto = string.IsNullOrWhiteSpace(effectiveProto) ? prefProto : effectiveProto.ToLowerInvariant();
+        if (prefProto == "quic" && actualProto == "tcp")
+        {
+            parts.Add("TCP (QUIC 自动回退)");
+        }
+        else
+        {
+            parts.Add(actualProto.ToUpperInvariant());
+        }
+        string actualWire = string.IsNullOrWhiteSpace(wireProto) ? "v2" : wireProto;
+        parts.Add($"Wire {actualWire}");
+        parts.Add(tlsVerified ? "TLS CA 强校验" : "TLS CA 待校验");
+        return string.Join(" · ", parts);
     }
 
     private void OnVisitorEvent(long sessionId, EngineEvent ev)
@@ -783,18 +900,30 @@ public partial class MainWindow : Window
             }
             if (ev.Type != "state") return;
 
+            bool isSelected = IsSelectedHostActiveTunnel();
             if (!string.IsNullOrWhiteSpace(ev.LocalAddr))
             {
                 _activeLocalEndpoint = ev.LocalAddr;
-                TxtLiveLocalAddr.Text = ev.LocalAddr;
+                _liveLocalAddrText = ev.LocalAddr;
+                if (isSelected) TxtLiveLocalAddr.Text = _liveLocalAddrText;
             }
             if (!string.IsNullOrWhiteSpace(ev.RemoteAddr))
             {
-                TxtLiveRemoteAddr.Text = ev.RemoteAddr;
+                _liveRemoteAddrText = ev.RemoteAddr;
+                if (isSelected) TxtLiveRemoteAddr.Text = _liveRemoteAddrText;
             }
             if (!string.IsNullOrWhiteSpace(ev.NatType))
             {
-                TxtLiveNatType.Text = ev.NatType;
+                _liveNatTypeText = ev.NatType;
+                if (isSelected) TxtLiveNatType.Text = _liveNatTypeText;
+            }
+            if (!string.IsNullOrWhiteSpace(ev.Protocol) || !string.IsNullOrWhiteSpace(ev.WireProtocol) || ev.TlsVerified)
+            {
+                if (!string.IsNullOrWhiteSpace(ev.Protocol)) _sessionEffectiveProtocol = ev.Protocol;
+                if (!string.IsNullOrWhiteSpace(ev.WireProtocol)) _sessionWireProtocol = ev.WireProtocol;
+                if (ev.TlsVerified) _sessionTlsVerified = true;
+                _liveTransportText = FormatLiveTransport(_connectingHost, _sessionEffectiveProtocol, _sessionWireProtocol, _sessionTlsVerified);
+                if (isSelected) TxtLiveTransport.Text = _liveTransportText;
             }
             if (!string.IsNullOrWhiteSpace(ev.Message) && _autoDisconnectCts is null)
             {
@@ -803,16 +932,50 @@ public partial class MainWindow : Window
 
             switch (ev.State)
             {
+                case "connecting":
+                    if (string.Equals(ev.Step, "proto_fallback_tcp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        SetTunnelBadge("TCP 回退重连中...", "WarningBg", "WarningText");
+                        SetSidebarTunnel("主动连接：TCP 回退", DotWarning, _connectingHost?.Name);
+                    }
+                    else if (string.Equals(ev.Step, "control_reconnecting", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(ev.Step, "login_retry", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(ev.Step, "reconnecting", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _p2pReadyInBackground = false;
+                        _p2pBackgroundRemoteAddr = string.Empty;
+                        _liveRemoteAddrText = "-";
+                        if (isSelected) TxtLiveRemoteAddr.Text = "-";
+                        SetTunnelBadge("中转重连中...", "WarningBg", "WarningText");
+                        SetSidebarTunnel("主动连接：重连中", DotWarning, _connectingHost?.Name);
+                    }
+                    else
+                    {
+                        SetTunnelBadge("连接中...", "BrandSoftBg", "BrandPrimary");
+                        SetSidebarTunnel("主动连接：连接中", DotBrand, _connectingHost?.Name);
+                    }
+                    break;
+
                 case "ready":
-                    if (IsSelectedHostActiveTunnel())
+                    if (isSelected)
                     {
                         BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
                     }
+                    if (string.Equals(ev.Step, "p2p_attempt_failed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // P2P prewarm attempt already failed and FRP entered its 10s cooldown:
+                        // skip the remaining prewarm delay and launch mstsc immediately so STCP fallback takes over smoothly.
+                        if (_autoLaunchPending && !_mstscLaunchedForSession)
+                        {
+                            _prewarmCts?.Cancel();
+                            LaunchMstscOnce(sessionId);
+                        }
+                        break;
+                    }
                     if (!_hasFallenBackToRelay && !_p2pReadyInBackground)
                     {
-                        bool forceRelay = ChkForceRelay.IsChecked == true;
-                        SetTunnelBadge(forceRelay ? "中转就绪" : "P2P 探测中...", "BrandSoftBg", "BrandPrimary");
-                        SetSidebarTunnel(forceRelay ? "主动连接：中转就绪" : "主动连接：P2P 探测", DotBrand, _connectingHost?.Name);
+                        SetTunnelBadge(_sessionForceRelay ? "中转就绪" : "P2P 探测中...", "BrandSoftBg", "BrandPrimary");
+                        SetSidebarTunnel(_sessionForceRelay ? "主动连接：中转就绪" : "主动连接：P2P 探测", DotBrand, _connectingHost?.Name);
                     }
                     if (_autoLaunchPending && !_mstscLaunchedForSession && !_prewarmScheduled)
                     {
@@ -822,12 +985,15 @@ public partial class MainWindow : Window
                     break;
 
                 case "p2p_xtcp":
-                    if (IsSelectedHostActiveTunnel())
+                    if (isSelected)
                     {
                         BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
                     }
                     _prewarmCts?.Cancel();
-                    if (_hasFallenBackToRelay && _activeMstscCount > 0)
+                    // If an active relay RDP session is open (either tracked auto-launched mstsc or user-initiated via Connect Only),
+                    // do not falsely claim the existing TCP stream upgraded in-place; offer 1-click switch via "再次打开桌面".
+                    bool existingRelaySessionOpen = _hasFallenBackToRelay && (_activeMstscCount > 0 || !_mstscLaunchedForSession);
+                    if (existingRelaySessionOpen)
                     {
                         _p2pReadyInBackground = true;
                         _p2pBackgroundRemoteAddr = ev.RemoteAddr;
@@ -851,11 +1017,31 @@ public partial class MainWindow : Window
                     }
                     break;
 
+                case "p2p_lost":
+                    _p2pReadyInBackground = false;
+                    _p2pBackgroundRemoteAddr = string.Empty;
+                    _liveRemoteAddrText = "-";
+                    if (isSelected) TxtLiveRemoteAddr.Text = "-";
+                    if (_hasFallenBackToRelay)
+                    {
+                        SetTunnelBadge("加密中转 · 已加密", "WarningBg", "WarningText");
+                        SetSidebarTunnel("主动连接：加密中转", DotWarning, _connectingHost?.Name);
+                    }
+                    else
+                    {
+                        SetTunnelBadge("P2P 重探中...", "WarningBg", "WarningText");
+                        SetSidebarTunnel("主动连接：P2P 重探", DotWarning, _connectingHost?.Name);
+                    }
+                    break;
+
                 case "relay_stcp":
                     _hasFallenBackToRelay = true;
                     _p2pReadyInBackground = false;
-                    if (IsSelectedHostActiveTunnel())
+                    _p2pBackgroundRemoteAddr = string.Empty;
+                    _liveRemoteAddrText = "-";
+                    if (isSelected)
                     {
+                        TxtLiveRemoteAddr.Text = "-";
                         BtnLaunchMstscNow.IsEnabled = !string.IsNullOrWhiteSpace(_activeLocalEndpoint);
                     }
                     SetTunnelBadge("加密中转 · 已加密", "WarningBg", "WarningText");
@@ -872,7 +1058,7 @@ public partial class MainWindow : Window
     private void SchedulePrewarmLaunch(long sessionId)
     {
         var ct = _prewarmCts?.Token ?? CancellationToken.None;
-        bool shouldPrewarmP2P = ChkForceRelay.IsChecked != true && (_connectingHost?.KeepTunnelOpen ?? true);
+        bool shouldPrewarmP2P = !_sessionForceRelay && _sessionKeepTunnelOpen;
         int delayMs = shouldPrewarmP2P ? PrewarmP2PDelayMs : 150;
         if (shouldPrewarmP2P && _autoDisconnectCts is null)
         {
@@ -915,19 +1101,6 @@ public partial class MainWindow : Window
         _mstscLaunchedForSession = true;
         _autoLaunchPending = false;
 
-        if (_p2pReadyInBackground)
-        {
-            _hasFallenBackToRelay = false;
-            _p2pReadyInBackground = false;
-            SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
-            SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost.Name);
-            SetLiveTunnelMessage($"已切换到 P2P 直连 ({_p2pBackgroundRemoteAddr}) 并打开远程桌面。");
-        }
-        else if (!isAutoLaunch)
-        {
-            SetLiveTunnelMessage($"已再次打开连向「{_connectingHost.Name}」的远程桌面。");
-        }
-
         string preset = IsSelectedHostActiveTunnel()
             ? ((CmbRdpPreset.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? _connectingHost.PreferredPreset ?? "p2p_hq")
             : (!string.IsNullOrWhiteSpace(_connectingHost.PreferredPreset) ? _connectingHost.PreferredPreset : (_data.Preferences?.DefaultRdpPreset ?? "p2p_hq"));
@@ -943,6 +1116,19 @@ public partial class MainWindow : Window
             AppendLog("error", $"唤起 mstsc.exe 失败: {ex.Message}");
             SetLiveTunnelMessage("唤起 Windows 远程桌面失败：" + ex.Message);
             return;
+        }
+
+        if (_p2pReadyInBackground)
+        {
+            _hasFallenBackToRelay = false;
+            _p2pReadyInBackground = false;
+            SetTunnelBadge("P2P 直连 · 低延迟", "SuccessBg", "SuccessText");
+            SetSidebarTunnel("主动连接：P2P 直连", DotSuccess, _connectingHost.Name);
+            SetLiveTunnelMessage($"已通过新会话切换至 P2P 直连 ({_p2pBackgroundRemoteAddr}) 并打开远程桌面。");
+        }
+        else if (!isAutoLaunch)
+        {
+            SetLiveTunnelMessage($"已再次打开连向「{_connectingHost.Name}」的远程桌面。");
         }
 
         AppendLog("info", isAutoLaunch
@@ -1068,10 +1254,20 @@ public partial class MainWindow : Window
         BtnConnectOnly.IsEnabled = true;
         _activeLocalEndpoint = string.Empty;
         _autoLaunchPending = false;
+        _mstscLaunchedForSession = false;
         _prewarmScheduled = false;
         _hasFallenBackToRelay = false;
         _p2pReadyInBackground = false;
         _p2pBackgroundRemoteAddr = string.Empty;
+        _sessionForceRelay = false;
+        _sessionKeepTunnelOpen = true;
+        _sessionEffectiveProtocol = string.Empty;
+        _sessionWireProtocol = string.Empty;
+        _sessionTlsVerified = false;
+        _liveLocalAddrText = "-";
+        _liveRemoteAddrText = "-";
+        _liveNatTypeText = "-";
+        _liveTransportText = "-";
         _activeMstscCount = 0;
         _liveBadgeText = "未连接";
         _liveBadgeBgKey = "NeutralPillBg";
@@ -1081,6 +1277,7 @@ public partial class MainWindow : Window
         TxtLiveLocalAddr.Text = "-";
         TxtLiveRemoteAddr.Text = "-";
         TxtLiveNatType.Text = "-";
+        TxtLiveTransport.Text = "-";
         TxtTunnelMessage.Text = message;
         SetSidebarTunnel("主动连接：未连接", DotNeutral, targetHostName: null);
     }
@@ -1190,8 +1387,9 @@ public partial class MainWindow : Window
             AppendLog("info", "[被控提醒] 远程控制会话已结束，当前主机已恢复空闲待命状态。");
         }
 
-        // 2. Sidebar status indicator
+        // 2. Sidebar & Step 2 host service status indicator
         UpdateSidebarHostControlUi();
+        UpdateHostServicePillUi();
 
         // 3. Top global alert banner
         if (isControlled && primary is not null)
@@ -1281,9 +1479,30 @@ public partial class MainWindow : Window
             {
                 SetSidebarHostSvc("被动连接：RDP 异常", DotWarning);
             }
+            else if (_remoteState.ServiceSnapshotAvailable && !_remoteState.TunnelOnline)
+            {
+                if (string.Equals(_remoteState.TunnelState, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    SetSidebarHostSvc("被动连接：中转异常", DotDanger);
+                }
+                else if (string.Equals(_remoteState.TunnelState, "connecting", StringComparison.OrdinalIgnoreCase))
+                {
+                    SetSidebarHostSvc("被动连接：中转重连", DotWarning);
+                }
+                else
+                {
+                    SetSidebarHostSvc("被动连接：已开启", DotSuccess);
+                }
+            }
+            else if (_remoteState.TunnelOnline &&
+                     string.Equals(_remoteState.TunnelProtocol, "tcp", StringComparison.OrdinalIgnoreCase) &&
+                     string.Equals(_localHostInfo?.Protocol, "quic", StringComparison.OrdinalIgnoreCase))
+            {
+                SetSidebarHostSvc("被动连接：在线(TCP回退)", DotSuccess);
+            }
             else
             {
-                SetSidebarHostSvc("被动连接：已开启", DotSuccess);
+                SetSidebarHostSvc(_remoteState.TunnelOnline ? "被动连接：已在线" : "被动连接：已开启", DotSuccess);
             }
         }
         else if (_hostServiceInstalled)
@@ -1293,6 +1512,48 @@ public partial class MainWindow : Window
         else
         {
             SetSidebarHostSvc("被动连接：未开启", DotNeutral);
+        }
+    }
+
+    private void UpdateHostServicePillUi()
+    {
+        if (PillSvc is null || TxtPillSvc is null) return;
+        bool running = _hostServiceRunning || _remoteState.ServiceRunning;
+        if (!running)
+        {
+            SetPill(PillSvc, TxtPillSvc, "后台服务未启动", false);
+            PillSvc.ToolTip = null;
+            return;
+        }
+
+        if (_remoteState.ServiceSnapshotAvailable && _remoteState.TunnelOnline)
+        {
+            string proto = _remoteState.TunnelProtocol?.Trim().ToUpperInvariant() ?? string.Empty;
+            bool fellBackTcp = proto == "TCP" && string.Equals(_localHostInfo?.Protocol, "quic", StringComparison.OrdinalIgnoreCase);
+            string tag = fellBackTcp ? "TCP回退" : proto;
+            SetPill(PillSvc, TxtPillSvc, string.IsNullOrEmpty(tag) ? "中转已在线" : $"中转在线 ({tag})", true);
+            string wire = string.IsNullOrWhiteSpace(_remoteState.TunnelWireProtocol) ? "" : $" · Wire {_remoteState.TunnelWireProtocol}";
+            string tls = _remoteState.TunnelTlsVerified ? " · TLS 证书已校验" : " · TLS";
+            PillSvc.ToolTip = $"FRDPHostService 隧道在线 ({(string.IsNullOrEmpty(tag) ? "TLS" : tag)}{wire}{tls})";
+        }
+        else if (_remoteState.ServiceSnapshotAvailable && string.Equals(_remoteState.TunnelState, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            SetPillWarning(PillSvc, TxtPillSvc, "中转连接异常");
+            PillSvc.ToolTip = string.IsNullOrWhiteSpace(_remoteState.TunnelLastError)
+                ? "FRDPHostService 已运行，但连接公网中转失败"
+                : _remoteState.TunnelLastError;
+        }
+        else if (_remoteState.ServiceSnapshotAvailable && string.Equals(_remoteState.TunnelState, "connecting", StringComparison.OrdinalIgnoreCase))
+        {
+            SetPillWarning(PillSvc, TxtPillSvc, "中转重连中...");
+            PillSvc.ToolTip = string.IsNullOrWhiteSpace(_remoteState.TunnelLastError)
+                ? "FRDPHostService 正在连接公网中转服务器"
+                : _remoteState.TunnelLastError;
+        }
+        else
+        {
+            SetPill(PillSvc, TxtPillSvc, "后台服务运行中", true);
+            PillSvc.ToolTip = null;
         }
     }
 
@@ -1633,6 +1894,12 @@ public partial class MainWindow : Window
 
     // ========================== VIEW 2: THIS PC & DEPLOYMENT ==========================
 
+    private void SyncHostProtocolFromActiveRelay()
+    {
+        if (_activeRelayInfo is null || CmbHostProto is null) return;
+        CmbHostProto.SelectedIndex = string.Equals(_activeRelayInfo.Protocol, "tcp", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+    }
+
     private void UpdateRelayStepView()
     {
         bool hasRelay = _activeRelayInfo is not null && !string.IsNullOrWhiteSpace(_activeRelayInfo.AuthToken);
@@ -1642,9 +1909,12 @@ public partial class MainWindow : Window
             Step1BadgeText.Text = "✓";
             TxtRelayReadyTitle.Text = $"已就绪 · {_activeRelayInfo!.ServerAddr}:{_activeRelayInfo.ServerPort}";
             string stunLabel = _activeRelayInfo.SelfHostedStun && _activeRelayInfo.StunPort > 0 && _activeRelayInfo.StunAltPort > 0
-                ? $"{_activeRelayInfo.StunServer}（自建 {_activeRelayInfo.StunPort}/{_activeRelayInfo.StunAltPort} UDP）"
-                : (_activeRelayInfo.SelfHostedStun ? $"{_activeRelayInfo.StunServer}（自建）" : _activeRelayInfo.StunServer);
-            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()}（强制 TLS 加密） · STUN：{stunLabel}";
+                ? $"{_activeRelayInfo.StunServer}（独享自建 {_activeRelayInfo.StunPort}/{_activeRelayInfo.StunAltPort} UDP）"
+                : (_activeRelayInfo.SelfHostedStun ? $"{_activeRelayInfo.StunServer}（独享自建）" : _activeRelayInfo.StunServer);
+            string tlsTag = IsValidPemCertificateText(_activeRelayInfo.TlsCaCertPem)
+                ? "TLS CA 强校验"
+                : "⚠ 缺少 TLS CA（请修改补充或重部署）";
+            TxtRelayReadySub.Text = $"协议：{_activeRelayInfo.Protocol.ToUpperInvariant()} · Wire v2（{tlsTag}） · STUN：{stunLabel}";
             BtnCancelRelayEdit.Visibility = Visibility.Visible;
         }
         else
@@ -1685,6 +1955,8 @@ public partial class MainWindow : Window
         {
             TxtManualRelayStun.Text = relay.StunServer;
         }
+        TxtManualRelayPort.Text = port.ToString();
+        TxtManualRelayCaPem.Text = relay.TlsCaCertPem ?? string.Empty;
         UpdateDeployPortHint(port);
         if (!string.IsNullOrWhiteSpace(relay.SshKeyPath)) TxtKeyPath.Text = relay.SshKeyPath;
         if (string.Equals(relay.SshAuthType, "password", StringComparison.OrdinalIgnoreCase))
@@ -1692,6 +1964,7 @@ public partial class MainWindow : Window
         else
             RadAuthKey.IsChecked = true;
 
+        SyncHostProtocolFromActiveRelay();
         UpdateRelayStepView();
     }
 
@@ -1720,7 +1993,7 @@ public partial class MainWindow : Window
     {
         if (TxtDeployPortHint is null) return;
         var (p1, p2) = ComputeDefaultStunPorts(bindPort);
-        TxtDeployPortHint.Text = $"将自动部署中转 {bindPort} (TCP/QUIC) + 自建 STUN {p1}/{p2} (UDP)，重部署自动保留原 Token。";
+        TxtDeployPortHint.Text = $"将自动部署中转 {bindPort} (TCP/QUIC) + 独享自建 STUN ({p1}/{p2} UDP)，重部署自动保留原 Token。";
     }
 
     private void OnDeployBindPortChanged(object sender, TextChangedEventArgs e)
@@ -1775,6 +2048,30 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog(this) == true) TxtFrpsCustomSource.Text = dlg.FileName;
     }
 
+    private void OnBrowseManualRelayCaClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择中转服务器 TLS CA 证书 (.crt / .pem)",
+            Filter = "TLS CA 证书 (*.crt;*.pem;*.cer)|*.crt;*.pem;*.cer|所有文件 (*.*)|*.*"
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            var fi = new FileInfo(dlg.FileName);
+            if (fi.Length == 0 || fi.Length > 64 * 1024)
+            {
+                MessageBox.Show(this, "证书文件为空或体积超过 64 KB，请选择正确的 PEM 证书文件。", "文件无效", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            TxtManualRelayCaPem.Text = File.ReadAllText(dlg.FileName).Trim();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"读取证书文件失败：{ex.Message}", "读取失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     private void OnSaveManualRelayClick(object sender, RoutedEventArgs e)
     {
         string addr = TxtDeployHost.Text.Trim();
@@ -1783,6 +2080,17 @@ public partial class MainWindow : Window
             string.IsNullOrWhiteSpace(PwdManualRelayToken.Password))
         {
             MessageBox.Show(this, "请完整填写中转服务器 IP、有效端口 (1-65535) 和认证 Token。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        string caPem = TxtManualRelayCaPem.Text.Trim();
+        if (!IsValidPemCertificateText(caPem))
+        {
+            MessageBox.Show(this,
+                "FRDP v2.0+ 强制校验中转 TLS CA 证书，请粘贴有效的 PEM 证书（服务器 /etc/frp-rdp/ca.crt）或从文件导入。\n\n提示：更简便的方法是先在「远程连接」导入任意一台同中转主机的加密连接码，再点「查看连接信息 → 复用此中转配置到本机」自动带入。",
+                "缺少有效 TLS CA 证书",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
             return;
         }
 
@@ -1801,6 +2109,9 @@ public partial class MainWindow : Window
             ServerPort = port,
             AuthToken = PwdManualRelayToken.Password.Trim(),
             Protocol = "quic",
+            WireProtocol = "v2",
+            TlsCaCertPem = caPem + "\n",
+            TlsCertFingerprint = ComputeCertSha256Fingerprint(caPem),
             StunServer = manualStun,
             SelfHostedStun = looksSelfHosted,
             StunPort = parsedStunPort,
@@ -1810,6 +2121,7 @@ public partial class MainWindow : Window
         RefreshRelayBindings();
         _activeRelayInfo = relay;
         _editingRelayForm = false;
+        SyncHostProtocolFromActiveRelay();
         UpdateRelayStepView();
     }
 
@@ -1835,9 +2147,36 @@ public partial class MainWindow : Window
         };
     }
 
-    private async Task<EngineCommandResult> RunSshCommandWithTofuAsync(string subCmd, Func<bool, object> payloadBuilder)
+    private CancellationToken BeginDeployOpCts(TimeSpan timeout)
     {
-        var res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent);
+        EndDeployOpCts(cancelFirst: true);
+        _deployOpCts = new CancellationTokenSource(timeout);
+        return _deployOpCts.Token;
+    }
+
+    private void EndDeployOpCts(bool cancelFirst = false)
+    {
+        var cts = _deployOpCts;
+        _deployOpCts = null;
+        if (cts is null) return;
+        if (cancelFirst)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        try { cts.Dispose(); } catch { }
+    }
+
+    private void OnCancelDeployOpClick(object sender, RoutedEventArgs e)
+    {
+        if (_deployOpCts is null) return;
+        TxtDeployStatus.Text = "正在取消当前操作...";
+        BtnCancelDeployOp.IsEnabled = false;
+        try { _deployOpCts.Cancel(); } catch { }
+    }
+
+    private async Task<EngineCommandResult> RunSshCommandWithTofuAsync(string subCmd, Func<bool, object> payloadBuilder, CancellationToken ct)
+    {
+        var res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent, ct);
         if (res.ExitCode == 10 && res.UntrustedHostKey is not null)
         {
             var dlg = new HostKeyDialog(res.UntrustedHostKey) { Owner = this };
@@ -1846,7 +2185,7 @@ public partial class MainWindow : Window
                 _pinnedSshHost = TxtDeployHost.Text.Trim();
                 _pinnedSshFingerprint = res.UntrustedHostKey.Fingerprint;
                 AppendLog("info", $"已确认并钉住 SSH 指纹: {res.UntrustedHostKey.Fingerprint}");
-                res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent);
+                res = await _engine.RunCommandAsync(subCmd, payloadBuilder(false), OnDeployEngineEvent, ct);
             }
         }
         return res;
@@ -1873,6 +2212,8 @@ public partial class MainWindow : Window
         BtnInspectServer.IsEnabled = !busy;
         BtnProbeRelayQuick.IsEnabled = !busy;
         BtnUndeployRelay.IsEnabled = !busy;
+        BtnCancelDeployOp.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        BtnCancelDeployOp.IsEnabled = busy;
     }
 
     private async void OnInspectServerClick(object sender, RoutedEventArgs e)
@@ -1880,6 +2221,7 @@ public partial class MainWindow : Window
         int bindPort = int.TryParse(TxtDeployBindPort.Text, out int bp) && bp is >= 1024 and <= 65535 ? bp : 7100;
         var (stunPort, stunAltPort) = ComputeDefaultStunPorts(bindPort);
 
+        var ct = BeginDeployOpCts(TimeSpan.FromSeconds(90));
         SetDeployBusy(true);
         PanelDeployFeedback.Visibility = Visibility.Visible;
         PrgDeploy.Value = 10;
@@ -1891,7 +2233,7 @@ public partial class MainWindow : Window
                 ssh = BuildSshPayload(tofu),
                 bindPort,
                 deployStun = true
-            });
+            }, ct);
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
             {
                 var insp = JsonSerializer.Deserialize<ServerInspection>(el.GetRawText(), JsonOptions);
@@ -1913,8 +2255,14 @@ public partial class MainWindow : Window
                 MessageBox.Show(this, msg, "巡检失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
+        catch (OperationCanceledException)
+        {
+            TxtDeployStatus.Text = "服务器巡检已取消或超时。";
+            AppendLog("warn", "服务器巡检已取消或超时。");
+        }
         finally
         {
+            EndDeployOpCts();
             SetDeployBusy(false);
         }
     }
@@ -1960,24 +2308,26 @@ public partial class MainWindow : Window
             AppendLog("info", $"覆盖更新同一中转节点 ({targetHost}:{bindPort})，自动保留原有认证 Token 以免已接入主机掉线。");
         }
 
+        var ct = BeginDeployOpCts(TimeSpan.FromSeconds(300));
         SetDeployBusy(true);
         PanelDeployFeedback.Visibility = Visibility.Visible;
         PrgDeploy.Value = 5;
-        TxtDeployStatus.Text = "正在巡检并同步部署中转与自建 STUN 服务...";
+        TxtDeployStatus.Text = "正在巡检并同步部署中转与独享自建 STUN 服务...";
         try
         {
+            string targetFrpsVer = string.IsNullOrWhiteSpace(_currentFrpVersion) ? "0.72.0" : _currentFrpVersion;
             var res = await RunSshCommandWithTofuAsync("deploy", tofu => new
             {
                 ssh = BuildSshPayload(tofu),
                 bindPort,
                 authToken = reuseToken,
                 frpsSourceMode = sourceMode,
-                frpsVersion = "0.72.0",
+                frpsVersion = targetFrpsVer,
                 frpsDownloadUrl = downloadUrl,
                 frpsLocalFilePath = localFilePath,
                 deployStun = true,
                 forceReplace = true
-            });
+            }, ct);
 
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
             {
@@ -1995,15 +2345,19 @@ public partial class MainWindow : Window
                     _pinnedSshHost = deployRes.Relay.ServerAddr;
                     _pinnedSshFingerprint = deployRes.Relay.HostFingerprint;
                     _editingRelayForm = false;
+                    SyncHostProtocolFromActiveRelay();
                     UpdateRelayStepView();
 
                     TxtInspectSummary.Visibility = Visibility.Visible;
                     string stunLine = deployRes.StunDeployed
-                        ? $"\n自建 STUN：{deployRes.StunServer}（UDP {deployRes.StunPort} / {deployRes.StunAltPort}）"
+                        ? $"\n已部署独享自建 STUN：{deployRes.StunServer}（UDP {deployRes.StunPort} / {deployRes.StunAltPort}）"
                         : (!string.IsNullOrWhiteSpace(deployRes.StunMessage) ? $"\nSTUN 状态：{deployRes.StunMessage}" : "");
+                    string tlsLine = !string.IsNullOrWhiteSpace(deployRes.Relay.TlsCertFingerprint)
+                        ? $"\n中转 TLS CA 指纹：{deployRes.Relay.TlsCertFingerprint}"
+                        : "";
                     TxtInspectSummary.Text = FormatInspection(deployRes.Inspection, bindPort, deployRes.StunPort, deployRes.StunAltPort)
                         + "\n--- 外网探测 ---\n" + FormatProbe(deployRes.Probe, bindPort)
-                        + $"\n二进制来源：{deployRes.BinarySource}{stunLine}";
+                        + $"\n二进制来源：{deployRes.BinarySource}{tlsLine}{stunLine}";
 
                     bool allOk = (deployRes.Probe.TcpOk || deployRes.Probe.QuicOk) && (!deployRes.StunDeployed || deployRes.Probe.StunOk);
                     MessageBox.Show(this, deployRes.Message, "第 1 步完成", MessageBoxButton.OK,
@@ -2017,8 +2371,14 @@ public partial class MainWindow : Window
                 MessageBox.Show(this, msg, "部署失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
+        catch (OperationCanceledException)
+        {
+            TxtDeployStatus.Text = "部署操作已取消或超时。";
+            AppendLog("warn", "中转服务器部署已取消或超时。");
+        }
         finally
         {
+            EndDeployOpCts();
             SetDeployBusy(false);
         }
     }
@@ -2030,7 +2390,16 @@ public partial class MainWindow : Window
             MessageBox.Show(this, "请先完成第 1 步部署或填入中转服务器信息。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
+        if (!IsValidPemCertificateText(_activeRelayInfo.TlsCaCertPem))
+        {
+            MessageBox.Show(this, "当前中转配置缺少中转 TLS CA 证书（FRDP v2.0+ 强制校验 CA），请先点击「修改 / 重部署」重新部署或补充导入 CA 证书。", "缺少 TLS CA 证书", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var ct = BeginDeployOpCts(TimeSpan.FromSeconds(30));
         SetDeployBusy(true);
+        PanelDeployFeedback.Visibility = Visibility.Visible;
+        PrgDeploy.Value = 30;
+        TxtDeployStatus.Text = $"正在并行实测 {_activeRelayInfo.ServerAddr}:{_activeRelayInfo.ServerPort} 连通性...";
         try
         {
             var res = await _engine.RunCommandAsync("probe", new
@@ -2038,26 +2407,61 @@ public partial class MainWindow : Window
                 serverAddr = _activeRelayInfo.ServerAddr,
                 serverPort = _activeRelayInfo.ServerPort,
                 authToken = _activeRelayInfo.AuthToken,
+                wireProtocol = "v2",
+                tlsCaCertPem = _activeRelayInfo.TlsCaCertPem ?? "",
                 stunServer = _activeRelayInfo.StunServer,
                 timeoutSec = 5
-            }, OnDeployEngineEvent);
+            }, OnDeployEngineEvent, ct);
 
             if (res.ExitCode == 0 && res.ResultEvent?.Data is JsonElement el)
             {
                 var probe = JsonSerializer.Deserialize<ProbeResult>(el.GetRawText(), JsonOptions);
                 if (probe is not null)
                 {
+                    bool relayChanged = false;
+                    string syncNote = string.Empty;
+                    if (!probe.QuicOk && probe.TcpOk && !string.Equals(_activeRelayInfo.Protocol, "tcp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _activeRelayInfo.Protocol = "tcp";
+                        relayChanged = true;
+                        syncNote = "\n\n注：检测到当前网络 QUIC (UDP) 不通而 TCP 已通，已自动将第 2 步默认控制面协议同步为 TCP（运行期亦支持 QUIC → TCP 自动无感回退）。";
+                    }
+                    if (!string.IsNullOrWhiteSpace(probe.WireProtocol) && string.IsNullOrWhiteSpace(_activeRelayInfo.WireProtocol))
+                    {
+                        _activeRelayInfo.WireProtocol = probe.WireProtocol;
+                        relayChanged = true;
+                    }
+                    if (relayChanged)
+                    {
+                        _store.UpsertRelay(_data, _activeRelayInfo);
+                        RefreshRelayBindings();
+                        SyncHostProtocolFromActiveRelay();
+                        UpdateRelayStepView();
+                    }
+
                     bool allOk = (probe.TcpOk || probe.QuicOk) && (!probe.StunTested || probe.StunOk);
                     MessageBox.Show(this,
-                        $"目标：{_activeRelayInfo.ServerAddr}:{_activeRelayInfo.ServerPort}\n\n" + FormatProbe(probe, _activeRelayInfo.ServerPort),
+                        $"目标：{_activeRelayInfo.ServerAddr}:{_activeRelayInfo.ServerPort}\n\n" + FormatProbe(probe, _activeRelayInfo.ServerPort) + syncNote,
                         "外网连通性检测结果",
                         MessageBoxButton.OK,
                         allOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
                 }
             }
+            else if (res.ExitCode != 0)
+            {
+                string msg = res.ErrorEvent?.Message ?? "连通性检测失败";
+                TxtDeployStatus.Text = msg;
+                MessageBox.Show(this, msg, "检测失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            TxtDeployStatus.Text = "连通性检测已取消或超时。";
+            AppendLog("warn", "中转连通性检测已取消或超时。");
         }
         finally
         {
+            EndDeployOpCts();
             SetDeployBusy(false);
         }
     }
@@ -2069,13 +2473,23 @@ public partial class MainWindow : Window
             MessageBox.Show(this, "中转端口无效，请输入 1024–65535 范围内的已部署端口。", "端口无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        var (stunPort, stunAltPort) = ComputeDefaultStunPorts(bindPort);
+        var (defaultStunPort, defaultStunAltPort) = ComputeDefaultStunPorts(bindPort);
+        string targetHost = TxtDeployHost.Text.Trim();
+        bool matchesActive = _activeRelayInfo is not null &&
+            string.Equals(_activeRelayInfo.ServerAddr, targetHost, StringComparison.OrdinalIgnoreCase);
+        int stunPort = matchesActive && _activeRelayInfo!.StunPort > 0 ? _activeRelayInfo.StunPort : defaultStunPort;
+        int stunAltPort = matchesActive && _activeRelayInfo!.StunAltPort > 0 ? _activeRelayInfo.StunAltPort : defaultStunAltPort;
+
         if (MessageBox.Show(this,
-                $"确认清理 {TxtDeployHost.Text.Trim()} 上的 frps-rdp 与自建 frdp-stun 隔离服务及对应防火墙规则？（不影响服务器现网业务）",
+                $"确认清理 {targetHost} 上的 frps-rdp 与独享 frdp-stun 隔离服务及对应防火墙规则？\n\n仅清理 FRDP 专属资源，不会影响服务器其他现网业务。",
                 "确认卸载", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
+        var ct = BeginDeployOpCts(TimeSpan.FromSeconds(90));
         SetDeployBusy(true);
+        PanelDeployFeedback.Visibility = Visibility.Visible;
+        PrgDeploy.Value = 15;
+        TxtDeployStatus.Text = $"正在卸载 {targetHost} 上的 frps-rdp 服务...";
         try
         {
             var res = await RunSshCommandWithTofuAsync("undeploy", tofu => new
@@ -2084,20 +2498,39 @@ public partial class MainWindow : Window
                 bindPort,
                 stunPort,
                 stunAltPort
-            });
+            }, ct);
             if (res.ExitCode == 0)
             {
-                _editingRelayForm = true;
+                UndeployResult? undeployRes = null;
+                if (res.ResultEvent?.Data is JsonElement uel)
+                {
+                    try { undeployRes = JsonSerializer.Deserialize<UndeployResult>(uel.GetRawText(), JsonOptions); } catch { }
+                }
+                _store.RemoveRelay(_data, targetHost, bindPort);
+                RefreshRelayBindings();
+                _activeRelayInfo = _relays.Count > 0 ? _relays[0] : null;
+                _editingRelayForm = _activeRelayInfo is null;
+                SyncHostProtocolFromActiveRelay();
                 UpdateRelayStepView();
-                MessageBox.Show(this, "已清理远端 frps-rdp 与自建 frdp-stun。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+
+                string msg = !string.IsNullOrWhiteSpace(undeployRes?.Message)
+                    ? undeployRes.Message
+                    : "已彻底清理远端 frps-rdp 与独享 frdp-stun 服务及防火墙规则（现网其他服务未受影响）。";
+                MessageBox.Show(this, msg, "完成", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else if (res.ExitCode != 10)
             {
                 MessageBox.Show(this, res.ErrorEvent?.Message ?? "卸载失败", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
+        catch (OperationCanceledException)
+        {
+            TxtDeployStatus.Text = "卸载操作已取消或超时。";
+            AppendLog("warn", "卸载远端服务已取消或超时。");
+        }
         finally
         {
+            EndDeployOpCts();
             SetDeployBusy(false);
         }
     }
@@ -2180,17 +2613,17 @@ public partial class MainWindow : Window
             BannerForceGuestConflict.Visibility = Visibility.Collapsed;
             _lastPromptedHostIssue = HostConfigIssue.None;
         }
-        SetPill(PillSvc, TxtPillSvc, st.ServiceRunning ? "后台服务运行中" : "后台服务未启动", st.ServiceRunning);
-
         _currentHostConfigIssue = issue;
         _hostServiceInstalled = st.ServiceInstalled;
         _hostServiceRunning = st.ServiceRunning;
+        _localHostInfo = st.ConfiguredHost;
         SyncLegalNoticeCheckboxUi(st.LegalNoticeEnabled, st.RemoteActivity?.LegalNoticeActive ?? _remoteState.LegalNoticeActive);
         if (st.RemoteActivity is not null)
         {
             _remoteMonitor?.ApplyExternalSnapshot(st.RemoteActivity);
         }
         UpdateSidebarHostControlUi();
+        UpdateHostServicePillUi();
 
         if (rdpReady && st.ServiceRunning)
         {
@@ -2268,6 +2701,8 @@ public partial class MainWindow : Window
                 ServerPort = _localHostInfo.RelayPort,
                 AuthToken = _localHostInfo.AuthToken,
                 Protocol = string.IsNullOrWhiteSpace(_localHostInfo.Protocol) ? "quic" : _localHostInfo.Protocol,
+                WireProtocol = _localHostInfo.WireProtocol,
+                TlsCaCertPem = _localHostInfo.TlsCaCertPem,
                 StunServer = recStun,
                 SelfHostedStun = recSelfHosted,
                 StunPort = recStunPort,
@@ -2277,6 +2712,7 @@ public partial class MainWindow : Window
             RefreshRelayBindings();
             _activeRelayInfo = recovered;
             _editingRelayForm = false;
+            SyncHostProtocolFromActiveRelay();
             UpdateRelayStepView();
         }
         UpdateShareCard();
@@ -2401,6 +2837,7 @@ public partial class MainWindow : Window
 
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var res = await _engine.RunCommandAsync("host-fix-rdp", new
             {
                 enableH264 = ChkEnableH264.IsChecked == true,
@@ -2412,7 +2849,7 @@ public partial class MainWindow : Window
                     TxtHostActionStatus.Text = ev.Message;
                     AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
                 }
-            }));
+            }), cts.Token);
 
             _hostConfigWatcher.SyncBaseline();
 
@@ -2433,6 +2870,11 @@ public partial class MainWindow : Window
                 TxtHostActionStatus.Text = errMsg;
                 MessageBox.Show(this, errMsg, "自动修复失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            TxtHostActionStatus.Text = "自动修复操作超时，请重试或查看运行日志。";
+            AppendLog("warn", "host-fix-rdp 操作超时。");
         }
         finally
         {
@@ -2463,7 +2905,12 @@ public partial class MainWindow : Window
     {
         if (_activeRelayInfo is null || string.IsNullOrWhiteSpace(_activeRelayInfo.AuthToken))
         {
-            MessageBox.Show(this, "请先完成第 1 步「公网中转服务器」部署（或选择填入已有中转 Token）。", "请先完成第 1 步", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, "请先完成第 1 步「公网中转服务器」部署（或选择填入已有中转 Token 与 TLS CA 证书）。", "请先完成第 1 步", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (!IsValidPemCertificateText(_activeRelayInfo.TlsCaCertPem))
+        {
+            MessageBox.Show(this, "第 1 步中转配置缺少有效的中转 TLS CA 证书（FRDP v2.0+ 强制校验 CA）。\n\n请点击第 1 步「修改 / 重部署」重新部署中转，或从「远程连接」导入新版连接码后点击「复用此中转配置到本机」。", "缺少 TLS CA 证书", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -2487,12 +2934,15 @@ public partial class MainWindow : Window
 
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
             var res = await _engine.RunCommandAsync("host-setup", new
             {
                 relayAddr = _activeRelayInfo.ServerAddr,
                 relayPort = _activeRelayInfo.ServerPort,
                 authToken = _activeRelayInfo.AuthToken,
                 protocol = CmbHostProto.SelectedIndex == 1 ? "tcp" : "quic",
+                wireProtocol = "v2",
+                tlsCaCertPem = _activeRelayInfo.TlsCaCertPem ?? "",
                 stunServer = string.IsNullOrWhiteSpace(_activeRelayInfo.StunServer) ? "stun.miwifi.com:3478" : _activeRelayInfo.StunServer,
                 hostName = TxtHostDisplayName.Text.Trim(),
                 hostId = _localHostInfo?.Id ?? "",
@@ -2509,7 +2959,7 @@ public partial class MainWindow : Window
             {
                 TxtHostActionStatus.Text = ev.Message;
                 AppendLog(string.IsNullOrWhiteSpace(ev.Level) ? "info" : ev.Level, ev.Message);
-            }));
+            }), cts.Token);
 
             _hostConfigWatcher.SyncBaseline();
 
@@ -2525,6 +2975,11 @@ public partial class MainWindow : Window
                 TxtHostActionStatus.Text = msg;
                 MessageBox.Show(this, msg, "配置失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            TxtHostActionStatus.Text = "本机服务配置超时，请检查 Windows 服务状态后重试。";
+            AppendLog("warn", "host-setup 执行超时。");
         }
         finally
         {
@@ -2596,9 +3051,10 @@ public partial class MainWindow : Window
     private void OnCopyHostInfoClick(object sender, RoutedEventArgs e)
     {
         if (_localHostInfo is null) return;
-        Clipboard.SetText(BuildLocalHostSummary(_localHostInfo, reveal: true));
         TxtHostActionStatus.Visibility = Visibility.Visible;
-        TxtHostActionStatus.Text = "已复制中转与本机完整连接信息到剪贴板。";
+        TxtHostActionStatus.Text = TrySetClipboardText(BuildLocalHostSummary(_localHostInfo, reveal: true), out _)
+            ? "已复制中转与本机完整连接信息到剪贴板。"
+            : "剪贴板当前被其他程序占用，请稍后重试或手动选中上方文本框复制。";
     }
 
     private void OnGenerateShareCodeClick(object sender, RoutedEventArgs e)
@@ -2983,7 +3439,7 @@ public partial class MainWindow : Window
         string extraArgs = string.Empty;
         if (!string.IsNullOrWhiteSpace(zipPath) && File.Exists(zipPath))
         {
-            string safeZip = zipPath.Replace("\"", string.Empty);
+            string safeZip = zipPath.Replace("\"", string.Empty).TrimEnd('\\');
             extraArgs = $"--upgrade-zip \"{safeZip}\"";
             if (TryResolveCountdownSeconds(out int secs, out _))
             {
@@ -3393,7 +3849,11 @@ public partial class MainWindow : Window
 
     private void OnCopyLogsClick(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrEmpty(TxtLogs.Text)) Clipboard.SetText(TxtLogs.Text);
+        if (string.IsNullOrEmpty(TxtLogs.Text)) return;
+        if (!TrySetClipboardText(TxtLogs.Text, out _))
+        {
+            MessageBox.Show(this, "剪贴板当前正被占用，请稍后重试或手动选中日志按 Ctrl+C 复制。", "复制提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void OnClearLogsClick(object sender, RoutedEventArgs e) => TxtLogs.Clear();
@@ -3407,10 +3867,20 @@ public partial class MainWindow : Window
         string pyInfo = !string.IsNullOrWhiteSpace(insp.Python3Path)
             ? $"{insp.Python3Path} ({insp.Python3Version})"
             : "未检测到（将回退外部 STUN）";
-        string stunSvc = insp.FrdpStunActive
-            ? $"运行中（PID {insp.FrdpStunPid}，UDP {insp.FrdpStunPort}/{insp.FrdpStunAltPort}）"
-            : (insp.FrdpStunInstalled ? "已安装未运行" : "未部署");
-        sb.AppendLine($"Python3：{pyInfo} | 自建 STUN：{stunSvc}");
+        string stunSvc;
+        if (insp.FrdpStunActive)
+        {
+            stunSvc = $"frdp-stun 运行中（PID {insp.FrdpStunPid}，UDP {insp.FrdpStunPort}/{insp.FrdpStunAltPort}）";
+        }
+        else if (insp.FrdpStunInstalled)
+        {
+            stunSvc = $"frdp-stun 已安装未运行（UDP {insp.FrdpStunPort}/{insp.FrdpStunAltPort}）";
+        }
+        else
+        {
+            stunSvc = "未部署";
+        }
+        sb.AppendLine($"Python3：{pyInfo} | STUN 服务：{stunSvc}");
         sb.AppendLine($"控制端口 {port} 冲突：{(insp.PortConflicts.Count > 0 ? string.Join("; ", insp.PortConflicts) : "无冲突")}");
         if (stunPort > 0 && stunAltPort > 0)
         {
@@ -3426,6 +3896,12 @@ public partial class MainWindow : Window
         var sb = new StringBuilder();
         sb.AppendLine($"TCP  {port}：{tcp}");
         sb.AppendLine($"QUIC {port}：{quic}");
+        if (!string.IsNullOrWhiteSpace(p.WireProtocol) || p.TlsVerified)
+        {
+            string wireText = string.IsNullOrWhiteSpace(p.WireProtocol) ? "Wire v2" : $"Wire {p.WireProtocol}";
+            string tlsText = p.TlsVerified ? "TLS CA 强校验" : "TLS CA 未配置/校验失败";
+            sb.AppendLine($"安全协商：{wireText} · {tlsText}");
+        }
         if (p.StunTested)
         {
             string stun = p.StunOk
@@ -3441,8 +3917,9 @@ public partial class MainWindow : Window
     {
         string tok = reveal ? h.AuthToken : MaskSecret(h.AuthToken);
         string sk = reveal ? h.SecretKey : MaskSecret(h.SecretKey);
+        string tlsNote = IsValidPemCertificateText(h.TlsCaCertPem) ? "TLS CA 强校验" : "⚠ 缺少 TLS CA";
         return $"[中转服务器]\n"
-             + $"  地址：{h.RelayAddr}:{h.RelayPort}（{h.Protocol.ToUpperInvariant()} / TLS 强制加密）\n"
+             + $"  地址：{h.RelayAddr}:{h.RelayPort}（{h.Protocol.ToUpperInvariant()} / Wire v2 / {tlsNote}）\n"
              + $"  Token：{tok}\n"
              + $"  STUN：{h.StunServer}\n\n"
              + $"[本机连接信息]\n"
@@ -3460,6 +3937,40 @@ public partial class MainWindow : Window
         string trimmedStun = stunServer.Trim();
         if (!trimmedStun.StartsWith(trimmedRelay + ":", StringComparison.OrdinalIgnoreCase)) return false;
         return int.TryParse(trimmedStun[(trimmedRelay.Length + 1)..], out stunPort) && stunPort is >= 1024 and <= 65535;
+    }
+
+    private static bool IsValidPemCertificateText(string? pem)
+    {
+        if (string.IsNullOrWhiteSpace(pem) ||
+            !pem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal) ||
+            !pem.Contains("-----END CERTIFICATE-----", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        try
+        {
+            using var cert = X509Certificate2.CreateFromPem(pem);
+            return cert.RawData.Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string ComputeCertSha256Fingerprint(string? pem)
+    {
+        if (string.IsNullOrWhiteSpace(pem)) return string.Empty;
+        try
+        {
+            using var cert = X509Certificate2.CreateFromPem(pem);
+            byte[] hash = cert.GetCertHash(HashAlgorithmName.SHA256);
+            return "SHA256:" + Convert.ToHexString(hash).ToLowerInvariant();
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     private static string MaskSecret(string secret)

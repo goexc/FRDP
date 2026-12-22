@@ -4,7 +4,9 @@ using System.Windows.Input;
 using FrdpApp.Models;
 using FrdpApp.Services;
 using Brush = System.Windows.Media.Brush;
+using Button = System.Windows.Controls.Button;
 using Clipboard = System.Windows.Clipboard;
+using Grid = System.Windows.Controls.Grid;
 
 namespace FrdpApp.Views;
 
@@ -18,6 +20,8 @@ public partial class ShareCodeDialog : Window
     private readonly EngineClient _engine;
     private readonly HostConnectionInfo? _hostToEncode;
     private readonly bool _isEncodeMode;
+
+    private Button ActiveActionButton => _isEncodeMode ? BtnAction : BtnImport;
 
     public HostConnectionInfo? ImportedHost { get; private set; }
 
@@ -33,19 +37,60 @@ public partial class ShareCodeDialog : Window
             Title = "生成加密连接码";
             TxtHeader.Text = $"导出「{hostToEncode!.Name}」加密连接码";
             TxtSub.Text = "输入自定义分享口令，将中转服务器信息与本机连接信息打包为单串 AES-256-GCM 密文连接码。";
+            TxtPassphraseLabel.Text = "分享口令（用于 AES-256-GCM 加密保护）";
             BtnAction.Content = "生成连接码";
             TxtCode.IsReadOnly = true;
             BtnCopy.Visibility = Visibility.Visible;
             BtnCopy.IsEnabled = false;
+            BtnClose.Content = "关闭";
+            BtnImport.Visibility = Visibility.Collapsed;
+
+            KeyboardNavigation.SetTabIndex(PnlPassphrase, 0);
+            KeyboardNavigation.SetTabIndex(PnlCode, 1);
+            KeyboardNavigation.SetTabIndex(PnlFooter, 2);
+            BtnCopy.TabIndex = 0;
+            BtnClose.TabIndex = 1;
         }
         else
         {
             Title = "导入加密连接码";
             TxtHeader.Text = "通过加密连接码导入远程主机";
             TxtSub.Text = "粘贴对方导出的 frdp://v1.... 单串连接码并输入分享口令，解密后将通过 Windows DPAPI 加密保存。";
-            BtnAction.Content = "解密并导入";
+            TxtPassphraseLabel.Text = "分享口令（用于 AES-256-GCM 解密校验）";
+
+            // 导入模式下先展示连接码输入框，再展示口令输入框，主操作按钮置于底部操作栏
+            RowSlot1.Height = new GridLength(1, GridUnitType.Star);
+            RowSlot2.Height = GridLength.Auto;
+            Grid.SetRow(PnlCode, 1);
+            PnlCode.Margin = new Thickness(0, 0, 0, 12);
+            Grid.SetRow(PnlPassphrase, 2);
+            PnlPassphrase.Margin = new Thickness(0, 0, 0, 6);
+
+            ColActionSpacer.Width = new GridLength(0);
+            BtnAction.Visibility = Visibility.Collapsed;
             TxtCode.IsReadOnly = false;
+            BtnCopy.Visibility = Visibility.Collapsed;
+            BtnClose.Content = "取消";
+            BtnImport.Visibility = Visibility.Visible;
+
+            KeyboardNavigation.SetTabIndex(PnlCode, 0);
+            KeyboardNavigation.SetTabIndex(PnlPassphrase, 1);
+            KeyboardNavigation.SetTabIndex(PnlFooter, 2);
+            BtnImport.TabIndex = 0;
+            BtnClose.TabIndex = 1;
         }
+
+        Loaded += (_, _) =>
+        {
+            if (_isEncodeMode)
+            {
+                PwdPassphrase.Focus();
+            }
+            else
+            {
+                TxtCode.Focus();
+            }
+        };
     }
 
     private void SetStatus(string text, string brushKey)
@@ -54,9 +99,25 @@ public partial class ShareCodeDialog : Window
         TxtStatus.Text = text;
     }
 
+    private void OnCodeKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (!_isEncodeMode && e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            if (string.IsNullOrWhiteSpace(PwdPassphrase.Password))
+            {
+                PwdPassphrase.Focus();
+            }
+            else if (ActiveActionButton.IsEnabled)
+            {
+                OnActionClick(sender, new RoutedEventArgs());
+            }
+        }
+    }
+
     private void OnPassphraseKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && BtnAction.IsEnabled)
+        if (e.Key == Key.Enter && ActiveActionButton.IsEnabled)
         {
             e.Handled = true;
             OnActionClick(sender, new RoutedEventArgs());
@@ -66,24 +127,48 @@ public partial class ShareCodeDialog : Window
     private async void OnActionClick(object sender, RoutedEventArgs e)
     {
         string pass = PwdPassphrase.Password;
-        if (string.IsNullOrWhiteSpace(pass))
+        string code = string.Empty;
+
+        if (_isEncodeMode)
         {
-            SetStatus("请输入口令（建议至少 6 位）。", "WarningText");
-            return;
+            if (string.IsNullOrWhiteSpace(pass))
+            {
+                SetStatus("请输入口令（建议至少 6 位）。", "WarningText");
+                PwdPassphrase.Focus();
+                return;
+            }
+        }
+        else
+        {
+            code = TxtCode.Text.Trim();
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                SetStatus("请先粘贴 frdp://v1.... 连接码。", "WarningText");
+                TxtCode.Focus();
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(pass))
+            {
+                SetStatus("请输入分享口令。", "WarningText");
+                PwdPassphrase.Focus();
+                return;
+            }
         }
 
-        BtnAction.IsEnabled = false;
+        ActiveActionButton.IsEnabled = false;
         SetStatus(_isEncodeMode ? "正在执行 Argon2id 密钥派生与 AES-256-GCM 加密..." : "正在解密与校验连接码...", "TextSecondary");
 
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             if (_isEncodeMode)
             {
                 var res = await _engine.RunCommandAsync("share-encode", new
                 {
                     passphrase = pass,
                     host = _hostToEncode
-                });
+                }, ct: cts.Token);
+                if (!IsLoaded) return;
                 if (res.ExitCode != 0 || res.ResultEvent?.Data is null)
                 {
                     SetStatus(res.ErrorEvent?.Message ?? "生成失败。", "DangerText");
@@ -96,17 +181,12 @@ public partial class ShareCodeDialog : Window
             }
             else
             {
-                string code = TxtCode.Text.Trim();
-                if (string.IsNullOrWhiteSpace(code))
-                {
-                    SetStatus("请先粘贴 frdp://v1.... 连接码。", "WarningText");
-                    return;
-                }
                 var res = await _engine.RunCommandAsync("share-decode", new
                 {
                     passphrase = pass,
                     code
-                });
+                }, ct: cts.Token);
+                if (!IsLoaded) return;
                 if (res.ExitCode != 0 || res.ResultEvent?.Data is null)
                 {
                     SetStatus(res.ErrorEvent?.Message ?? "解密失败，请核对口令或连接码。", "DangerText");
@@ -123,19 +203,36 @@ public partial class ShareCodeDialog : Window
                 Close();
             }
         }
+        catch (OperationCanceledException)
+        {
+            if (IsLoaded)
+            {
+                SetStatus("加解密超时，请重试。", "DangerText");
+            }
+        }
         finally
         {
-            BtnAction.IsEnabled = true;
+            ActiveActionButton.IsEnabled = true;
         }
     }
 
     private void OnCopyClick(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrWhiteSpace(TxtCode.Text))
+        if (string.IsNullOrWhiteSpace(TxtCode.Text)) return;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            Clipboard.SetText(TxtCode.Text);
-            SetStatus("加密连接码已复制到剪贴板！", "SuccessText");
+            try
+            {
+                Clipboard.SetText(TxtCode.Text);
+                SetStatus("加密连接码已复制到剪贴板！", "SuccessText");
+                return;
+            }
+            catch
+            {
+                Thread.Sleep(40);
+            }
         }
+        SetStatus("剪贴板当前被远程桌面或其他程序占用，请全选上方文本框手动按 Ctrl+C 复制。", "WarningText");
     }
 
     private void OnCloseClick(object sender, RoutedEventArgs e)

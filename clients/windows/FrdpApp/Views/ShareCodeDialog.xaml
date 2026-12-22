@@ -7,8 +7,9 @@
     <Grid Margin="22">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
+            <RowDefinition x:Name="RowSlot1" Height="Auto"/>
+            <RowDefinition x:Name="RowSlot2" Height="*"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -17,37 +18,40 @@
             <TextBlock x:Name="TxtSub" Style="{StaticResource PageSubtitle}" TextWrapping="Wrap"/>
         </StackPanel>
 
-        <Grid Grid.Row="1" Margin="0,0,0,12">
+        <Grid x:Name="PnlPassphrase" Grid.Row="1" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="10"/>
+                <ColumnDefinition x:Name="ColActionSpacer" Width="10"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0">
-                <TextBlock Text="分享口令（用于 AES-256-GCM 加密保护）" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="TxtPassphraseLabel" Text="分享口令（用于 AES-256-GCM 加密保护）" Style="{StaticResource FieldLabel}"/>
                 <PasswordBox x:Name="PwdPassphrase" KeyDown="OnPassphraseKeyDown"/>
             </StackPanel>
             <Button x:Name="BtnAction" Grid.Column="2" VerticalAlignment="Bottom" MinWidth="112"
                     Style="{StaticResource PrimaryButton}" Click="OnActionClick"/>
         </Grid>
 
-        <Grid Grid.Row="2" Margin="0,0,0,12">
+        <Grid x:Name="PnlCode" Grid.Row="2" Margin="0,0,0,6">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
-                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <TextBlock x:Name="TxtCodeLabel" Style="{StaticResource FieldLabel}" Text="单串加密连接码（frdp://v1....）"/>
             <TextBox x:Name="TxtCode" Grid.Row="1" TextWrapping="Wrap" AcceptsReturn="False"
                      VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"
-                     VerticalContentAlignment="Top" Padding="10"/>
-            <TextBlock x:Name="TxtStatus" Grid.Row="2" Foreground="{StaticResource WarningText}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                     VerticalContentAlignment="Top" Padding="10" KeyDown="OnCodeKeyDown"/>
         </Grid>
 
-        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
+        <TextBlock x:Name="TxtStatus" Grid.Row="3" MinHeight="18" Foreground="{StaticResource WarningText}"
+                   Margin="0,0,0,12" TextWrapping="Wrap"/>
+
+        <StackPanel x:Name="PnlFooter" Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="BtnCopy" Content="复制连接码" Style="{StaticResource PrimaryButton}" Margin="0,0,10,0"
                     Visibility="Collapsed" Click="OnCopyClick"/>
-            <Button Content="关闭" Style="{StaticResource SecondaryButton}" Width="88" Click="OnCloseClick"/>
+            <Button x:Name="BtnClose" Content="关闭" Style="{StaticResource SecondaryButton}" Width="88" Click="OnCloseClick"/>
+            <Button x:Name="BtnImport" Content="解密并导入" Style="{StaticResource PrimaryButton}" MinWidth="112" Margin="10,0,0,0"
+                    Visibility="Collapsed" Click="OnActionClick"/>
         </StackPanel>
     </Grid>
 </Window>
