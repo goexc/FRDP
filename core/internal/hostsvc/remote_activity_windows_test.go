@@ -202,3 +202,59 @@ func TestRemoteActivityTrackerLifecycleAndACL(t *testing.T) {
 		t.Fatalf("unexpected recent session record: %+v", snap.RecentSessions)
 	}
 }
+
+func TestRemoteActivityRelayNotOverwrittenByP2PAndTunnelTelemetry(t *testing.T) {
+	tmpDir := t.TempDir()
+	statusDir := filepath.Join(tmpDir, "public")
+	statusPath := filepath.Join(statusDir, "remote-activity.json")
+	backupPath := filepath.Join(tmpDir, "legal-notice-backup.json")
+
+	now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	observed := []observedRdpSession{
+		{SessionID: 2, ClientName: "CLIENT-RELAY", UserName: "Admin", ClientAddr: "127.0.0.1"},
+	}
+	store := &memLegalNoticeStore{caption: "", capExists: true, text: "", textExists: true}
+
+	tracker := &remoteActivityTracker{
+		statusPath:    statusPath,
+		querySessions: func() []observedRdpSession { return observed },
+		nowFn:         func() time.Time { return now },
+		guard:         &LegalNoticeGuard{store: store, backupPath: backupPath},
+		active:        map[uint32]*trackedSession{},
+	}
+
+	// 1. Update tunnel telemetry (Plan A TCP fallback online).
+	tracker.UpdateTunnelStatus(true, "online", "tcp", "v2", true, "")
+
+	// 2. Establish an active FRDP relay session.
+	tracker.RecordInboundTunnel("frdp_relay", "198.51.100.10:50000")
+	tracker.Reconcile(wtsEventRemoteConnect, true)
+
+	// 3. A background P2P hole punch arrives later -> MUST NOT mislabel the active relay session as frdp_p2p!
+	now = now.Add(5 * time.Second)
+	tracker.RecordInboundTunnel("frdp_p2p", "203.0.113.88:60000")
+
+	raw, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatalf("read snapshot failed: %v", err)
+	}
+	var snap schema.RemoteActivitySnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if !snap.TunnelOnline || snap.TunnelState != "online" || snap.TunnelProtocol != "tcp" || snap.TunnelWireProtocol != "v2" || !snap.TunnelTlsVerified {
+		t.Fatalf("unexpected tunnel telemetry in snapshot: %+v", snap)
+	}
+	if len(snap.ActiveSessions) != 1 || snap.ActiveSessions[0].AccessChannel != "frdp_relay" {
+		t.Fatalf("expected active session to remain frdp_relay (not overwritten by background p2p), got %+v", snap.ActiveSessions)
+	}
+
+	// 4. Stopping the service must mark TunnelOnline=false and TunnelState="stopped".
+	tracker.OnServiceStop()
+	raw, _ = os.ReadFile(statusPath)
+	snap = schema.RemoteActivitySnapshot{}
+	_ = json.Unmarshal(raw, &snap)
+	if snap.TunnelOnline || snap.TunnelState != "stopped" {
+		t.Fatalf("expected stopped tunnel telemetry after OnServiceStop, got online=%v state=%q", snap.TunnelOnline, snap.TunnelState)
+	}
+}

@@ -137,6 +137,9 @@ func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) (ConfigureRes
 		if err := writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "fEnableVirtualizedGraphics", 1); err != nil {
 			return res, fmt.Errorf("配置图形加速策略失败: %w", err)
 		}
+	} else {
+		// Explicitly set 0 so disabling H.264 hardware encode preference takes effect deterministically.
+		_ = writeDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVCHardwareEncodePreferred", 0)
 	}
 
 	if enableAVC444 {
@@ -149,6 +152,14 @@ func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) (ConfigureRes
 	}
 
 	return res, nil
+}
+
+// QueryRDPPort reads the configured Windows RDP listener port from registry (defaults to 3389).
+func QueryRDPPort() int {
+	if v, ok := readDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "PortNumber"); ok && v >= 1 && v <= 65535 {
+		return int(v)
+	}
+	return 3389
 }
 
 func readDWORD(root registry.Key, path, name string) (uint32, bool) {

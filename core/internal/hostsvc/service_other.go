@@ -22,6 +22,9 @@ func FileSHA256(_ string) (string, error) {
 func SyncServiceBinary(_ string, _ time.Duration) (bool, bool, error) {
 	return false, false, errors.New("Windows service sync is only supported on Windows")
 }
+func LoadConfig() (schema.LocalHostServiceConfig, error) {
+	return schema.LocalHostServiceConfig{}, errors.New("Windows service config is only supported on Windows")
+}
 func LoadConfiguredHostInfo() *schema.HostConnectionInfo { return nil }
 func QueryLegalNoticeEnabled() bool                      { return false }
 func LoadRemoteActivitySnapshot() *schema.RemoteActivitySnapshot {

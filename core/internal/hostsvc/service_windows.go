@@ -269,6 +269,8 @@ func ConfigToHostInfo(cfg schema.LocalHostServiceConfig) *schema.HostConnectionI
 		RelayPort:         cfg.RelayPort,
 		AuthToken:         cfg.AuthToken,
 		Protocol:          cfg.Protocol,
+		WireProtocol:      cfg.WireProtocol,
+		TlsCaCertPem:      cfg.TlsCaCertPem,
 		StunServer:        cfg.StunServer,
 		XtcpProxyName:     cfg.XtcpProxyName,
 		StcpProxyName:     cfg.StcpProxyName,
@@ -303,6 +305,27 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		return info, errors.New("部署本机被控端服务与 RDP 策略需要管理员权限")
 	}
 
+	var existing *schema.LocalHostServiceConfig
+	if !req.RotateCredentials {
+		if prev, err := LoadConfig(); err == nil && strings.TrimSpace(prev.HostID) != "" {
+			existing = &prev
+		}
+	}
+
+	wireProto, err := tunnel.NormalizeWireProtocol(req.WireProtocol)
+	if err != nil {
+		return info, err
+	}
+	tlsCA := strings.TrimSpace(req.TlsCaCertPem)
+	if tlsCA == "" && existing != nil &&
+		strings.EqualFold(strings.TrimSpace(existing.RelayAddr), strings.TrimSpace(req.RelayAddr)) &&
+		existing.RelayPort == req.RelayPort {
+		tlsCA = strings.TrimSpace(existing.TlsCaCertPem)
+	}
+	if _, err := tunnel.ParsePinnedCAPool(tlsCA); err != nil {
+		return info, err
+	}
+
 	emitter.Progress("rdp_config", 20, "正在检测共享模式并配置本机 Windows 远程桌面（NLA 自适应 + H.264/AVC）...")
 	if req.ConfigureRDP || req.EnableH264 || req.EnableAVC444 {
 		cfgRes, err := winrdp.Configure(req.ConfigureRDP, req.EnableH264, req.EnableAVC444)
@@ -322,13 +345,6 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		hostName = "win-host"
 	}
 
-	var existing *schema.LocalHostServiceConfig
-	if !req.RotateCredentials {
-		if prev, err := LoadConfig(); err == nil && strings.TrimSpace(prev.HostID) != "" {
-			existing = &prev
-		}
-	}
-
 	hostID, xtcpName, stcpName, secretKey, err := resolveHostIdentity(hostName, req, existing)
 	if err != nil {
 		return info, err
@@ -343,6 +359,10 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 	stun := strings.TrimSpace(req.StunServer)
 	if stun == "" {
 		stun = schema.DefaultStunServer
+	}
+	localRdpPort := req.LocalRdpPort
+	if localRdpPort <= 0 || localRdpPort > 65535 {
+		localRdpPort = winrdp.QueryRDPPort()
 	}
 
 	rdpUser := strings.TrimSpace(req.RdpUsername)
@@ -366,11 +386,13 @@ func Setup(req schema.HostSetupRequest, emitter *schema.EventEmitter) (schema.Ho
 		RelayPort:          req.RelayPort,
 		AuthToken:          strings.TrimSpace(req.AuthToken),
 		Protocol:           proto,
+		WireProtocol:       wireProto,
+		TlsCaCertPem:       tlsCA,
 		StunServer:         stun,
 		XtcpProxyName:      xtcpName,
 		StcpProxyName:      stcpName,
 		SecretKey:          secretKey,
-		LocalRDPPort:       schema.DefaultRDPPort,
+		LocalRDPPort:       localRdpPort,
 		StcpLimit:          strings.TrimSpace(req.StcpLimit),
 		RdpUsername:        rdpUser,
 		LegalNoticeEnabled: legalNoticeEnabled,
@@ -544,7 +566,9 @@ func installOrRestartService(srcExe string) error {
 			cfg.Description = ServiceDescription
 			cfg.StartType = mgr.StartAutomatic
 			cfg.BinaryPathName = fmt.Sprintf(`"%s" host-service`, dstExe)
-			_ = existing.UpdateConfig(cfg)
+			if uerr := existing.UpdateConfig(cfg); uerr != nil {
+				return fmt.Errorf("更新 FRDPHostService 服务配置失败: %w", uerr)
+			}
 		}
 	} else {
 		existing, err = m.CreateService(
@@ -572,18 +596,10 @@ func installOrRestartService(srcExe string) error {
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}, 86400)
 
-	if err := existing.Start(); err != nil {
+	if err := startAndWaitRunning(existing, 12*time.Second); err != nil {
 		return fmt.Errorf("启动 FRDPHostService 失败: %w", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err := existing.Query()
-		if err == nil && st.State == svc.Running {
-			return nil
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	return errors.New("等待 FRDPHostService 进入 Running 状态超时")
+	return nil
 }
 
 func stopServiceWait(s *mgr.Service) {
@@ -733,6 +749,12 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 		}
 		return false, 1
 	}
+	if _, _, verr := tunnel.BuildHostFRPConfigs(cfg); verr != nil {
+		if elog != nil {
+			_ = elog.Error(2, fmt.Sprintf("FRDPHostService config rejected by strict v2.0+ validation (missing TLS CA or unsupported wire protocol): %v", verr))
+		}
+		return false, 2
+	}
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
@@ -742,6 +764,7 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	tracker.Reconcile(0, true)
 
 	var (
+		startMu   sync.Mutex
 		mu        sync.Mutex
 		runCancel context.CancelFunc
 		runDone   chan struct{}
@@ -749,6 +772,9 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	)
 
 	startRunner := func() {
+		startMu.Lock()
+		defer startMu.Unlock()
+
 		mu.Lock()
 		prevCancel := runCancel
 		prevDone := runDone
@@ -757,12 +783,18 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 		if prevCancel != nil {
 			prevCancel()
 			if prevDone != nil {
-				// Wait briefly so previous FRP control connection closes cleanly before re-registering proxies.
+				// Wait up to 5s (interruptible by service stop) so the previous FRP control session
+				// closes cleanly before re-registering proxies (prevents duplicate proxy registration races).
 				select {
 				case <-prevDone:
-				case <-time.After(2 * time.Second):
+				case <-rootCtx.Done():
+					return
+				case <-time.After(5 * time.Second):
 				}
 			}
+		}
+		if rootCtx.Err() != nil {
+			return
 		}
 
 		ctx, cancel := context.WithCancel(rootCtx)
@@ -776,6 +808,7 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 			defer close(done)
 			hooks := tunnel.HostRuntimeHooks{
 				OnInboundConn: tracker.RecordInboundTunnel,
+				OnTunnelState: tracker.UpdateTunnelStatus,
 			}
 			for {
 				if ctx.Err() != nil {
@@ -833,11 +866,18 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 				tracker.OnServiceStop()
 				rootCancel()
 				mu.Lock()
-				if runCancel != nil {
-					runCancel()
-				}
+				cancelFn := runCancel
+				doneCh := runDone
 				mu.Unlock()
-				time.Sleep(300 * time.Millisecond)
+				if cancelFn != nil {
+					cancelFn()
+				}
+				if doneCh != nil {
+					select {
+					case <-doneCh:
+					case <-time.After(2 * time.Second):
+					}
+				}
 				return false, 0
 			case svc.PowerEvent:
 				if c.EventType == pbtApmResumeAutomatic || c.EventType == pbtApmResumeSuspend {

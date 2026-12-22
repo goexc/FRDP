@@ -259,6 +259,15 @@ type remoteActivityTracker struct {
 	lastInboundPeer    string
 	lastInboundAt      time.Time
 
+	tunnelOnline       bool
+	tunnelState        string
+	tunnelProtocol     string
+	tunnelWireProtocol string
+	tunnelTlsVerified  bool
+	tunnelLastError    string
+	tunnelConnectedAt  string
+	lastLegalActive    bool
+
 	active map[uint32]*trackedSession
 	recent []schema.RemoteSessionRecord
 
@@ -304,15 +313,15 @@ func (t *remoteActivityTracker) RecordInboundTunnel(channel, peerAddr string) {
 	t.lastInboundAt = now
 
 	// Enrich any currently active FRDP session that was previously classified generically as "frdp_tunnel"
-	// or upgraded from relay to P2P.
+	// or still lacks PeerAddr for the same channel. Never overwrite an active "frdp_relay" session with "frdp_p2p",
+	// because a background hole-punch attempt does not migrate an established TCP RDP connection.
 	updated := false
 	for _, ts := range t.active {
 		if !ts.session.ViaFrdp {
 			continue
 		}
 		if ts.session.AccessChannel == "frdp_tunnel" ||
-			(ts.session.AccessChannel == "frdp_relay" && channel == "frdp_p2p") ||
-			(ts.session.PeerAddr == "" && t.lastInboundPeer != "") {
+			(ts.session.PeerAddr == "" && t.lastInboundPeer != "" && ts.session.AccessChannel == t.lastInboundChannel) {
 			ts.session.AccessChannel = t.lastInboundChannel
 			if t.lastInboundPeer != "" {
 				ts.session.PeerAddr = t.lastInboundPeer
@@ -332,6 +341,32 @@ func (t *remoteActivityTracker) RecordInboundTunnel(channel, peerAddr string) {
 	if updated {
 		t.Reconcile(0, true)
 	}
+}
+
+func (t *remoteActivityTracker) UpdateTunnelStatus(online bool, state, proto, wireProto string, tlsVerified bool, errMsg string) {
+	t.mu.Lock()
+	now := t.nowFn()
+	wasOnline := t.tunnelOnline
+	t.tunnelOnline = online
+	t.tunnelState = strings.TrimSpace(state)
+	if strings.TrimSpace(proto) != "" {
+		t.tunnelProtocol = strings.TrimSpace(proto)
+	}
+	if strings.TrimSpace(wireProto) != "" {
+		t.tunnelWireProtocol = strings.TrimSpace(wireProto)
+	}
+	t.tunnelTlsVerified = tlsVerified
+	if online {
+		t.tunnelLastError = ""
+		if !wasOnline || t.tunnelConnectedAt == "" {
+			t.tunnelConnectedAt = now.Format(time.RFC3339)
+		}
+	} else {
+		t.tunnelLastError = strings.TrimSpace(errMsg)
+	}
+	snap := t.buildSnapshotLocked(now, true, t.lastLegalActive)
+	t.writeSnapshotIfChangedLocked(snap, false)
+	t.mu.Unlock()
 }
 
 func (t *remoteActivityTracker) SetLegalNoticeEnabled(enabled bool) {
@@ -465,18 +500,31 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 			_ = t.elog.Warning(11, fmt.Sprintf("FRDPHostService LegalNotice sync warning: %v", lerr))
 		}
 	}
+	t.lastLegalActive = legalActive
 
 	// 4. Persist public read-only snapshot if changed.
-	snap := schema.RemoteActivitySnapshot{
+	snap := t.buildSnapshotLocked(now, serviceRunning, legalActive)
+	snap.ActiveSessions = activeList
+	t.writeSnapshotIfChangedLocked(snap, false)
+}
+
+func (t *remoteActivityTracker) buildSnapshotLocked(now time.Time, serviceRunning, legalActive bool) schema.RemoteActivitySnapshot {
+	return schema.RemoteActivitySnapshot{
 		Version:            1,
 		UpdatedAt:          now.Format(time.RFC3339),
 		ServiceRunning:     serviceRunning,
+		TunnelOnline:       serviceRunning && t.tunnelOnline,
+		TunnelState:        t.tunnelState,
+		TunnelProtocol:     t.tunnelProtocol,
+		TunnelWireProtocol: t.tunnelWireProtocol,
+		TunnelTlsVerified:  t.tunnelTlsVerified,
+		TunnelLastError:    t.tunnelLastError,
+		TunnelConnectedAt:  t.tunnelConnectedAt,
 		LegalNoticeEnabled: t.legalNoticeEnabled,
 		LegalNoticeActive:  legalActive,
-		ActiveSessions:     activeList,
+		ActiveSessions:     t.activeSessionsSortedLocked(),
 		RecentSessions:     append([]schema.RemoteSessionRecord(nil), t.recent...),
 	}
-	t.writeSnapshotIfChangedLocked(snap, false)
 }
 
 func (t *remoteActivityTracker) OnServiceStop() {
@@ -484,20 +532,16 @@ func (t *remoteActivityTracker) OnServiceStop() {
 	defer t.mu.Unlock()
 
 	now := t.nowFn()
+	t.tunnelOnline = false
+	t.tunnelState = "stopped"
+	t.tunnelLastError = ""
+	t.lastLegalActive = false
 	if t.guard != nil {
 		if err := t.guard.Restore(); err != nil && t.elog != nil {
 			_ = t.elog.Warning(12, fmt.Sprintf("FRDPHostService failed to restore LegalNotice on stop: %v", err))
 		}
 	}
-	snap := schema.RemoteActivitySnapshot{
-		Version:            1,
-		UpdatedAt:          now.Format(time.RFC3339),
-		ServiceRunning:     false,
-		LegalNoticeEnabled: t.legalNoticeEnabled,
-		LegalNoticeActive:  false,
-		ActiveSessions:     t.activeSessionsSortedLocked(),
-		RecentSessions:     append([]schema.RemoteSessionRecord(nil), t.recent...),
-	}
+	snap := t.buildSnapshotLocked(now, false, false)
 	t.writeSnapshotIfChangedLocked(snap, true)
 }
 
@@ -605,6 +649,11 @@ func LoadRemoteActivitySnapshot() *schema.RemoteActivitySnapshot {
 	}
 	svcState := QueryState()
 	snap.ServiceRunning = svcState.Running
+	if !svcState.Running {
+		snap.TunnelOnline = false
+		snap.TunnelState = "stopped"
+		snap.TunnelLastError = ""
+	}
 
 	if cfg, err := LoadConfig(); err == nil {
 		snap.LegalNoticeEnabled = cfg.LegalNoticeEnabled
