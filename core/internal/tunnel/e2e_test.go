@@ -124,7 +124,7 @@ func TestEndToEndXTCPFallbackToSTCPDataPlane(t *testing.T) {
 		hostMu.Lock()
 		s := hostEvents.String()
 		hostMu.Unlock()
-		if strings.Contains(s, "frdp-e2e-stcp") && strings.Contains(s, "frdp-e2e-xtcp") {
+		if strings.Contains(s, "被控代理已上线: frdp-e2e-stcp") && strings.Contains(s, "被控代理已上线: frdp-e2e-xtcp") {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -420,7 +420,7 @@ func TestEndToEndPlanAQuicFallbackToTCPAndTLSPinning(t *testing.T) {
 		hostMu.Lock()
 		hs := hostBuf.String()
 		hostMu.Unlock()
-		if strings.Contains(hs, "frdp-plana-stcp") && strings.Contains(hs, "frdp-plana-xtcp") {
+		if strings.Contains(hs, "被控代理已上线: frdp-plana-stcp") && strings.Contains(hs, "被控代理已上线: frdp-plana-xtcp") {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)

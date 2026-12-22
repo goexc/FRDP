@@ -11,6 +11,7 @@ import (
 	goliblog "github.com/fatedier/golib/log"
 
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 )
 
 const (
@@ -20,8 +21,10 @@ const (
 
 var (
 	reNatPrepare    = regexp.MustCompile(`nathole prepare success, nat type:\s*([^,]+),\s*behavior:\s*([^,]+)`)
-	reP2PReady      = regexp.MustCompile(`establishing nat hole connection successful, sid \[[^\]]+\], remoteAddr \[([^\]]+)\]`)
+	reNatHoleResp   = regexp.MustCompile(`get natHoleRespMsg, sid \[([^\]]+)\], protocol \[([^\]]+)\], candidate address \[([^\]]*)\], assisted address \[([^\]]*)\], detectBehavior:\s*(.+)$`)
+	reP2PReady      = regexp.MustCompile(`establishing nat hole connection successful, sid \[([^\]]+)\], remoteAddr \[([^\]]+)\]`)
 	reInitSessErr   = regexp.MustCompile(`init tunnel session error:\s*(.+)$`)
+	reDialQuicErr   = regexp.MustCompile(`(?:dial quic error|quic accept connection error):\s*(.+)$`)
 	reKeepAliveErr  = regexp.MustCompile(`keepTunnelOpenWorker get tunnel connection error:\s*(.+)$`)
 	reOpenTunnelErr = regexp.MustCompile(`open tunnel error:\s*(.+)$`)
 	reGetTunnelErr  = regexp.MustCompile(`get tunnel connection error:\s*(.+)$`)
@@ -33,10 +36,14 @@ var (
 	reVisitorRun    = regexp.MustCompile(`\[([^\]]+)\] start visitor success`)
 	reStartErr      = regexp.MustCompile(`start error:\s*(.+)$`)
 	reLoginOK       = regexp.MustCompile(`login to server success`)
-	reMakeHoleEr    = regexp.MustCompile(`(?:make hole error|nathole precheck error|nathole prepare error|nathole exchange info error):\s*(.+)$`)
+	reLoginRunID    = regexp.MustCompile(`login to server success, get run id \[([^\]]+)\]`)
+	reMakeHoleEr    = regexp.MustCompile(`(make hole error|nathole precheck error|nathole prepare error|nathole exchange info error):\s*(.+)$`)
 	reLoginErr      = regexp.MustCompile(`connect to server error:\s*(.+)$`)
 	reControlExit   = regexp.MustCompile(`control message dispatcher exited`)
 	reJoinConn      = regexp.MustCompile(`join connections, localConn\(l\[[^\]]+\] r\[[^\]]+\]\) workConn\(l\[[^\]]+\] r\[([^\]]+)\]\)`)
+	reBehaviorRole  = regexp.MustCompile(`Role:(\S+)`)
+	reBehaviorMode  = regexp.MustCompile(`Mode:(\d+)`)
+	reBehaviorTTL   = regexp.MustCompile(`TTL:(\d+)`)
 )
 
 // LogHook implements io.Writer to intercept FRP v0.72.0 internal logs and emit
@@ -45,12 +52,21 @@ type LogHook struct {
 	mu               sync.Mutex
 	buf              bytes.Buffer
 	emitter          *schema.EventEmitter
+	telemetryRec     *telemetry.Recorder
 	localAddr        string
 	isVisitor        bool
 	protocol         string
 	wireProtocol     string
 	tlsVerified      bool
+	runID            string
+	currentSID       string
 	natType          string
+	natBehavior      string
+	lastHoleMode     string
+	lastHoleRole     string
+	lastHoleStart    time.Time
+	lastConnStart    time.Time
+	activeConnPath   string
 	mode             string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
 	remote           string
 	closed           bool
@@ -116,6 +132,36 @@ func (h *LogHook) SetTransportInfo(protocol, wireProtocol string, tlsVerified bo
 	h.wireProtocol = wireProtocol
 	h.tlsVerified = tlsVerified
 	h.mu.Unlock()
+}
+
+// SetTelemetry attaches an optional structured JSONL telemetry recorder to capture
+// cross-node runID/sid correlation, P2P stages, and protocol switches.
+func (h *LogHook) SetTelemetry(rec *telemetry.Recorder) {
+	h.mu.Lock()
+	h.telemetryRec = rec
+	h.mu.Unlock()
+}
+
+func (h *LogHook) recordTelemetry(ev telemetry.Event) {
+	h.mu.Lock()
+	rec := h.telemetryRec
+	proto := h.protocol
+	runID := h.runID
+	sid := h.currentSID
+	h.mu.Unlock()
+	if rec == nil {
+		return
+	}
+	if ev.Proto == "" {
+		ev.Proto = proto
+	}
+	if ev.RunID == "" {
+		ev.RunID = runID
+	}
+	if ev.SID == "" {
+		ev.SID = sid
+	}
+	rec.Record(ev)
 }
 
 func (h *LogHook) SetOnReady(fn func()) {
@@ -230,7 +276,10 @@ func mightMatchAnyState(line string) bool {
 		strings.Contains(line, "login to server") ||
 		strings.Contains(line, "nathole") ||
 		strings.Contains(line, "nat hole") ||
+		strings.Contains(line, "natHoleRespMsg") ||
 		strings.Contains(line, "init tunnel session error") ||
+		strings.Contains(line, "dial quic error") ||
+		strings.Contains(line, "quic accept connection error") ||
 		strings.Contains(line, "keepTunnelOpenWorker") ||
 		strings.Contains(line, "open tunnel error") ||
 		strings.Contains(line, "get tunnel connection error") ||
@@ -277,6 +326,14 @@ func (h *LogHook) ProcessLine(line string) {
 		onTunnel := h.onTunnelState
 		h.mu.Unlock()
 		h.emitState("connecting", "control_reconnecting", local, "", nat, proto, wireProto, tlsVer, "与公网中转服务器的控制连接已断开，正在重连...")
+		h.recordTelemetry(telemetry.Event{
+			Event:  "ctrl_switch",
+			Level:  "warn",
+			Proto:  proto,
+			Stage:  "control_disconnected",
+			Reason: "control_message_dispatcher_exited",
+			OK:     telemetry.BoolPtr(false),
+		})
 		if onTunnel != nil {
 			onTunnel(false, "控制连接断开，正在重连")
 		}
@@ -296,6 +353,14 @@ func (h *LogHook) ProcessLine(line string) {
 		onTunnel := h.onTunnelState
 		h.mu.Unlock()
 		h.emitState("connecting", "login_retry", local, "", nat, proto, wireProto, tlsVer, "连接中转服务器重试中: "+errTxt)
+		h.recordTelemetry(telemetry.Event{
+			Event:  "ctrl_dial",
+			Level:  "warn",
+			Proto:  proto,
+			Stage:  "login_retry",
+			OK:     telemetry.BoolPtr(false),
+			Error:  errTxt,
+		})
 		if onTunnel != nil {
 			onTunnel(false, errTxt)
 		}
@@ -303,7 +368,15 @@ func (h *LogHook) ProcessLine(line string) {
 	}
 
 	if reLoginOK.MatchString(line) {
+		var extractedRunID string
+		if rm := reLoginRunID.FindStringSubmatch(line); len(rm) >= 2 {
+			extractedRunID = strings.TrimSpace(rm[1])
+		}
 		h.mu.Lock()
+		if extractedRunID != "" {
+			h.runID = extractedRunID
+		}
+		rec := h.telemetryRec
 		isVisitor := h.isVisitor
 		if !isVisitor && h.mode == "connecting" {
 			h.mode = "ready"
@@ -316,6 +389,20 @@ func (h *LogHook) ProcessLine(line string) {
 		onReady := h.onReady
 		onTunnel := h.onTunnelState
 		h.mu.Unlock()
+		if rec != nil && extractedRunID != "" {
+			rec.SetRunID(extractedRunID)
+		}
+		h.recordTelemetry(telemetry.Event{
+			Event: "ctrl_dial",
+			Proto: proto,
+			RunID: extractedRunID,
+			Stage: "login_ok",
+			OK:    telemetry.BoolPtr(true),
+			Fields: map[string]any{
+				"wireProtocol": wireProto,
+				"tlsVerified":  tlsVer,
+			},
+		})
 		if isVisitor {
 			// Visitor must NOT declare "ready" until visitor.Run() actually binds the local loopback listener!
 			msg := "已登录公网中转服务器，正在启动本地回环入口..."
@@ -336,15 +423,82 @@ func (h *LogHook) ProcessLine(line string) {
 	}
 
 	if m := reNatPrepare.FindStringSubmatch(line); len(m) >= 3 {
-		nat := strings.TrimSpace(m[1]) + " (" + strings.TrimSpace(m[2]) + ")"
+		natTypeRaw := strings.TrimSpace(m[1])
+		behaviorRaw := strings.TrimSpace(m[2])
+		nat := natTypeRaw + " (" + behaviorRaw + ")"
 		h.mu.Lock()
 		h.natType = nat
+		h.natBehavior = behaviorRaw
+		h.lastHoleStart = time.Now()
 		mode := h.mode
 		local := h.localAddr
 		remote := h.remote
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
 		h.emitState(mode, "nat_prepare", local, remote, nat, proto, wireProto, tlsVer, "本机 NAT 类型探测完成: "+nat)
+		h.recordTelemetry(telemetry.Event{
+			Event: "p2p_attempt",
+			Stage: "prepare",
+			OK:    telemetry.BoolPtr(true),
+			Fields: map[string]any{
+				"natType":  natTypeRaw,
+				"behavior": behaviorRaw,
+			},
+		})
+		return
+	}
+
+	if m := reNatHoleResp.FindStringSubmatch(line); len(m) >= 6 {
+		sid := strings.TrimSpace(m[1])
+		holeProto := strings.TrimSpace(m[2])
+		candStr := strings.TrimSpace(m[3])
+		assistStr := strings.TrimSpace(m[4])
+		behaviorDesc := strings.TrimSpace(m[5])
+		candCount := countSpaceTokens(candStr)
+		assistCount := countSpaceTokens(assistStr)
+		role := extractFirstGroup(reBehaviorRole, behaviorDesc)
+		holeMode := extractFirstGroup(reBehaviorMode, behaviorDesc)
+		ttl := extractFirstGroup(reBehaviorTTL, behaviorDesc)
+
+		h.mu.Lock()
+		h.currentSID = sid
+		h.lastHoleMode = holeMode
+		h.lastHoleRole = role
+		if h.lastHoleStart.IsZero() {
+			h.lastHoleStart = time.Now()
+		}
+		rec := h.telemetryRec
+		h.mu.Unlock()
+
+		if rec != nil && sid != "" {
+			rec.SetSID(sid)
+		}
+		h.recordTelemetry(telemetry.Event{
+			Event: "p2p_attempt",
+			SID:   sid,
+			Stage: "exchange",
+			OK:    telemetry.BoolPtr(true),
+			Fields: map[string]any{
+				"holeProtocol":   holeProto,
+				"mode":           holeMode,
+				"role":           role,
+				"ttl":            ttl,
+				"candidateCount": candCount,
+				"assistedCount":  assistCount,
+			},
+		})
+		return
+	}
+
+	if m := reDialQuicErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
+		h.recordTelemetry(telemetry.Event{
+			Event: "p2p_attempt",
+			Level: "warn",
+			Stage: "host_quic",
+			OK:    telemetry.BoolPtr(false),
+			Error: errTxt,
+		})
 		return
 	}
 
@@ -362,8 +516,21 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		nat := h.natType
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		holeMode := h.lastHoleMode
+		holeRole := h.lastHoleRole
 		h.mu.Unlock()
 		h.emitLog("warn", "P2P QUIC 隧道握手失败（可能存在 MTU 黑洞或 UDP 拦截），将自动回退 stcp: "+errTxt)
+		h.recordTelemetry(telemetry.Event{
+			Event: "p2p_attempt",
+			Level: "warn",
+			Stage: "quic_init",
+			OK:    telemetry.BoolPtr(false),
+			Error: errTxt,
+			Fields: map[string]any{
+				"mode": holeMode,
+				"role": holeRole,
+			},
+		})
 		if wasP2P || hadPending {
 			h.emitState("p2p_lost", "p2p_init_failed", local, "", nat, proto, wireProto, tlsVer, "P2P QUIC 握手未成功，已撤销直连就绪状态并将自动回退加密中转")
 		}
@@ -384,19 +551,40 @@ func (h *LogHook) ProcessLine(line string) {
 		nat := h.natType
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
+		h.recordTelemetry(telemetry.Event{
+			Event:  "data_path",
+			Level:  "warn",
+			Path:   "xtcp",
+			Stage:  "p2p_keepalive_lost",
+			Reason: "keepalive_error",
+			OK:     telemetry.BoolPtr(false),
+			Error:  errTxt,
+		})
 		if wasP2P {
 			h.emitState("p2p_lost", "p2p_keepalive_failed", local, "", nat, proto, wireProto, tlsVer, "后台 P2P 会话已失效，正在自动重新探测: "+errTxt)
 		}
 		return
 	}
 
-	if m := reP2PReady.FindStringSubmatch(line); len(m) >= 2 {
-		remoteAddr := strings.TrimSpace(m[1])
+	if m := reP2PReady.FindStringSubmatch(line); len(m) >= 3 {
+		sid := strings.TrimSpace(m[1])
+		remoteAddr := strings.TrimSpace(m[2])
 		h.mu.Lock()
 		if h.closed {
 			h.mu.Unlock()
 			return
 		}
+		if sid != "" {
+			h.currentSID = sid
+		}
+		var holeCostMs int64
+		if !h.lastHoleStart.IsZero() {
+			holeCostMs = time.Since(h.lastHoleStart).Milliseconds()
+		}
+		holeMode := h.lastHoleMode
+		holeRole := h.lastHoleRole
+		natSnapshot := h.natType
+		rec := h.telemetryRec
 		delay := h.p2pConfirmDelay
 		isVisitor := h.isVisitor
 		onP2P := h.onP2P
@@ -408,6 +596,22 @@ func (h *LogHook) ProcessLine(line string) {
 			local := h.localAddr
 			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 			h.mu.Unlock()
+			if rec != nil && sid != "" {
+				rec.SetSID(sid)
+			}
+			h.recordTelemetry(telemetry.Event{
+				Event:  "p2p_attempt",
+				SID:    sid,
+				Stage:  "makehole",
+				OK:     telemetry.BoolPtr(true),
+				CostMs: holeCostMs,
+				Fields: map[string]any{
+					"remoteAddr": remoteAddr,
+					"natType":    natSnapshot,
+					"mode":       holeMode,
+					"role":       holeRole,
+				},
+			})
 			h.emitState("p2p_xtcp", "p2p_ready", local, remoteAddr, nat, proto, wireProto, tlsVer, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
 			if onP2P != nil {
 				onP2P(remoteAddr)
@@ -433,12 +637,41 @@ func (h *LogHook) ProcessLine(line string) {
 			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 			cb := h.onP2P
 			h.mu.Unlock()
+			h.recordTelemetry(telemetry.Event{
+				Event:  "p2p_attempt",
+				SID:    sid,
+				Stage:  "ready",
+				OK:     telemetry.BoolPtr(true),
+				CostMs: holeCostMs,
+				Fields: map[string]any{
+					"remoteAddr": remoteAddr,
+					"natType":    nat,
+					"mode":       holeMode,
+					"role":       holeRole,
+				},
+			})
 			h.emitState("p2p_xtcp", "p2p_ready", local, remoteAddr, nat, proto, wireProto, tlsVer, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
 			if cb != nil {
 				cb(remoteAddr)
 			}
 		})
 		h.mu.Unlock()
+		if rec != nil && sid != "" {
+			rec.SetSID(sid)
+		}
+		h.recordTelemetry(telemetry.Event{
+			Event:  "p2p_attempt",
+			SID:    sid,
+			Stage:  "makehole",
+			OK:     telemetry.BoolPtr(true),
+			CostMs: holeCostMs,
+			Fields: map[string]any{
+				"remoteAddr": remoteAddr,
+				"natType":    natSnapshot,
+				"mode":       holeMode,
+				"role":       holeRole,
+			},
+		})
 		return
 	}
 
@@ -449,10 +682,25 @@ func (h *LogHook) ProcessLine(line string) {
 		h.cancelPendingXtcpLocked()
 		h.mode = "relay_stcp"
 		h.remote = ""
+		h.activeConnPath = "stcp"
+		h.lastConnStart = time.Now()
 		nat := h.natType
 		local := h.localAddr
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
+		rec := h.telemetryRec
 		h.mu.Unlock()
+		h.recordTelemetry(telemetry.Event{
+			Event:  "data_path",
+			Level:  "warn",
+			Path:   "stcp",
+			Stage:  "fallback_stcp",
+			Reason: "xtcp_fallback_timeout",
+			OK:     telemetry.BoolPtr(true),
+			Fields: map[string]any{"fallbackTarget": m[1], "natType": nat},
+		})
+		if rec != nil {
+			rec.TriggerFlushAsync()
+		}
 		h.emitState("relay_stcp", "fallback_stcp", local, "", nat, proto, wireProto, tlsVer, "xtcp 打洞超时，已自动回退到加密中转 (stcp): "+m[1])
 		return
 	}
@@ -464,10 +712,19 @@ func (h *LogHook) ProcessLine(line string) {
 		h.cancelPendingXtcpLocked()
 		h.mode = "relay_stcp"
 		h.remote = ""
+		h.activeConnPath = "stcp"
+		h.lastConnStart = time.Now()
 		nat := h.natType
 		local := h.localAddr
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
+		h.recordTelemetry(telemetry.Event{
+			Event:  "data_path",
+			Path:   "stcp",
+			Stage:  "stcp_active",
+			Reason: "stcp_user_conn",
+			OK:     telemetry.BoolPtr(true),
+		})
 		h.emitState("relay_stcp", "stcp_active", local, "", nat, proto, wireProto, tlsVer, "当前会话正在通过公网加密中转 (stcp) 传输")
 		return
 	}
@@ -475,14 +732,36 @@ func (h *LogHook) ProcessLine(line string) {
 	if reJoinClosed.MatchString(line) {
 		h.mu.Lock()
 		h.cancelPendingXtcpLocked()
+		var durMs int64
+		path := h.activeConnPath
+		if !h.lastConnStart.IsZero() {
+			durMs = time.Since(h.lastConnStart).Milliseconds()
+			h.lastConnStart = time.Time{}
+		}
 		h.mu.Unlock()
+		if path != "" || durMs > 0 {
+			h.recordTelemetry(telemetry.Event{
+				Event:  "data_path",
+				Path:   path,
+				Stage:  "conn_closed",
+				CostMs: durMs,
+			})
+		}
 		return
 	}
 
-	if reGetTunnelErr.MatchString(line) {
+	if m := reGetTunnelErr.FindStringSubmatch(line); len(m) >= 2 {
 		h.mu.Lock()
 		h.cancelPendingXtcpLocked()
 		h.mu.Unlock()
+		h.recordTelemetry(telemetry.Event{
+			Event: "data_path",
+			Level: "warn",
+			Path:  "xtcp",
+			Stage: "get_tunnel_err",
+			OK:    telemetry.BoolPtr(false),
+			Error: strings.TrimSpace(m[1]),
+		})
 		return
 	}
 
@@ -510,11 +789,21 @@ func (h *LogHook) ProcessLine(line string) {
 				return
 			}
 			h.cancelPendingXtcpLocked()
+			h.activeConnPath = "xtcp"
+			h.lastConnStart = time.Now()
 			local := h.localAddr
 			remote := h.remote
 			nat := h.natType
 			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 			h.mu.Unlock()
+			h.recordTelemetry(telemetry.Event{
+				Event:  "data_path",
+				Path:   "xtcp",
+				Stage:  "p2p_active",
+				Reason: "xtcp_user_conn",
+				OK:     telemetry.BoolPtr(true),
+				Fields: map[string]any{"remoteAddr": remote},
+			})
 			h.emitState("p2p_xtcp", "p2p_active", local, remote, nat, proto, wireProto, tlsVer, "当前远程桌面会话已通过 P2P 直连 (xtcp) 传输: "+remote)
 			return
 		}
@@ -530,11 +819,21 @@ func (h *LogHook) ProcessLine(line string) {
 				return
 			}
 			h.pendingXtcpTimer = nil
+			h.activeConnPath = "xtcp"
+			h.lastConnStart = time.Now()
 			local := h.localAddr
 			remote := h.remote
 			nat := h.natType
 			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 			h.mu.Unlock()
+			h.recordTelemetry(telemetry.Event{
+				Event:  "data_path",
+				Path:   "xtcp",
+				Stage:  "p2p_active",
+				Reason: "xtcp_user_conn",
+				OK:     telemetry.BoolPtr(true),
+				Fields: map[string]any{"remoteAddr": remote},
+			})
 			h.emitState("p2p_xtcp", "p2p_active", local, remote, nat, proto, wireProto, tlsVer, "当前远程桌面会话已通过 P2P 直连 (xtcp) 传输: "+remote)
 		})
 		h.mu.Unlock()
@@ -592,15 +891,25 @@ func (h *LogHook) ProcessLine(line string) {
 	}
 
 	if m := reOpenTunnelErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
 		h.mu.Lock()
 		h.cancelPendingXtcpLocked()
 		h.mu.Unlock()
-		h.emitLog("warn", "打开 P2P 隧道失败，准备回退 stcp: "+strings.TrimSpace(m[1]))
+		h.recordTelemetry(telemetry.Event{
+			Event: "p2p_attempt",
+			Level: "warn",
+			Stage: "open_tunnel",
+			OK:    telemetry.BoolPtr(false),
+			Error: errTxt,
+		})
+		h.emitLog("warn", "打开 P2P 隧道失败，准备回退 stcp: "+errTxt)
 		return
 	}
 
-	if m := reMakeHoleEr.FindStringSubmatch(line); len(m) >= 2 {
-		errTxt := strings.TrimSpace(m[1])
+	if m := reMakeHoleEr.FindStringSubmatch(line); len(m) >= 3 {
+		errKind := strings.TrimSpace(m[1])
+		errTxt := strings.TrimSpace(m[2])
+		stage := mapHoleErrKindToStage(errKind)
 		isStunPrepareTimeout := strings.Contains(line, "nathole prepare error") &&
 			strings.Contains(strings.ToLower(errTxt), "wait response from stun server timeout")
 		h.mu.Lock()
@@ -609,9 +918,29 @@ func (h *LogHook) ProcessLine(line string) {
 		local := h.localAddr
 		remote := h.remote
 		nat := h.natType
+		holeMode := h.lastHoleMode
+		holeRole := h.lastHoleRole
+		var costMs int64
+		if !h.lastHoleStart.IsZero() {
+			costMs = time.Since(h.lastHoleStart).Milliseconds()
+		}
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		onStunTimeout := h.onStunPrepareTimeout
 		h.mu.Unlock()
+		h.recordTelemetry(telemetry.Event{
+			Event:  "p2p_attempt",
+			Level:  "warn",
+			Stage:  stage,
+			OK:     telemetry.BoolPtr(false),
+			CostMs: costMs,
+			Error:  errTxt,
+			Fields: map[string]any{
+				"natType":  nat,
+				"mode":     holeMode,
+				"role":     holeRole,
+				"stunFast": isStunPrepareTimeout && !hasUserConn,
+			},
+		})
 		if isStunPrepareTimeout && mode == "ready" && !hasUserConn && onStunTimeout != nil && onStunTimeout() {
 			h.emitLog("warn", "首轮 STUN 探测因 UDP 偶发丢包超时，正在跳过冷却期立即重试 P2P 打洞: "+errTxt)
 			h.emitState("ready", "p2p_stun_retry", local, remote, nat, proto, wireProto, tlsVer, "首轮 STUN 探测偶发超时，正在立即重试 P2P 直连...")
@@ -624,6 +953,34 @@ func (h *LogHook) ProcessLine(line string) {
 			h.emitState("ready", "p2p_attempt_failed", local, remote, nat, proto, wireProto, tlsVer, "首轮 P2P 探测未通，正快速通过加密中转连接...")
 		}
 	}
+}
+
+func mapHoleErrKindToStage(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "nathole precheck error":
+		return "precheck"
+	case "nathole prepare error":
+		return "prepare"
+	case "nathole exchange info error":
+		return "exchange"
+	default:
+		return "makehole"
+	}
+}
+
+func countSpaceTokens(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Fields(trimmed))
+}
+
+func extractFirstGroup(re *regexp.Regexp, s string) string {
+	if m := re.FindStringSubmatch(s); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
 }
 
 func detectLevel(line string) string {

@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 )
 
 func TestLogHookStateTransitions(t *testing.T) {
@@ -444,5 +447,55 @@ func TestQuickCheckStunReachableRetriesSinglePacketDrop(t *testing.T) {
 	}
 	if p1Count.Load() < 2 || p2Count.Load() < 2 {
 		t.Fatalf("expected >=2 attempts on each port due to dropped packet #1, got p1=%d p2=%d", p1Count.Load(), p2Count.Load())
+	}
+}
+
+func TestLogHookEmitsStructuredTelemetryWithRunIDAndSID(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "hook-telem.jsonl")
+	rec := telemetry.NewRecorder(telemetry.Config{
+		Role:      "visitor",
+		NodeID:    "test-pc",
+		SessionID: "s-unit-1",
+		FilePath:  logFile,
+	})
+	hook := NewLogHook(nil, "127.27.1.1:23400")
+	hook.SetVisitorMode(true)
+	hook.SetP2PConfirmDelay(0)
+	hook.SetXtcpActiveDelay(0)
+	hook.SetTransportInfo("quic", "v2", true)
+	hook.SetTelemetry(rec)
+	defer hook.Close()
+
+	lines := []string{
+		"2026-12-22 10:00:01.000 [I] [client/service.go:389] login to server success, get run id [run-xyz-99]",
+		"2026-12-22 10:00:01.200 [I] [visitor/xtcp.go:275] nathole prepare success, nat type: EasyNAT, behavior: BehaviorNoChange, addresses: [1.2.3.4:5000]",
+		"2026-12-22 10:00:01.400 [I] [visitor/xtcp.go:301] get natHoleRespMsg, sid [sid-7788], protocol [quic], candidate address [5.6.7.8:40000 5.6.7.8:40001], assisted address [192.168.1.5:40000], detectBehavior: {Role:sender Mode:1 TTL:7 SendDelayMs:0 ReadTimeoutMs:5000 CandidatePorts:[] SendRandomPorts:0 ListenRandomPorts:0}",
+		"2026-12-22 10:00:01.700 [I] [visitor/xtcp.go:312] establishing nat hole connection successful, sid [sid-7788], remoteAddr [5.6.7.8:40000]",
+		"2026-12-22 10:00:01.750 [W] [visitor/xtcp.go:316] init tunnel session error: timeout: no recent network activity",
+		"2026-12-22 10:00:06.800 [D] [visitor/xtcp.go:176] try to transfer connection to visitor: frdp-test-stcp-visitor",
+		"2026-12-22 10:00:08.900 [D] [visitor/xtcp.go:195] join connections closed",
+	}
+	for _, l := range lines {
+		hook.ProcessLine(l)
+	}
+	rec.Close(time.Second)
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read telemetry file: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		`"runId":"run-xyz-99"`,
+		`"sid":"sid-7788"`,
+		`"mode":"1"`,
+		`"role":"sender"`,
+		`"stage":"quic_init"`,
+		`"stage":"fallback_stcp"`,
+		`"stage":"conn_closed"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %s in telemetry jsonl:\n%s", want, text)
+		}
 	}
 }

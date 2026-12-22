@@ -73,16 +73,25 @@ func BuildClientTLSConfig(serverName string, caCertPEM string, nextProtos []stri
 	return cfg, true, nil
 }
 
+// DialResultHook observes control-plane transport dial attempts (QUIC / TCP + TLS) with latency and error.
+type DialResultHook func(proto string, ok bool, costMs int64, err error)
+
 // NewFRDPConnectorCreator returns a client.Connector factory that:
 // 1. Performs strict pure in-memory TLS CA certificate pinning against caCertPEM;
 // 2. Properly enforces DialServerTimeout on QUIC dial via context.WithTimeout (fixing FRP's unbounded QUIC dial).
 func NewFRDPConnectorCreator(caCertPEM string) func(context.Context, *v1.ClientCommonConfig) client.Connector {
+	return NewFRDPConnectorCreatorWithHook(caCertPEM, nil)
+}
+
+// NewFRDPConnectorCreatorWithHook extends NewFRDPConnectorCreator with an optional non-blocking dial telemetry hook.
+func NewFRDPConnectorCreatorWithHook(caCertPEM string, onDial DialResultHook) func(context.Context, *v1.ClientCommonConfig) client.Connector {
 	trimmedCA := strings.TrimSpace(caCertPEM)
 	return func(ctx context.Context, cfg *v1.ClientCommonConfig) client.Connector {
 		return &frdpConnector{
 			ctx:       ctx,
 			cfg:       cfg,
 			caCertPEM: trimmedCA,
+			onDial:    onDial,
 		}
 	}
 }
@@ -91,6 +100,7 @@ type frdpConnector struct {
 	ctx       context.Context
 	cfg       *v1.ClientCommonConfig
 	caCertPEM string
+	onDial    DialResultHook
 
 	muxSession *fmux.Session
 	quicConn   *quic.Conn
@@ -98,6 +108,19 @@ type frdpConnector struct {
 }
 
 func (c *frdpConnector) Open() error {
+	start := time.Now()
+	proto := strings.ToLower(strings.TrimSpace(c.cfg.Transport.Protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	err := c.openInternal()
+	if c.onDial != nil {
+		c.onDial(proto, err == nil, time.Since(start).Milliseconds(), err)
+	}
+	return err
+}
+
+func (c *frdpConnector) openInternal() error {
 	xl := xlog.FromContextSafe(c.ctx)
 	sn := c.cfg.Transport.TLS.ServerName
 	if sn == "" {
@@ -329,37 +352,154 @@ func doStunBindingWithRetry(
 	return stun.BindingResponse{}, lastErr
 }
 
-// QuickCheckStunReachable tests whether stunServer responds to a two-step RFC 5780 STUN Binding
-// request within timeout (with 2-attempt UDP retransmission per step to absorb transient packet loss
-// and warm up Clash TUN / router UDP mappings).
-func QuickCheckStunReachable(stunServer string, timeout time.Duration) bool {
+// ClassifyDialError maps a transport/login error into a compact diagnostic category.
+func ClassifyDialError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if IsAuthOrTLSCertError(err) {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "token") || strings.Contains(lower, "auth") {
+			return "auth"
+		}
+		return "tls_cert"
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "timeout"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused"):
+		return "conn_refused"
+	case strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "no route") || strings.Contains(lower, "no such host"):
+		return "network_unreachable"
+	case strings.Contains(lower, "eof") || strings.Contains(lower, "reset by peer") || strings.Contains(lower, "forcibly closed"):
+		return "eof"
+	default:
+		return "other"
+	}
+}
+
+// StunProbeDetail captures structured two-step RFC 5780 STUN reachability & timing telemetry.
+type StunProbeDetail struct {
+	Server     string
+	Reachable  bool
+	Step1OK    bool
+	Step1Ms    int64
+	Step2OK    bool
+	Step2Ms    int64
+	TotalMs    int64
+	MappedAddr string
+	OtherAddr  string
+	Error      string
+}
+
+// CheckStunDetailed tests whether stunServer responds to a two-step RFC 5780 STUN Binding
+// request within timeout (with 2-attempt UDP retransmission per step) and returns full timing & error diagnostics.
+func CheckStunDetailed(stunServer string, timeout time.Duration) (detail StunProbeDetail) {
 	target := strings.TrimSpace(stunServer)
+	detail = StunProbeDetail{Server: target}
 	if target == "" {
-		return false
+		detail.Error = "empty stun server"
+		return detail
 	}
 	if timeout <= 0 {
 		timeout = 1400 * time.Millisecond
 	}
+	totalStart := time.Now()
+	defer func() { detail.TotalMs = time.Since(totalStart).Milliseconds() }()
+
 	conn, err := net.ListenUDP("udp4", nil)
 	if err != nil {
-		return false
+		detail.Error = "listen udp: " + err.Error()
+		return detail
 	}
 	defer conn.Close()
 
 	stClient, err := stun.NewClient(conn)
 	if err != nil {
-		return false
+		detail.Error = "init stun client: " + err.Error()
+		return detail
 	}
 	primaryAddr, err := net.ResolveUDPAddr("udp4", target)
 	if err != nil {
-		return false
+		detail.Error = "resolve primary: " + err.Error()
+		return detail
 	}
+
+	s1Start := time.Now()
 	resp1, err := doStunBindingWithRetry(conn, stClient, primaryAddr, timeout, 2)
-	if err != nil || resp1.MappedAddr == nil || resp1.OtherAddr == nil {
-		return false
+	detail.Step1Ms = time.Since(s1Start).Milliseconds()
+	if err != nil {
+		detail.Error = "step1: " + err.Error()
+		return detail
 	}
+	if resp1.MappedAddr == nil {
+		detail.Error = "step1: missing MAPPED-ADDRESS"
+		return detail
+	}
+	detail.MappedAddr = resp1.MappedAddr.String()
+	if resp1.OtherAddr == nil {
+		detail.Error = "step1: missing OTHER-ADDRESS"
+		return detail
+	}
+	detail.Step1OK = true
+	detail.OtherAddr = resp1.OtherAddr.String()
+
+	s2Start := time.Now()
 	resp2, err := doStunBindingWithRetry(conn, stClient, resp1.OtherAddr, timeout, 2)
-	return err == nil && resp2.MappedAddr != nil
+	detail.Step2Ms = time.Since(s2Start).Milliseconds()
+	if err != nil {
+		detail.Error = "step2: " + err.Error()
+		return detail
+	}
+	if resp2.MappedAddr == nil {
+		detail.Error = "step2: missing MAPPED-ADDRESS"
+		return detail
+	}
+	detail.Step2OK = true
+	detail.Reachable = true
+	return detail
+}
+
+// QuickCheckStunReachable tests whether stunServer responds to a two-step RFC 5780 STUN Binding
+// request within timeout (with 2-attempt UDP retransmission per step to absorb transient packet loss
+// and warm up Clash TUN / router UDP mappings).
+func QuickCheckStunReachable(stunServer string, timeout time.Duration) bool {
+	return CheckStunDetailed(stunServer, timeout).Reachable
+}
+
+// ResolveEffectiveStunServerDetailed verifies configuredStun (and fallbackStun if needed) and returns
+// detailed step timings and error diagnostics for telemetry.
+func ResolveEffectiveStunServerDetailed(configuredStun, defaultStun string) (effective string, fellBack bool, primaryDetail StunProbeDetail, fallbackDetail *StunProbeDetail) {
+	cfg := strings.TrimSpace(configuredStun)
+	def := strings.TrimSpace(defaultStun)
+	if cfg == "" {
+		cfg = def
+	}
+	if cfg == "" {
+		return "", false, StunProbeDetail{Error: "empty stun server"}, nil
+	}
+	// Never add extra delay or override when using loopback (unit/E2E tests).
+	if host, _, err := net.SplitHostPort(cfg); err == nil && IsLoopbackIP(host) {
+		return cfg, false, StunProbeDetail{Server: cfg, Error: "loopback_skipped"}, nil
+	}
+	primaryDetail = CheckStunDetailed(cfg, 1400*time.Millisecond)
+	if primaryDetail.Reachable || strings.EqualFold(cfg, def) || def == "" {
+		return cfg, false, primaryDetail, nil
+	}
+	fb := CheckStunDetailed(def, 1400*time.Millisecond)
+	fallbackDetail = &fb
+	if fb.Reachable {
+		return def, true, primaryDetail, fallbackDetail
+	}
+	return cfg, false, primaryDetail, fallbackDetail
 }
 
 // ResolveEffectiveStunServerWithStatus verifies and warms up the configured STUN server with
@@ -368,28 +508,11 @@ func QuickCheckStunReachable(stunServer string, timeout time.Duration) bool {
 // resulting STUN server responded healthy (used to distinguish transient single-packet drops
 // from networks where UDP STUN is completely blocked).
 func ResolveEffectiveStunServerWithStatus(configuredStun, defaultStun string) (effective string, fellBack bool, reachable bool) {
-	cfg := strings.TrimSpace(configuredStun)
-	def := strings.TrimSpace(defaultStun)
-	if cfg == "" {
-		cfg = def
+	effective, fellBack, primaryDetail, fallbackDetail := ResolveEffectiveStunServerDetailed(configuredStun, defaultStun)
+	if fellBack && fallbackDetail != nil {
+		return effective, true, fallbackDetail.Reachable
 	}
-	if cfg == "" {
-		return "", false, false
-	}
-	// Never add extra delay or override when using loopback (unit/E2E tests).
-	if host, _, err := net.SplitHostPort(cfg); err == nil && IsLoopbackIP(host) {
-		return cfg, false, false
-	}
-	if strings.EqualFold(cfg, def) {
-		return cfg, false, QuickCheckStunReachable(cfg, 1400*time.Millisecond)
-	}
-	if QuickCheckStunReachable(cfg, 1400*time.Millisecond) {
-		return cfg, false, true
-	}
-	if def != "" && QuickCheckStunReachable(def, 1400*time.Millisecond) {
-		return def, true, true
-	}
-	return cfg, false, false
+	return effective, false, primaryDetail.Reachable
 }
 
 // ResolveEffectiveStunServer verifies a custom/self-hosted STUN server quickly; if unreachable

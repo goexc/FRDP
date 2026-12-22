@@ -19,6 +19,7 @@ import (
 	"github.com/fatedier/frp/pkg/policy/security"
 
 	"github.com/frdp/core/internal/schema"
+	"github.com/frdp/core/internal/telemetry"
 )
 
 const (
@@ -233,11 +234,24 @@ func buildVisitorFRPConfigsWithOptions(
 // Implements Plan A runtime control-plane QUIC -> TCP fallback (without mutating persisted configs),
 // mandatory WireProtocol v2, strict in-memory TLS CA pinning, and automatic loopback port bind retry.
 func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.EventEmitter) error {
+	return RunVisitorWithTelemetry(ctx, req, emitter, nil)
+}
+
+// RunVisitorWithTelemetry runs the visitor tunnel while emitting structured protocol-switching events to rec.
+func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emitter *schema.EventEmitter, rec *telemetry.Recorder) error {
 	debug.SetMemoryLimit(64 * 1024 * 1024)
+	sessionStart := time.Now()
 
 	if emitter != nil {
 		emitter.AddSecret(req.Host.AuthToken)
 		emitter.AddSecret(req.Host.SecretKey)
+	}
+	if rec != nil {
+		rec.AddSecret(req.Host.AuthToken)
+		rec.AddSecret(req.Host.SecretKey)
+		if strings.TrimSpace(req.SessionID) != "" {
+			rec.SetSessionID(req.SessionID)
+		}
 	}
 
 	bindAddr := strings.TrimSpace(req.LocalBindAddr)
@@ -259,19 +273,86 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 		return err
 	}
 
+	if rec != nil {
+		fallbackMs := req.Host.FallbackTimeoutMs
+		if fallbackMs <= 0 {
+			fallbackMs = schema.DefaultFallbackMs
+		}
+		rec.Record(telemetry.Event{
+			Event: "env_context",
+			Proto: proto,
+			Fields: map[string]any{
+				"targetHostId":      req.Host.ID,
+				"xtcpProxy":         req.Host.XtcpProxyName,
+				"preferredProto":    proto,
+				"forceRelay":        req.ForceRelayOnly,
+				"keepTunnelOpen":    req.Host.KeepTunnelOpen,
+				"fallbackTimeoutMs": fallbackMs,
+				"rdpPreset":         req.RdpPreset,
+				"tunDetected":       req.TunDetected,
+				"telemetryUpload":   req.TelemetryEnabled && req.TelemetryPort > 0,
+			},
+		})
+	}
+
 	effectiveStun := strings.TrimSpace(req.Host.StunServer)
 	if effectiveStun == "" {
 		effectiveStun = schema.DefaultStunServer
 	}
 	stunReachable := false
 	if !req.ForceRelayOnly {
-		resolvedStun, stunFellBack, reachable := ResolveEffectiveStunServerWithStatus(effectiveStun, schema.DefaultStunServer)
-		stunReachable = reachable
+		resolvedStun, stunFellBack, primaryDetail, fallbackDetail := ResolveEffectiveStunServerDetailed(effectiveStun, schema.DefaultStunServer)
+		if stunFellBack && fallbackDetail != nil {
+			stunReachable = fallbackDetail.Reachable
+		} else {
+			stunReachable = primaryDetail.Reachable
+		}
+		if rec != nil {
+			fields := map[string]any{
+				"configured": effectiveStun,
+				"effective":  resolvedStun,
+				"fellBack":   stunFellBack,
+				"step1Ok":    primaryDetail.Step1OK,
+				"step1Ms":    primaryDetail.Step1Ms,
+				"step2Ok":    primaryDetail.Step2OK,
+				"step2Ms":    primaryDetail.Step2Ms,
+			}
+			if fallbackDetail != nil {
+				fields["fallbackStep1Ok"] = fallbackDetail.Step1OK
+				fields["fallbackStep2Ok"] = fallbackDetail.Step2OK
+				fields["fallbackTotalMs"] = fallbackDetail.TotalMs
+				if fallbackDetail.Error != "" {
+					fields["fallbackError"] = fallbackDetail.Error
+				}
+			}
+			lvl := "info"
+			if stunFellBack || !stunReachable {
+				lvl = "warn"
+			}
+			rec.Record(telemetry.Event{
+				Event:  "stun_probe",
+				Level:  lvl,
+				OK:     telemetry.BoolPtr(stunReachable),
+				CostMs: primaryDetail.TotalMs,
+				Error:  primaryDetail.Error,
+				Fields: fields,
+			})
+		}
 		if stunFellBack && emitter != nil {
 			emitter.Log("warn", fmt.Sprintf("自建 STUN (%s) 探测不可达，本次会话已自动回退至公共 STUN (%s) 以保障 P2P 打洞。", effectiveStun, resolvedStun))
 		}
 		effectiveStun = resolvedStun
 	}
+
+	defer func() {
+		if rec != nil {
+			rec.Record(telemetry.Event{
+				Event:  "session_end",
+				Proto:  proto,
+				CostMs: time.Since(sessionStart).Milliseconds(),
+			})
+		}
+	}()
 
 	portRetryUsed := false
 	for {
@@ -298,6 +379,7 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 		hook := NewLogHook(emitter, localAddr)
 		hook.SetVisitorMode(true)
 		hook.SetTransportInfo(proto, wireProto, tlsVerified)
+		hook.SetTelemetry(rec)
 
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		var (
@@ -305,6 +387,7 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 			bindErrMsg        string
 			midSessionSwitch  bool
 			stunFastRetryUsed bool
+			onlineSince       time.Time
 			offlineTimer      *time.Timer
 			reloadWg          sync.WaitGroup
 		)
@@ -333,6 +416,9 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 				reasonMu.Lock()
 				defer reasonMu.Unlock()
 				if online {
+					if onlineSince.IsZero() {
+						onlineSince = time.Now()
+					}
 					if offlineTimer != nil {
 						offlineTimer.Stop()
 						offlineTimer = nil
@@ -374,11 +460,30 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 		}
 		aggregator := source.NewAggregator(cfgSource)
 
+		var dialHook DialResultHook
+		if rec != nil {
+			dialHook = func(dialProto string, ok bool, costMs int64, derr error) {
+				ev := telemetry.Event{
+					Event:  "ctrl_dial",
+					Proto:  dialProto,
+					Stage:  "connector_open",
+					OK:     telemetry.BoolPtr(ok),
+					CostMs: costMs,
+				}
+				if derr != nil {
+					ev.Level = "warn"
+					ev.Reason = ClassifyDialError(derr)
+					ev.Error = derr.Error()
+				}
+				rec.Record(ev)
+			}
+		}
+
 		svr, err := client.NewService(client.ServiceOptions{
 			Common:                 common,
 			ConfigSourceAggregator: aggregator,
 			UnsafeFeatures:         security.NewUnsafeFeatures(nil),
-			ConnectorCreator:       NewFRDPConnectorCreator(req.Host.TlsCaCertPem),
+			ConnectorCreator:       NewFRDPConnectorCreatorWithHook(req.Host.TlsCaCertPem, dialHook),
 		})
 		if err != nil {
 			stopOfflineTimer()
@@ -418,7 +523,20 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 					if attemptCtx.Err() != nil {
 						return
 					}
-					if uerr := svr.UpdateAllConfigurer(nil, retryVisitors); uerr != nil && emitter != nil {
+					uerr := svr.UpdateAllConfigurer(nil, retryVisitors)
+					if rec != nil {
+						ev := telemetry.Event{
+							Event: "p2p_attempt",
+							Stage: "stun_fast_retry",
+							OK:    telemetry.BoolPtr(uerr == nil),
+						}
+						if uerr != nil {
+							ev.Level = "warn"
+							ev.Error = uerr.Error()
+						}
+						rec.Record(ev)
+					}
+					if uerr != nil && emitter != nil {
 						emitter.Log("warn", fmt.Sprintf("快速重载 xtcp 访客以跳过冷却期失败: %v", uerr))
 					}
 				}()
@@ -450,6 +568,7 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 		reasonMu.Lock()
 		gotBindErr := bindErrMsg
 		gotMidSwitch := midSessionSwitch
+		wasOnlineSince := onlineSince
 		reasonMu.Unlock()
 
 		if gotBindErr != "" {
@@ -465,7 +584,22 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 		}
 
 		if gotMidSwitch && proto == "quic" {
+			var prevOnlineSec int64
+			if !wasOnlineSince.IsZero() {
+				prevOnlineSec = int64(time.Since(wasOnlineSince).Seconds())
+			}
 			proto = "tcp"
+			if rec != nil {
+				rec.Record(telemetry.Event{
+					Event:  "ctrl_switch",
+					Level:  "warn",
+					Proto:  proto,
+					Stage:  "mid_session_fallback",
+					Reason: "quic_reconnect_timeout_18s",
+					Fields: map[string]any{"from": "quic", "to": "tcp", "prevOnlineSec": prevOnlineSec},
+				})
+				rec.TriggerFlushAsync()
+			}
 			if emitter != nil {
 				emitter.Log("warn", "QUIC (UDP) 控制连接断线重连超时，正在自动切换至 TCP + TLS...")
 				emitter.StateWithTransport("connecting", "proto_fallback_tcp", localAddr, "", "", proto, wireProto, tlsVerified, "QUIC 控制面持续不可达，已自动回退至 TCP + TLS 重连...")
@@ -483,6 +617,18 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 
 		if proto == "quic" && IsQuicTransportFallbackEligible(runErr) {
 			proto = "tcp"
+			if rec != nil {
+				rec.Record(telemetry.Event{
+					Event:  "ctrl_switch",
+					Level:  "warn",
+					Proto:  proto,
+					Stage:  "initial_fallback",
+					Reason: ClassifyDialError(runErr),
+					Error:  runErr.Error(),
+					Fields: map[string]any{"from": "quic", "to": "tcp"},
+				})
+				rec.TriggerFlushAsync()
+			}
 			if emitter != nil {
 				emitter.Log("warn", fmt.Sprintf("QUIC (UDP) 控制面登录失败 (%v)，按方案 A 自动无感回退至 TCP + TLS 重连...", runErr))
 				emitter.StateWithTransport("connecting", "proto_fallback_tcp", localAddr, "", "", proto, wireProto, tlsVerified, "QUIC (UDP) 不可达，已自动回退至 TCP + TLS 连接中转...")
