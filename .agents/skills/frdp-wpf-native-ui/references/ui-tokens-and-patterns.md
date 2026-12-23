@@ -20,6 +20,7 @@
 - **标题层级**：`PageTitle`（20px Bold）、`PageSubtitle`（12.5px）、`CardTitle`（15px SemiBold）、`FieldLabel`（12px Medium）
 - **按钮层级**：`PrimaryButton`（唯一主操作）、`SecondaryButton`（次操作）、`GhostButton`（轻量文字操作）、`DangerSoftButton`（非刺眼柔和危险操作），全部含 `IsMouseOver` / `IsPressed` / `IsKeyboardFocused` 反馈。
 - **进度条样式**：全局 `ProgressBar` 统一使用品牌蓝圆角样式（`BrandPrimary` 填充 + `BorderSubtle` 轨道，绝不回退经典 Windows 绿条）。
+- **分段子标签**：`SegmentedTabButton`（`PageSetup` 顶部「本机被控与审计 / 公网中转部署」双标签切换，共用 `GroupName="SetupSubNav"`）。
 - **侧边栏导航**：核心任务用 `NavButton`（`NavConnect`、`NavSetup`），底部弱导航用 `NavSubtleButton`（`NavSettings`、`NavLogs`），全部共用 `GroupName="MainNav"`。
 
 ## 窄窗口卡片头部标准模板
@@ -42,20 +43,33 @@
 </Grid>
 ```
 
-## 视图与弹窗清单
+## 视图、领域拆分与服务清单
 
-- `Views/MainWindow.xaml`：四页单窗体工作区（`PageConnect` 远程连接默认首页含搜索/活跃状态指示/双击与右键菜单、`PageSetup` 本机与部署、`PageSettings` 设置与离线升级、`PageLogs` 批处理分级过滤日志）。
-- `Views/ShareCodeDialog.xaml`：加密连接码（`frdp://v1.`）生成与解密导入（支持自动识别剪贴板连接码、一键粘贴、隐私防泄漏复制与 `Enter`/`Esc`）。
-- `Views/AddHostDialog.xaml`：手动新增/编辑远程主机配置（默认掩码敏感凭据、响应式高度适配高 DPI、`Enter`/`Esc`）。
-- `Views/HostKeyDialog.xaml`：SSH 首次连接（ExitCode `10`）SHA-256 主机指纹人工核验确认框。
-- `Views/HostConfigAlertDialog.xaml`：注册表/TermService 实时监控发现本机 RDP/NLA/forceguest 冲突时的引导修复弹窗。
-- `Views/TelemetryPromptDialog.xaml`：版本更新后的统一排障模式 opt-in 选择弹窗。
+- `Views/MainWindow.xaml`：四页单窗体工作区（`PageConnect` 支持多主机并发连接/搜索/活跃状态指示/双击与右键菜单/“全部断开”；`PageSetup` 采用「本机被控与审计 / 公网中转部署」分段双标签降低信息过载；`PageSettings` 设置与离线升级；`PageLogs` 批处理分级过滤日志）。
+- `MainWindow` 代码按领域拆分为 6 个局部类：
+  - `Views/MainWindow.xaml.cs`：窗体壳层、导航、持久化加载与生命周期；
+  - `Views/MainWindow.Connect.cs`：远程连接页绑定与多主机并发会话渲染；
+  - `Views/MainWindow.RelayDeploy.cs`：公网中转 SSH 部署、巡检、探测与卸载；
+  - `Views/MainWindow.HostSetup.cs`：本机 RDP/服务配置、配置冲突监控、被控感知与 LegalNotice；
+  - `Views/MainWindow.SettingsAndUpdate.cs`：偏好、开机自启、排障遥测与离线升级 UI；
+  - `Views/MainWindow.TrayAndLogs.cs`：托盘动态多会话菜单与批处理运行日志。
+- 核心可单测服务层（`Services/` + `clients/windows/FrdpApp.Tests/` xUnit 套件）：
+  - `EngineClient`（`IVisitorEngine`）：按 `hostId` 并发托管多实例访客子进程（统一绑定 `JobObject` `SafeHandle`）；
+  - `TunnelSession` / `TunnelSessionManager`：每主机独立隧道状态、4s P2P 预热、25s 无缝接管、15s 自动断开与回环冲突检测；
+  - `UpgradeCoordinator`：纯状态机管理离线升级倒计时、暂停/继续、模态延迟与暂存目录保护；
+  - `FrdpConstants` / `PemHelper`：集中管理 JSON 选项、默认端口/STUN、CA PEM 强校验与脱敏工具。
+- 弹窗清单：
+  - `Views/ShareCodeDialog.xaml`：加密连接码（`frdp://v1.`）生成与解密导入（支持自动识别剪贴板连接码、一键粘贴、隐私防泄漏复制与 `Enter`/`Esc`）。
+  - `Views/AddHostDialog.xaml`：手动新增/编辑远程主机配置（默认掩码敏感凭据、响应式高度适配高 DPI、`Enter`/`Esc`）。
+  - `Views/HostKeyDialog.xaml`：SSH 首次连接（ExitCode `10`）SHA-256 主机指纹人工核验确认框。
+  - `Views/HostConfigAlertDialog.xaml`：注册表/TermService 实时监控发现本机 RDP/NLA/forceguest 冲突时的引导修复弹窗。
+  - `Views/TelemetryPromptDialog.xaml`：首次安装或版本更新后、未开启排障模式时的统一排障模式 opt-in 选择弹窗（已开启后不再弹窗）。
 
 ## Win32 P/Invoke 清单
 
 | 类 | Win32 API | 用途与安全边界 |
 | :--- | :--- | :--- |
-| `Native/JobObject.cs` | `CreateJobObjectW`, `SetInformationJobObject`, `AssignProcessToJobObject` | `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 防孤儿引擎进程 |
+| `Native/JobObject.cs` | `CreateJobObjectW`, `SetInformationJobObject`, `AssignProcessToJobObject` | `SafeHandle` 封装 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 防孤儿引擎进程与句柄泄漏 |
 | `Native/DpapiCrypto.cs` | `CryptProtectData`, `CryptUnprotectData` (`crypt32.dll`) | `ProfileStore` 以 `CurrentUser` 加密 `%LocalAppData%\FRDP\profiles.dat`（释放前清零明文堆） |
 | `Native/WindowsCredentialHelper.cs` | `CredReadW`, `CredFree` (`advapi32.dll`) | 仅读取 `TERMSRV/<ip>` 的 `UserName`，绝不读取 `CredentialBlob` |
 | `Native/ClipboardHelper.cs` | `OpenClipboard`, `SetClipboardData`, `RegisterClipboardFormatW`, `GetClipboardSequenceNumber` | 复制 Token/密钥/连接码时注入 Windows 隐私剪贴板格式（禁历史/云同步）并 45s 校验序号自动清空 |
