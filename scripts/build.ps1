@@ -1,5 +1,6 @@
 param(
     [switch]$SkipWpf,
+    [switch]$SkipTests,
     [switch]$NoLaunch,
     [switch]$NoZip,
     [switch]$SkipAudit,
@@ -10,6 +11,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $CoreDir = Join-Path $RepoRoot "core"
 $WpfProj = Join-Path $RepoRoot "clients\windows\FrdpApp\FrdpApp.csproj"
+$WpfTestProj = Join-Path $RepoRoot "clients\windows\FrdpApp.Tests\FrdpApp.Tests.csproj"
 $EngineMainGo = Join-Path $CoreDir "cmd\frdp-engine\main.go"
 $DistDir = Join-Path $RepoRoot "dist\FRDP-Windows-x64"
 $AppExe = Join-Path $DistDir "FRDP.exe"
@@ -49,11 +51,15 @@ if (-not $SkipWpf -and (Test-Path $DistDir)) {
 }
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-Write-Host "==> [1/4] Running Go core unit & E2E tests..." -ForegroundColor Cyan
 Push-Location $CoreDir
 try {
-    go test -tags "frpc,noweb" ./...
-    if ($LASTEXITCODE -ne 0) { throw "Go tests failed" }
+    if (-not $SkipTests) {
+        Write-Host "==> [1/4] Running Go core unit & E2E tests..." -ForegroundColor Cyan
+        go test -tags "frpc,noweb" ./...
+        if ($LASTEXITCODE -ne 0) { throw "Go tests failed" }
+    } else {
+        Write-Host "==> [1/4] Skipping Go & C# tests (SkipTests=True)." -ForegroundColor Yellow
+    }
 
     Write-Host "==> [2/4] Building frdp-engine.exe (windows/amd64, preserving normal symbols)..." -ForegroundColor Cyan
     $env:CGO_ENABLED = "0"
@@ -69,6 +75,12 @@ try {
 }
 
 if (-not $SkipWpf -and (Test-Path $WpfProj)) {
+    if (-not $SkipTests -and (Test-Path $WpfTestProj)) {
+        Write-Host "==> [2.5/4] Running WPF client unit tests (FrdpApp.Tests)..." -ForegroundColor Cyan
+        dotnet test $WpfTestProj -c $Configuration --verbosity minimal
+        if ($LASTEXITCODE -ne 0) { throw "WPF unit tests failed" }
+    }
+
     Write-Host "==> [3/4] Building Windows Native WPF App ($Configuration, win-x64 ReadyToRun)..." -ForegroundColor Cyan
     dotnet publish $WpfProj `
         -c $Configuration `

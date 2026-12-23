@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <Resource Include="Assets\frdp.ico" />
+    <InternalsVisibleTo Include="FrdpApp.Tests" />
   </ItemGroup>
 
 </Project>
