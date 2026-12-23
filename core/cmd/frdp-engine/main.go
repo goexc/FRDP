@@ -26,7 +26,7 @@ import (
 	"github.com/frdp/core/internal/winrdp"
 )
 
-const EngineVersion = "2.4.0"
+const EngineVersion = "2.5.2"
 
 func main() {
 	if len(os.Args) < 2 {
