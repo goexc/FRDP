@@ -362,6 +362,10 @@ func queryLockoutThreshold() int {
 	if err != nil {
 		return -1
 	}
+	return parseNetAccountsLockout(out)
+}
+
+func parseNetAccountsLockout(out []byte) int {
 	re := regexp.MustCompile(`(?im)(?:Lockout threshold|锁定阈值)\s*[:：]\s*(\d+|Never|从不)`)
 	matches := re.FindSubmatch(out)
 	if len(matches) < 2 {
@@ -378,6 +382,32 @@ func queryLockoutThreshold() int {
 	return n
 }
 
+func isVirtualTunInterfaceName(name string) bool {
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+	return strings.Contains(nameLower, "meta") ||
+		strings.Contains(nameLower, "clash") ||
+		strings.Contains(nameLower, "mihomo") ||
+		strings.Contains(nameLower, "wintun") ||
+		strings.Contains(nameLower, "sing-box") ||
+		strings.Contains(nameLower, "flclash") ||
+		strings.Contains(nameLower, "nekoray") ||
+		strings.Contains(nameLower, "v2ray") ||
+		strings.Contains(nameLower, "tun")
+}
+
+func classifyInterfaceIPv4(v4 net.IP) (indicatesTun bool, isFakeTunIP bool) {
+	if v4 == nil {
+		return false, false
+	}
+	v4 = v4.To4()
+	if v4 == nil {
+		return false, false
+	}
+	isFakeTunIP = v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+	indicatesTun = isFakeTunIP || (v4[0] == 172 && v4[1] == 19)
+	return indicatesTun, isFakeTunIP
+}
+
 func inspectInterfaces() (ips []string, tunAdapters []string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -387,20 +417,11 @@ func inspectInterfaces() (ips []string, tunAdapters []string) {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		nameLower := strings.ToLower(iface.Name)
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
 		}
-		isTun := strings.Contains(nameLower, "meta") ||
-			strings.Contains(nameLower, "clash") ||
-			strings.Contains(nameLower, "mihomo") ||
-			strings.Contains(nameLower, "wintun") ||
-			strings.Contains(nameLower, "sing-box") ||
-			strings.Contains(nameLower, "flclash") ||
-			strings.Contains(nameLower, "nekoray") ||
-			strings.Contains(nameLower, "v2ray") ||
-			strings.Contains(nameLower, "tun")
+		isTun := isVirtualTunInterfaceName(iface.Name)
 
 		for _, a := range addrs {
 			ipNet, ok := a.(*net.IPNet)
@@ -412,8 +433,8 @@ func inspectInterfaces() (ips []string, tunAdapters []string) {
 				continue
 			}
 			ipStr := v4.String()
-			isFakeTunIP := v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
-			if isFakeTunIP || (v4[0] == 172 && v4[1] == 19) {
+			indicatesTun, isFakeTunIP := classifyInterfaceIPv4(v4)
+			if indicatesTun {
 				isTun = true
 			}
 			if !strings.HasPrefix(ipStr, "169.254.") && !isFakeTunIP {
