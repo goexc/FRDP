@@ -188,6 +188,31 @@ public sealed class HostConnectionInfo : System.ComponentModel.INotifyPropertyCh
     [JsonPropertyName("telemetryPort")]
     public int TelemetryPort { get; set; }
 
+    public HostConnectionInfo Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        HostName = HostName,
+        RelayAddr = RelayAddr,
+        RelayPort = RelayPort,
+        AuthToken = AuthToken,
+        Protocol = Protocol,
+        WireProtocol = WireProtocol,
+        TlsCaCertPem = TlsCaCertPem,
+        StunServer = StunServer,
+        XtcpProxyName = XtcpProxyName,
+        StcpProxyName = StcpProxyName,
+        SecretKey = SecretKey,
+        RdpUsername = RdpUsername,
+        RdpPort = RdpPort,
+        KeepTunnelOpen = KeepTunnelOpen,
+        FallbackTimeoutMs = FallbackTimeoutMs,
+        PreferredPreset = PreferredPreset,
+        StcpBandwidthLimit = StcpBandwidthLimit,
+        TelemetryEnabled = TelemetryEnabled,
+        TelemetryPort = TelemetryPort
+    };
+
     [JsonIgnore]
     public string DisplaySubtitle => $"{RelayAddr}:{RelayPort} · {XtcpProxyName}";
 

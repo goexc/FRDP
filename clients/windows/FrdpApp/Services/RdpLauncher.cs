@@ -46,22 +46,54 @@ public static class RdpLauncher
     {
         string cleanEndpoint = ValidateAndNormalizeLoopbackEndpoint(localEndpoint);
 
-        string tmpDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "FRDP",
-            "tmp");
+        string tmpDir = FrdpConstants.TempRdpDir;
         Directory.CreateDirectory(tmpDir);
         SweepStaleTempRdpFiles(tmpDir);
 
         string rdpFile = Path.Combine(tmpDir, $"session-{Guid.NewGuid():N}.rdp");
-        bool isLite = string.Equals(preset, "relay_lite", StringComparison.OrdinalIgnoreCase);
 
         // Extract host IP without port so we can match Windows Credential Manager's TERMSRV/<ip> entry.
         string hostOnly = ExtractHostPart(cleanEndpoint);
         string? savedUser = WindowsCredentialHelper.TryGetSavedRdpUsername(hostOnly)
             ?? WindowsCredentialHelper.TryGetSavedRdpUsername(cleanEndpoint);
         string? effectiveUser = !string.IsNullOrWhiteSpace(savedUser) ? savedUser : username?.Trim();
-        effectiveUser = SanitizeSingleLineRdpValue(effectiveUser, "RDP 用户名");
+
+        string content = BuildRdpContent(cleanEndpoint, effectiveUser, preset, redirectClipboard, redirectPrinters);
+        File.WriteAllText(rdpFile, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+        string mstscPath = Path.Combine(Environment.SystemDirectory, "mstsc.exe");
+        bool hasDirectExe = File.Exists(mstscPath);
+        var proc = Process.Start(new ProcessStartInfo
+        {
+            FileName = hasDirectExe ? mstscPath : "mstsc.exe",
+            Arguments = $"\"{rdpFile}\"",
+            UseShellExecute = !hasDirectExe
+        });
+
+        // Clean up temp .rdp file asynchronously after mstsc has loaded it.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(15));
+            try
+            {
+                if (File.Exists(rdpFile)) File.Delete(rdpFile);
+            }
+            catch { }
+        });
+
+        return proc;
+    }
+
+    internal static string BuildRdpContent(
+        string localEndpoint,
+        string? effectiveUser,
+        string preset,
+        bool redirectClipboard = true,
+        bool redirectPrinters = true)
+    {
+        string cleanEndpoint = ValidateAndNormalizeLoopbackEndpoint(localEndpoint);
+        string? safeUser = SanitizeSingleLineRdpValue(effectiveUser, "RDP 用户名");
+        bool isLite = string.Equals(preset, "relay_lite", StringComparison.OrdinalIgnoreCase);
 
         var sb = new StringBuilder();
         sb.AppendLine($"full address:s:{cleanEndpoint}");
@@ -89,9 +121,9 @@ public static class RdpLauncher
         sb.AppendLine("redirectlocation:i:0");
         sb.AppendLine("drivestoredirect:s:");
 
-        if (!string.IsNullOrWhiteSpace(effectiveUser))
+        if (!string.IsNullOrWhiteSpace(safeUser))
         {
-            sb.AppendLine($"username:s:{effectiveUser}");
+            sb.AppendLine($"username:s:{safeUser}");
         }
 
         if (isLite)
@@ -121,29 +153,7 @@ public static class RdpLauncher
             sb.AppendLine("allow desktop composition:i:1");
         }
 
-        File.WriteAllText(rdpFile, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-
-        string mstscPath = Path.Combine(Environment.SystemDirectory, "mstsc.exe");
-        bool hasDirectExe = File.Exists(mstscPath);
-        var proc = Process.Start(new ProcessStartInfo
-        {
-            FileName = hasDirectExe ? mstscPath : "mstsc.exe",
-            Arguments = $"\"{rdpFile}\"",
-            UseShellExecute = !hasDirectExe
-        });
-
-        // Clean up temp .rdp file asynchronously after mstsc has loaded it.
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(TimeSpan.FromSeconds(15));
-            try
-            {
-                if (File.Exists(rdpFile)) File.Delete(rdpFile);
-            }
-            catch { }
-        });
-
-        return proc;
+        return sb.ToString();
     }
 
     private static void SweepStaleTempRdpFiles(string tmpDir)
@@ -166,14 +176,14 @@ public static class RdpLauncher
         catch { }
     }
 
-    private static string ValidateAndNormalizeLoopbackEndpoint(string localEndpoint)
+    internal static string ValidateAndNormalizeLoopbackEndpoint(string localEndpoint)
     {
         if (string.IsNullOrWhiteSpace(localEndpoint))
         {
             throw new ArgumentException("本地回环连接地址不能为空。", nameof(localEndpoint));
         }
         string trimmed = localEndpoint.Trim();
-        if (ContainsControlChar(trimmed))
+        if (FrdpConstants.ContainsControlChar(trimmed))
         {
             throw new ArgumentException("本地回环连接地址包含非法控制字符。", nameof(localEndpoint));
         }
@@ -188,24 +198,15 @@ public static class RdpLauncher
             : $"{ep.Address}:{ep.Port}";
     }
 
-    private static string? SanitizeSingleLineRdpValue(string? value, string fieldName)
+    internal static string? SanitizeSingleLineRdpValue(string? value, string fieldName)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         string trimmed = value.Trim();
-        if (ContainsControlChar(trimmed))
+        if (FrdpConstants.ContainsControlChar(trimmed))
         {
             throw new ArgumentException($"{fieldName}包含非法换行或控制字符，已阻止写入 .rdp 配置文件。");
         }
         return trimmed;
-    }
-
-    private static bool ContainsControlChar(string s)
-    {
-        foreach (char c in s)
-        {
-            if (c < 0x20 || c == 0x7F) return true;
-        }
-        return false;
     }
 
     private static string ExtractHostPart(string endpoint)

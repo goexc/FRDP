@@ -24,15 +24,22 @@ public sealed class ProfileStore
 
     public string? LastLoadWarning { get; private set; }
     public bool IsReadOnlyProtected { get; private set; }
+    public string StorePath => _storePath;
+    public string BackupPath => _lastGoodBackupPath;
 
-    public ProfileStore()
+    public ProfileStore() : this(FrdpConstants.DefaultAppDataDir)
     {
-        string baseDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "FRDP");
-        Directory.CreateDirectory(baseDir);
-        _storePath = Path.Combine(baseDir, "profiles.dat");
-        _lastGoodBackupPath = Path.Combine(baseDir, "profiles.dat.lastgood.bak");
+    }
+
+    public ProfileStore(string baseDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            throw new ArgumentException("配置目录不能为空。", nameof(baseDirectory));
+        }
+        Directory.CreateDirectory(baseDirectory);
+        _storePath = Path.Combine(baseDirectory, "profiles.dat");
+        _lastGoodBackupPath = Path.Combine(baseDirectory, "profiles.dat.lastgood.bak");
     }
 
     private static AppStoreData ReadAndDecryptWithRetry(string path)

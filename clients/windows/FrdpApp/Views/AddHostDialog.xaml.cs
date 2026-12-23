@@ -1,7 +1,6 @@
-using System.IO;
-using System.Security.Cryptography.X509Certificates;
 using System.Windows;
 using FrdpApp.Models;
+using FrdpApp.Services;
 using MessageBox = System.Windows.MessageBox;
 using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
 
@@ -20,30 +19,7 @@ public partial class AddHostDialog : Window
         MaxHeight = maxWorkHeight;
         Height = Math.Min(580, maxWorkHeight);
         ResultHost = existing is not null
-            ? new HostConnectionInfo
-            {
-                Id = existing.Id,
-                Name = existing.Name,
-                HostName = existing.HostName,
-                RelayAddr = existing.RelayAddr,
-                RelayPort = existing.RelayPort,
-                AuthToken = existing.AuthToken,
-                Protocol = existing.Protocol,
-                WireProtocol = existing.WireProtocol,
-                TlsCaCertPem = existing.TlsCaCertPem,
-                StunServer = existing.StunServer,
-                XtcpProxyName = existing.XtcpProxyName,
-                StcpProxyName = existing.StcpProxyName,
-                SecretKey = existing.SecretKey,
-                RdpUsername = existing.RdpUsername,
-                RdpPort = existing.RdpPort,
-                KeepTunnelOpen = existing.KeepTunnelOpen,
-                FallbackTimeoutMs = existing.FallbackTimeoutMs,
-                PreferredPreset = existing.PreferredPreset,
-                StcpBandwidthLimit = existing.StcpBandwidthLimit,
-                TelemetryEnabled = existing.TelemetryEnabled,
-                TelemetryPort = existing.TelemetryPort
-            }
+            ? existing.Clone()
             : new HostConnectionInfo
             {
                 PreferredPreset = string.Equals(defaultPreset, "relay_lite", StringComparison.OrdinalIgnoreCase)
@@ -63,7 +39,7 @@ public partial class AddHostDialog : Window
         TxtSecretKey.Text = ResultHost.SecretKey;
         TxtRdpUser.Text = ResultHost.RdpUsername;
         CmbProto.SelectedIndex = string.Equals(ResultHost.Protocol, "tcp", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-        TxtStun.Text = string.IsNullOrWhiteSpace(ResultHost.StunServer) ? "stun.miwifi.com:3478" : ResultHost.StunServer;
+        TxtStun.Text = string.IsNullOrWhiteSpace(ResultHost.StunServer) ? FrdpConstants.DefaultStunServer : ResultHost.StunServer;
         TxtFallbackMs.Text = ResultHost.FallbackTimeoutMs.ToString();
         ChkKeepOpen.IsChecked = ResultHost.KeepTunnelOpen;
     }
@@ -119,20 +95,12 @@ public partial class AddHostDialog : Window
             Filter = "TLS CA 证书 (*.crt;*.pem;*.cer)|*.crt;*.pem;*.cer|所有文件 (*.*)|*.*"
         };
         if (dlg.ShowDialog(this) != true) return;
-        try
+        if (!PemHelper.TryReadPemFile(dlg.FileName, out string pem, out string err))
         {
-            var fi = new FileInfo(dlg.FileName);
-            if (fi.Length == 0 || fi.Length > 64 * 1024)
-            {
-                MessageBox.Show(this, "证书文件为空或体积超过 64 KB，请选择正确的 PEM 证书文件。", "文件无效", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            TxtTlsCaPem.Text = File.ReadAllText(dlg.FileName).Trim();
+            MessageBox.Show(this, err, "读取失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
         }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, $"读取证书文件失败：{ex.Message}", "读取失败", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        TxtTlsCaPem.Text = pem;
     }
 
     private void OnSave(object sender, RoutedEventArgs e)
@@ -158,16 +126,16 @@ public partial class AddHostDialog : Window
         string rdpUser = TxtRdpUser.Text.Trim();
         string stunServer = TxtStun.Text.Trim();
 
-        if (ContainsControlChar(name) || ContainsControlChar(relayAddr) || ContainsControlChar(authToken) ||
-            ContainsControlChar(xtcpName) || ContainsControlChar(stcpName) || ContainsControlChar(secretKey) ||
-            ContainsControlChar(rdpUser) || ContainsControlChar(stunServer))
+        if (FrdpConstants.ContainsControlChar(name) || FrdpConstants.ContainsControlChar(relayAddr) || FrdpConstants.ContainsControlChar(authToken) ||
+            FrdpConstants.ContainsControlChar(xtcpName) || FrdpConstants.ContainsControlChar(stcpName) || FrdpConstants.ContainsControlChar(secretKey) ||
+            FrdpConstants.ContainsControlChar(rdpUser) || FrdpConstants.ContainsControlChar(stunServer))
         {
             MessageBox.Show(this, "主机参数（含登录用户名、代理名与密钥）不能包含换行符或不可见控制字符。", "参数无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         string caPem = TxtTlsCaPem.Text.Trim();
-        if (!IsValidCaPem(caPem))
+        if (!PemHelper.IsValidCaCertificatePem(caPem))
         {
             MessageBox.Show(this, "FRDP v2.0+ 强制校验未过期的中转 TLS CA 证书（严禁粘贴私钥块），请粘贴有效的 PEM CA 证书或优先使用「导入加密连接码」。", "缺少有效 TLS CA 证书", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
@@ -200,47 +168,6 @@ public partial class AddHostDialog : Window
 
         DialogResult = true;
         Close();
-    }
-
-    private static bool ContainsControlChar(string? s)
-    {
-        if (string.IsNullOrEmpty(s)) return false;
-        foreach (char c in s)
-        {
-            if (c < 0x20 || c == 0x7F) return true;
-        }
-        return false;
-    }
-
-    private static bool IsValidCaPem(string pem)
-    {
-        if (string.IsNullOrWhiteSpace(pem) ||
-            pem.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase) ||
-            !pem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal) ||
-            !pem.Contains("-----END CERTIFICATE-----", StringComparison.Ordinal))
-        {
-            return false;
-        }
-        try
-        {
-            using var cert = X509Certificate2.CreateFromPem(pem);
-            if (cert.RawData.Length == 0 || DateTime.UtcNow >= cert.NotAfter.ToUniversalTime())
-            {
-                return false;
-            }
-            foreach (var ext in cert.Extensions)
-            {
-                if (ext is X509BasicConstraintsExtension bc)
-                {
-                    return bc.CertificateAuthority;
-                }
-            }
-            return false;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private void OnCancel(object sender, RoutedEventArgs e)

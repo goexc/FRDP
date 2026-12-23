@@ -1,26 +1,27 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace FrdpApp.Native;
 
 /// <summary>
-/// Wraps a Win32 Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+/// Wraps a Win32 Job Object in a SafeHandle configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 /// so attached child tunnel processes are guaranteed to be terminated by the OS kernel
-/// if the parent application exits or crashes.
+/// if the parent application exits or crashes, with finalizer-safe handle cleanup.
 /// </summary>
 public sealed class JobObject : IDisposable
 {
     private const int JobObjectExtendedLimitInformationClass = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
 
-    private IntPtr _handle;
+    private readonly SafeJobHandle _handle;
     private bool _disposed;
 
     public JobObject()
     {
         _handle = CreateJobObjectW(IntPtr.Zero, null);
-        if (_handle == IntPtr.Zero)
+        if (_handle.IsInvalid)
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObjectW failed");
         }
@@ -41,8 +42,7 @@ public sealed class JobObject : IDisposable
             if (!SetInformationJobObject(_handle, JobObjectExtendedLimitInformationClass, ptr, (uint)length))
             {
                 int err = Marshal.GetLastWin32Error();
-                CloseHandle(_handle);
-                _handle = IntPtr.Zero;
+                _handle.Dispose();
                 throw new Win32Exception(err, "SetInformationJobObject failed");
             }
         }
@@ -65,11 +65,14 @@ public sealed class JobObject : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        if (_handle != IntPtr.Zero)
-        {
-            CloseHandle(_handle);
-            _handle = IntPtr.Zero;
-        }
+        _handle.Dispose();
+    }
+
+    private sealed class SafeJobHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        private SafeJobHandle() : base(ownsHandle: true) { }
+
+        protected override bool ReleaseHandle() => CloseHandle(handle);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -109,17 +112,17 @@ public sealed class JobObject : IDisposable
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+    private static extern SafeJobHandle CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetInformationJobObject(
-        IntPtr hJob,
+        SafeJobHandle hJob,
         int jobObjectInfoClass,
         IntPtr lpJobObjectInfo,
         uint cbJobObjectInfoLength);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+    private static extern bool AssignProcessToJobObject(SafeJobHandle hJob, IntPtr hProcess);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
