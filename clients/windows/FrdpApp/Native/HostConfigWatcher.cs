@@ -244,12 +244,24 @@ public sealed class HostConfigWatcher : IDisposable
                 {
                     // Re-arm notification on the same worker thread immediately so no subsequent edits are missed.
                     var entry = entries[keyIdx];
-                    _ = RegNotifyChangeKeyValue(
+                    int rearmErr = RegNotifyChangeKeyValue(
                         entry.HKey,
                         false,
                         RegNotifyChangeLastSet,
                         entry.RawEventHandle,
                         true);
+                    if (rearmErr != 0)
+                    {
+                        // Handle became invalid (e.g. key recreated): drop this watch entry so WaitAny never busy-spins.
+                        entry.Dispose();
+                        entries.RemoveAt(keyIdx);
+                        waitHandles = new WaitHandle[entries.Count + 1];
+                        waitHandles[0] = _stopEvent;
+                        for (int i = 0; i < entries.Count; i++)
+                        {
+                            waitHandles[i + 1] = entries[i].Event;
+                        }
+                    }
                     ScheduleDebouncedCheck();
                 }
             }
@@ -303,7 +315,7 @@ public sealed class HostConfigWatcher : IDisposable
             _debounceTimer = null;
         }
         try { _stopEvent.Set(); } catch { }
-        try { _workerThread?.Join(1500); } catch { }
+        try { _workerThread?.Join(200); } catch { }
         if (_workerThread is null || !_workerThread.IsAlive)
         {
             try { _stopEvent.Dispose(); } catch { }

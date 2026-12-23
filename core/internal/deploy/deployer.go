@@ -49,7 +49,23 @@ var ReservedPorts = map[int]string{
 var (
 	reSemver = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
 	reHex64  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+	// OfficialFrpsSHA256 pins the official fatedier/frp release archive SHA-256 digests
+	// (from GitHub release frp_sha256_checksums.txt) so server-side downloads verify integrity by default.
+	OfficialFrpsSHA256 = map[string]string{
+		"0.72.0/amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
+		"0.72.0/arm64": "02180b857480302fd934e9ddbd50fe2f73229f99062f88756abc6de9df5e95cf",
+	}
 )
+
+// DefaultReleaseSHA256 returns the pinned official SHA-256 digest for (version, arch) if known.
+func DefaultReleaseSHA256(version, arch string) string {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" {
+		v = DefaultFrpsVer
+	}
+	return OfficialFrpsSHA256[v+"/"+strings.ToLower(strings.TrimSpace(arch))]
+}
 
 // GenerateRandomHex returns a cryptographically random hex string of byteLen bytes (2*byteLen hex chars).
 func GenerateRandomHex(byteLen int) (string, error) {
@@ -94,8 +110,8 @@ func shellQuote(s string) string {
 func validateDownloadURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return "", fmt.Errorf("无效的下载 URL: %q（仅支持 https:// 或 http:// 地址）", raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return "", fmt.Errorf("无效的下载 URL: %q（出于安全要求仅支持 https:// 地址）", raw)
 	}
 	return raw, nil
 }
@@ -329,7 +345,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 if ! id -u %s >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /sbin/nologin %s 2>/dev/null || adduser --system --no-create-home --disabled-login %s
+  useradd --system --no-create-home --shell /sbin/nologin %s 2>/dev/null || adduser --system --group --no-create-home --disabled-login %s
 fi
 install -d -o root -g %s -m 0750 %s
 install -d -o root -g %s -m 0750 %s
@@ -355,6 +371,15 @@ install -d -o root -g %s -m 0750 %s
 		if err != nil {
 			return res, fmt.Errorf("生成随机 Token 失败: %w", err)
 		}
+	} else {
+		if len(token) < 8 {
+			return res, fmt.Errorf("自定义中转 AuthToken 长度至少需要 8 位")
+		}
+		for i := 0; i < len(token); i++ {
+			if token[i] < 0x20 || token[i] == 0x7f {
+				return res, fmt.Errorf("自定义中转 AuthToken 不能包含换行或控制字符")
+			}
+		}
 	}
 	emitter.AddSecret(token)
 
@@ -367,13 +392,13 @@ install -d -o root -g %s -m 0750 %s
 	if insp.FrpsRdpInstalled {
 		existingCA, caErr := sess.ReadBytesSFTP(RemoteCACertFile, 64*1024)
 		existingSrv, srvErr := sess.ReadBytesSFTP(RemoteServerCertFile, 64*1024)
-		_, keyErr := sess.ReadBytesSFTP(RemoteServerKeyFile, 64*1024)
+		existingKey, keyErr := sess.ReadBytesSFTP(RemoteServerKeyFile, 64*1024)
 		if caErr == nil && srvErr == nil && keyErr == nil &&
-			ValidateRelayCertBundleForHost(string(existingCA), string(existingSrv), req.SSH.Host, publicIPForCert) {
+			ValidateRelayCertBundleWithKey(string(existingCA), string(existingSrv), string(existingKey), req.SSH.Host, publicIPForCert) {
 			caCertPEM = strings.TrimSpace(string(existingCA)) + "\n"
 			caFingerprint = CertSHA256Fingerprint(caCertPEM)
 			reusedCert = true
-			emitter.Log("info", fmt.Sprintf("已复用现有中转 TLS CA 证书（指纹 %s），已配对被控端无需重新导入证书。", caFingerprint))
+			emitter.Log("info", fmt.Sprintf("已复用现有中转 TLS CA 证书（指纹 %s，公私钥与 SAN 校验通过），已配对被控端无需重新导入证书。", caFingerprint))
 		}
 	}
 
@@ -438,6 +463,8 @@ ss -tulpn | grep ':%d' || true
 
 	if wantStun {
 		deploySelfHostedStun(sess, insp, req.SSH.Host, stunPort, stunAltPort, &res, emitter)
+	} else if insp.FrdpStunInstalled {
+		disableSelfHostedStun(sess, insp.FrdpStunPort, insp.FrdpStunAltPort, &res, emitter)
 	}
 	if wantTelemetry {
 		deploySelfHostedTelemetry(sess, insp, req.SSH.Host, telemetryPort, token, caCertPEM, &res, emitter)
@@ -544,12 +571,17 @@ func deploySelfHostedStun(
 		return
 	}
 
-	py := strings.TrimSpace(insp.Python3Path)
+	py, pyErr := ValidateRemotePython3Path(insp.Python3Path)
+	if pyErr != nil {
+		res.StunMessage = "python3 路径未通过安全校验，已沿用外部 STUN：" + pyErr.Error()
+		emitter.Log("warn", res.StunMessage)
+		return
+	}
 	stunActivateScript := fmt.Sprintf(`
 set -eu
 chown root:%s %s
 chmod 0750 %s
-su -s /bin/sh %s -c '%s %s --self-test --public-ip %s --port %d --alt-port %d'
+su -s /bin/sh %s -c 'exec "$@"' -- %s %s --self-test --public-ip %s --port %d --alt-port %d
 systemctl daemon-reload
 systemctl enable %s
 systemctl restart %s
@@ -564,7 +596,7 @@ elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status
 fi
 ss -ulpn | grep -E ':(%d|%d)([[:space:]]|$)' || true
 `, RemoteSystemUser, RemoteStunScript, RemoteStunScript,
-		RemoteSystemUser, py, RemoteStunScript, publicIP, stunPort, stunAltPort,
+		RemoteSystemUser, shellQuote(py), shellQuote(RemoteStunScript), shellQuote(publicIP), stunPort, stunAltPort,
 		RemoteStunServiceName, RemoteStunServiceName, RemoteStunServiceName,
 		stunPort, stunAltPort, stunPort, stunAltPort, stunPort, stunAltPort)
 
@@ -617,12 +649,17 @@ func deploySelfHostedTelemetry(
 		return
 	}
 
-	py := strings.TrimSpace(insp.Python3Path)
+	py, pyErr := ValidateRemotePython3Path(insp.Python3Path)
+	if pyErr != nil {
+		res.TelemetryMessage = "python3 路径未通过安全校验，已跳过日志汇聚部署：" + pyErr.Error()
+		emitter.Log("warn", res.TelemetryMessage)
+		return
+	}
 	activateScript := fmt.Sprintf(`
 set -eu
 chown root:%s %s
 chmod 0750 %s
-su -s /bin/sh %s -c '%s %s --self-test'
+su -s /bin/sh %s -c 'exec "$@"' -- %s %s --self-test
 systemctl daemon-reload
 systemctl enable %s
 systemctl restart %s
@@ -636,7 +673,7 @@ elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status
 fi
 ss -tlpn | grep -E ':%d([[:space:]]|$)' || true
 `, RemoteSystemUser, RemoteTelemetryScript, RemoteTelemetryScript,
-		RemoteSystemUser, py, RemoteTelemetryScript,
+		RemoteSystemUser, shellQuote(py), shellQuote(RemoteTelemetryScript),
 		RemoteTelemetryServiceName, RemoteTelemetryServiceName, RemoteTelemetryServiceName,
 		telemetryPort, telemetryPort, telemetryPort)
 
@@ -656,6 +693,40 @@ ss -tlpn | grep -E ':%d([[:space:]]|$)' || true
 		res.TelemetryMessage = fmt.Sprintf("已启动日志汇聚服务（TCP %d），但外网探测未通（请在云安全组放行 %d/tcp：%s）", telemetryPort, telemetryPort, probeErr)
 	}
 	emitter.Log("info", res.TelemetryMessage+"\n"+strings.TrimSpace(tOut))
+}
+
+func disableSelfHostedStun(sess *SSHSession, oldPort, oldAltPort int, res *schema.DeployResult, emitter *schema.EventEmitter) {
+	emitter.Progress("disable_stun", 87, "检测到已关闭自建 STUN 开关，正在停用 frdp-stun.service 并回收 UDP 防火墙规则...")
+	p1, p2 := 0, 0
+	if oldPort >= 1024 && oldPort <= 65535 && ValidateBindPort(oldPort) == nil {
+		p1 = oldPort
+	}
+	if oldAltPort >= 1024 && oldAltPort <= 65535 && ValidateBindPort(oldAltPort) == nil {
+		p2 = oldAltPort
+	}
+	script := fmt.Sprintf(`
+set -u
+systemctl disable --now %s 2>/dev/null || true
+rm -f %s %s
+systemctl daemon-reload
+P1=%d
+P2=%d
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+  if [ "$P1" -ge 1024 ] 2>/dev/null; then firewall-cmd --permanent --remove-port="${P1}/udp" 2>/dev/null || true; fi
+  if [ "$P2" -ge 1024 ] 2>/dev/null; then firewall-cmd --permanent --remove-port="${P2}/udp" 2>/dev/null || true; fi
+  firewall-cmd --reload 2>/dev/null || true
+elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+  if [ "$P1" -ge 1024 ] 2>/dev/null; then ufw delete allow "${P1}/udp" 2>/dev/null || true; fi
+  if [ "$P2" -ge 1024 ] 2>/dev/null; then ufw delete allow "${P2}/udp" 2>/dev/null || true; fi
+fi
+echo "STUN_DISABLED_OK"
+`, RemoteStunServiceName, RemoteStunSystemdUnit, RemoteStunScript, p1, p2)
+	_, _, _ = sess.RunScript(script)
+	res.StunDeployed = false
+	res.StunPort = 0
+	res.StunAltPort = 0
+	res.StunMessage = "已关闭自建 STUN 并回收旧 frdp-stun.service 与 UDP 端口规则"
+	emitter.Log("info", res.StunMessage)
 }
 
 func disableSelfHostedTelemetry(sess *SSHSession, oldPort int, res *schema.DeployResult, emitter *schema.EventEmitter) {
@@ -750,12 +821,17 @@ func installFrpsBinary(
 		return "", "", "", fmt.Errorf("目标服务器未检测到兼容版本的现有 frps（FRDP v2.0+ 强制要求 v0.72+ 以支持 Wire v2，当前检测到：%q %q），请改用「自动」或「服务端在线拉取」模式", insp.ExistingFrpsPath, insp.ExistingFrpsVersion)
 	}
 
-	// Tier 2: Server-side download from official GitHub Release or user-provided mirror URL (+ optional SHA-256).
+	// Tier 2: Server-side download from official GitHub Release (with pinned official SHA-256)
+	// or user-provided HTTPS mirror URL (+ optional SHA-256).
 	dlURL := strings.TrimSpace(req.FrpsDownloadURL)
+	expectedSHA := strings.TrimSpace(req.FrpsExpectedSHA256)
 	if dlURL == "" {
 		dlURL = DefaultReleaseURL(req.FrpsVersion, insp.Arch)
+		if expectedSHA == "" {
+			expectedSHA = DefaultReleaseSHA256(req.FrpsVersion, insp.Arch)
+		}
 	}
-	return installViaRemoteDownload(sess, dlURL, strings.TrimSpace(req.FrpsExpectedSHA256), emitter)
+	return installViaRemoteDownload(sess, dlURL, expectedSHA, emitter)
 }
 
 func installViaRemoteReuse(sess *SSHSession, existingPath, existingVer string, emitter *schema.EventEmitter) (string, string, string, error) {
@@ -763,24 +839,30 @@ func installViaRemoteReuse(sess *SSHSession, existingPath, existingVer string, e
 	script := fmt.Sprintf(`
 set -eu
 SRC=%s
-if [ "$SRC" != %s ]; then
-  cp -f "$SRC" %s
-  chown root:%s %s
-  chmod 0750 %s
-  mv -f %s %s
+TMPBIN=%s
+DSTBIN=%s
+trap 'rm -f "$TMPBIN"' EXIT
+if [ "$SRC" != "$DSTBIN" ]; then
+  cp -f "$SRC" "$TMPBIN"
+  chown root:%s "$TMPBIN"
+  chmod 0750 "$TMPBIN"
+  VER=$(su -s /bin/sh %s -c 'exec "$1" --version' -- "$TMPBIN" | head -n1)
+  if [ -z "$VER" ]; then
+    echo "copied frps binary failed version verification" >&2
+    exit 1
+  fi
+  mv -f "$TMPBIN" "$DSTBIN"
 else
-  chown root:%s %s
-  chmod 0750 %s
+  chown root:%s "$DSTBIN"
+  chmod 0750 "$DSTBIN"
+  VER=$(su -s /bin/sh %s -c 'exec "$1" --version' -- "$DSTBIN" | head -n1)
 fi
-SHA=$(sha256sum %s | awk '{print $1}')
-VER=$(%s --version | head -n1)
+SHA=$(sha256sum "$DSTBIN" | awk '{print $1}')
 echo "RESULT_SHA=$SHA"
 echo "RESULT_VER=$VER"
-`, shellQuote(existingPath), shellQuote(RemoteFrpsBin),
-		shellQuote(RemoteFrpsTmpBin), RemoteSystemUser, shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsTmpBin),
-		shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsBin),
-		RemoteSystemUser, shellQuote(RemoteFrpsBin), shellQuote(RemoteFrpsBin),
-		shellQuote(RemoteFrpsBin), shellQuote(RemoteFrpsBin))
+`, shellQuote(existingPath), shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsBin),
+		RemoteSystemUser, RemoteSystemUser,
+		RemoteSystemUser, RemoteSystemUser)
 
 	stdout, stderr, err := sess.RunScript(script)
 	if err != nil {
@@ -804,8 +886,10 @@ func installViaRemoteDownload(sess *SSHSession, rawURL, expectedSHA string, emit
 	tmpWork := RemoteFrpsDir + "/dl_work"
 	isArchive := strings.HasSuffix(strings.ToLower(dlURL), ".tar.gz") || strings.HasSuffix(strings.ToLower(dlURL), ".tgz")
 	dlFile := tmpWork + "/payload"
+	isArchiveFlag := "0"
 	if isArchive {
 		dlFile = tmpWork + "/frp.tar.gz"
+		isArchiveFlag = "1"
 	}
 
 	script := fmt.Sprintf(`
@@ -814,14 +898,17 @@ WORK=%s
 DLFILE=%s
 URL=%s
 EXP_SHA=%s
-rm -rf "$WORK"
+IS_ARCHIVE=%s
+TMPBIN=%s
+DSTBIN=%s
+rm -rf "$WORK" "$TMPBIN"
 mkdir -p "$WORK"
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK" "$TMPBIN"' EXIT
 
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --connect-timeout 15 --max-time 180 -o "$DLFILE" "$URL"
+  curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 -o "$DLFILE" "$URL"
 elif command -v wget >/dev/null 2>&1; then
-  wget -q --timeout=20 -O "$DLFILE" "$URL"
+  wget -q --tries=3 --timeout=20 -O "$DLFILE" "$URL"
 else
   echo "neither curl nor wget is installed on target server" >&2
   exit 1
@@ -836,34 +923,45 @@ if [ -n "$EXP_SHA" ]; then
   fi
 fi
 
-if tar -tzf "$DLFILE" >/dev/null 2>&1; then
-  tar -xzf "$DLFILE" -C "$WORK"
-  BIN=$(find "$WORK" -type f -name frps | head -n1)
-  if [ -z "$BIN" ]; then
-    echo "tar.gz archive does not contain frps binary" >&2
+if [ "$IS_ARCHIVE" = "1" ] || tar -tzf "$DLFILE" >/dev/null 2>&1; then
+  if ! tar -tzf "$DLFILE" >/dev/null 2>&1; then
+    echo "downloaded .tar.gz archive is corrupted or invalid" >&2
     exit 1
   fi
-  cp -f "$BIN" %s
+  FRPS_ENTRY=$(tar -tvzf "$DLFILE" | awk '$1 ~ /^-/ { p=$NF; n=split(p, a, "/"); if (a[n]=="frps" && p !~ /^\// && p !~ /(^|\/)\.\.(\/|$)/) { print p; exit } }')
+  if [ -z "$FRPS_ENTRY" ]; then
+    echo "tar.gz archive does not contain a safe regular frps binary" >&2
+    exit 1
+  fi
+  tar -xzOf "$DLFILE" "$FRPS_ENTRY" > "$TMPBIN"
 else
-  cp -f "$DLFILE" %s
+  cp -f "$DLFILE" "$TMPBIN"
 fi
 
-chown root:%s %s
-chmod 0750 %s
-mv -f %s %s
-SHA=$(sha256sum %s | awk '{print $1}')
-VER=$(%s --version | head -n1)
+chown root:%s "$TMPBIN"
+chmod 0750 "$TMPBIN"
+VER=$(su -s /bin/sh %s -c 'exec "$1" --version' -- "$TMPBIN" | head -n1)
+if [ -z "$VER" ]; then
+  echo "downloaded frps binary failed version check" >&2
+  exit 1
+fi
+MAJOR=$(printf '%%s' "$VER" | sed -nE 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\1/p')
+MINOR=$(printf '%%s' "$VER" | sed -nE 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\2/p')
+if [ -z "$MAJOR" ] || [ -z "$MINOR" ] || { [ "$MAJOR" -eq 0 ] && [ "$MINOR" -lt 72 ]; }; then
+  echo "incompatible frps version before swap: $VER (require >= 0.72.0)" >&2
+  exit 1
+fi
+mv -f "$TMPBIN" "$DSTBIN"
+SHA=$(sha256sum "$DSTBIN" | awk '{print $1}')
 echo "RESULT_SHA=$SHA"
 echo "RESULT_VER=$VER"
-`, shellQuote(tmpWork), shellQuote(dlFile), shellQuote(dlURL), shellQuote(expectedSHA),
-		shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsTmpBin),
-		RemoteSystemUser, shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsTmpBin),
+`, shellQuote(tmpWork), shellQuote(dlFile), shellQuote(dlURL), shellQuote(expectedSHA), shellQuote(isArchiveFlag),
 		shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsBin),
-		shellQuote(RemoteFrpsBin), shellQuote(RemoteFrpsBin))
+		RemoteSystemUser, RemoteSystemUser)
 
 	stdout, stderr, err := sess.RunScriptWithTimeout(script, 210*time.Second)
 	if err != nil {
-		return "", "", "", fmt.Errorf("公网机下载或解压 frps 失败（如无法直连 GitHub，请填入国内镜像 URL 或改用手动 SFTP 上传离线包）: %w (%s)", err, strings.TrimSpace(stderr))
+		return "", "", "", fmt.Errorf("公网机下载或解压 frps 失败（如无法直连 GitHub，请填入国内镜像 HTTPS URL 或改用手动 SFTP 上传离线包）: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 	sha, ver := parseResultKV(stdout)
 	if sha == "" || !IsCompatibleFrpsVersion(ver) {
@@ -890,15 +988,21 @@ func installViaSFTPUpload(sess *SSHSession, localPath string, emitter *schema.Ev
 		return "", "", "", err
 	}
 
+	isArchive := strings.HasSuffix(strings.ToLower(localPath), ".tar.gz") || strings.HasSuffix(strings.ToLower(localPath), ".tgz")
+	isArchiveFlag := "0"
+	if isArchive {
+		isArchiveFlag = "1"
+	}
+
 	emitter.Progress("verify_bin", 68, "SFTP 上传完成，正在校验 SHA-256 并安装到隔离路径 /opt/frp-rdp/frps ...")
-	workDir := RemoteFrpsDir + "/sftp_work"
 	script := fmt.Sprintf(`
 set -eu
 UP=%s
-WORK=%s
-rm -rf "$WORK"
-mkdir -p "$WORK"
-trap 'rm -rf "$WORK" "$UP"' EXIT
+IS_ARCHIVE=%s
+TMPBIN=%s
+DSTBIN=%s
+rm -f "$TMPBIN"
+trap 'rm -f "$UP" "$TMPBIN"' EXIT
 
 REMOTE_SHA=$(sha256sum "$UP" | awk '{print $1}')
 if [ "$REMOTE_SHA" != %s ]; then
@@ -906,30 +1010,40 @@ if [ "$REMOTE_SHA" != %s ]; then
   exit 1
 fi
 
-if tar -tzf "$UP" >/dev/null 2>&1; then
-  tar -xzf "$UP" -C "$WORK"
-  BIN=$(find "$WORK" -type f -name frps | head -n1)
-  if [ -z "$BIN" ]; then
-    echo "uploaded archive does not contain frps binary" >&2
+if [ "$IS_ARCHIVE" = "1" ] || tar -tzf "$UP" >/dev/null 2>&1; then
+  if ! tar -tzf "$UP" >/dev/null 2>&1; then
+    echo "uploaded .tar.gz archive is corrupted or invalid" >&2
     exit 1
   fi
-  cp -f "$BIN" %s
+  FRPS_ENTRY=$(tar -tvzf "$UP" | awk '$1 ~ /^-/ { p=$NF; n=split(p, a, "/"); if (a[n]=="frps" && p !~ /^\// && p !~ /(^|\/)\.\.(\/|$)/) { print p; exit } }')
+  if [ -z "$FRPS_ENTRY" ]; then
+    echo "uploaded archive does not contain a safe regular frps binary" >&2
+    exit 1
+  fi
+  tar -xzOf "$UP" "$FRPS_ENTRY" > "$TMPBIN"
 else
-  cp -f "$UP" %s
+  cp -f "$UP" "$TMPBIN"
 fi
 
-chown root:%s %s
-chmod 0750 %s
-mv -f %s %s
-SHA=$(sha256sum %s | awk '{print $1}')
-VER=$(%s --version | head -n1)
+chown root:%s "$TMPBIN"
+chmod 0750 "$TMPBIN"
+VER=$(su -s /bin/sh %s -c 'exec "$1" --version' -- "$TMPBIN" | head -n1)
+if [ -z "$VER" ]; then
+  echo "uploaded frps binary failed version check" >&2
+  exit 1
+fi
+MAJOR=$(printf '%%s' "$VER" | sed -nE 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\1/p')
+MINOR=$(printf '%%s' "$VER" | sed -nE 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\2/p')
+if [ -z "$MAJOR" ] || [ -z "$MINOR" ] || { [ "$MAJOR" -eq 0 ] && [ "$MINOR" -lt 72 ]; }; then
+  echo "incompatible frps version before swap: $VER (require >= 0.72.0)" >&2
+  exit 1
+fi
+mv -f "$TMPBIN" "$DSTBIN"
+SHA=$(sha256sum "$DSTBIN" | awk '{print $1}')
 echo "RESULT_SHA=$SHA"
 echo "RESULT_VER=$VER"
-`, shellQuote(remoteTmp), shellQuote(workDir), shellQuote(localSHA), localSHA,
-		shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsTmpBin),
-		RemoteSystemUser, shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsTmpBin),
-		shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsBin),
-		shellQuote(RemoteFrpsBin), shellQuote(RemoteFrpsBin))
+`, shellQuote(remoteTmp), shellQuote(isArchiveFlag), shellQuote(RemoteFrpsTmpBin), shellQuote(RemoteFrpsBin),
+		shellQuote(localSHA), localSHA, RemoteSystemUser, RemoteSystemUser)
 
 	stdout, stderr, err := sess.RunScript(script)
 	if err != nil {
@@ -964,10 +1078,18 @@ func RenderUndeployScript(bindPort, hintStunPort, hintStunAltPort int, hintTelem
 	}
 	return fmt.Sprintf(`
 set -u
+if [ "$(id -u)" -ne 0 ]; then
+  echo "undeploy requires root privileges" >&2
+  exit 1
+fi
 FW_PORT=%d
 STUN_PORT=%d
 STUN_ALT_PORT=%d
 TELEM_PORT=%d
+FRPS_HAD_ASSETS=0
+if [ -f %s ] || [ -f %s ] || [ -f %s ]; then
+  FRPS_HAD_ASSETS=1
+fi
 if [ -f %s ]; then
   CFG_PORT=$(grep -E '^[[:space:]]*bindPort[[:space:]]*=' %s 2>/dev/null | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/' || true)
   case "$CFG_PORT" in
@@ -1044,9 +1166,19 @@ rm -rf %s
 if id -u %s >/dev/null 2>&1; then
   userdel %s 2>/dev/null || true
 fi
+if getent group %s >/dev/null 2>&1; then
+  groupdel %s 2>/dev/null || true
+fi
+
+if [ -e %s ] || [ -e %s ]; then
+  echo "failed to remove isolated directories %s / %s" >&2
+  exit 1
+fi
 
 if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
-  firewall-cmd --permanent --remove-port="${FW_PORT}/tcp" --remove-port="${FW_PORT}/udp" 2>/dev/null || true
+  if [ "$FRPS_HAD_ASSETS" -eq 1 ]; then
+    firewall-cmd --permanent --remove-port="${FW_PORT}/tcp" --remove-port="${FW_PORT}/udp" 2>/dev/null || true
+  fi
   if [ "$STUN_HAD_ASSETS" -eq 1 ]; then
     if [ "$STUN_PORT" -ge 1024 ] 2>/dev/null; then
       firewall-cmd --permanent --remove-port="${STUN_PORT}/udp" 2>/dev/null || true
@@ -1060,8 +1192,10 @@ if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/de
   fi
   firewall-cmd --reload 2>/dev/null || true
 elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-  ufw delete allow "${FW_PORT}/tcp" 2>/dev/null || true
-  ufw delete allow "${FW_PORT}/udp" 2>/dev/null || true
+  if [ "$FRPS_HAD_ASSETS" -eq 1 ]; then
+    ufw delete allow "${FW_PORT}/tcp" 2>/dev/null || true
+    ufw delete allow "${FW_PORT}/udp" 2>/dev/null || true
+  fi
   if [ "$STUN_HAD_ASSETS" -eq 1 ]; then
     if [ "$STUN_PORT" -ge 1024 ] 2>/dev/null; then
       ufw delete allow "${STUN_PORT}/udp" 2>/dev/null || true
@@ -1076,6 +1210,7 @@ elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status
 fi
 echo "CLEANED_OK"
 `, bindPort, hintStunPort, hintStunAltPort, telemHint,
+		RemoteConfigFile, RemoteSystemdUnit, RemoteFrpsBin,
 		RemoteConfigFile, RemoteConfigFile,
 		RemoteStunSystemdUnit, RemoteStunScript,
 		RemoteStunSystemdUnit, RemoteStunSystemdUnit, RemoteStunSystemdUnit,
@@ -1086,7 +1221,10 @@ echo "CLEANED_OK"
 		RemoteTelemetrySystemdUnit,
 		RemoteConfigDir, RemoteFrpsDir,
 		RemoteTelemetryStateDir,
-		RemoteSystemUser, RemoteSystemUser)
+		RemoteSystemUser, RemoteSystemUser,
+		RemoteSystemUser, RemoteSystemUser,
+		RemoteConfigDir, RemoteFrpsDir,
+		RemoteConfigDir, RemoteFrpsDir)
 }
 
 // UndeployRelay cleanly removes frps-rdp, frdp-stun, frdp-telemetry, /opt/frp-rdp, /etc/frp-rdp, /var/lib/frp-rdp,
@@ -1145,21 +1283,20 @@ func ProbeRelay(req schema.ProbeRequest) schema.ProbeResult {
 	}
 	timeout := time.Duration(timeoutSec) * time.Second
 	_, caErr := tunnel.ParsePinnedCAPool(req.TlsCaCertPem)
-	out := schema.ProbeResult{
-		TlsVerified: caErr == nil,
-	}
+	var out schema.ProbeResult
 
 	var (
-		tcpWire  string
-		quicWire string
-		wg       sync.WaitGroup
+		tcpWire      string
+		quicWire     string
+		tcpVerified  bool
+		quicVerified bool
+		wg           sync.WaitGroup
 	)
 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		var verified bool
-		out.TCPOK, out.TCPLatency, tcpWire, verified, out.TCPError = tunnel.ProbeFRPHandshake(
+		out.TCPOK, out.TCPLatency, tcpWire, tcpVerified, out.TCPError = tunnel.ProbeFRPHandshake(
 			context.Background(),
 			req.ServerAddr,
 			req.ServerPort,
@@ -1169,14 +1306,10 @@ func ProbeRelay(req schema.ProbeRequest) schema.ProbeResult {
 			req.TlsCaCertPem,
 			timeout,
 		)
-		if verified {
-			out.TlsVerified = true
-		}
 	}()
 	go func() {
 		defer wg.Done()
-		var verified bool
-		out.QUICOK, out.QUICLatency, quicWire, verified, out.QUICError = tunnel.ProbeFRPHandshake(
+		out.QUICOK, out.QUICLatency, quicWire, quicVerified, out.QUICError = tunnel.ProbeFRPHandshake(
 			context.Background(),
 			req.ServerAddr,
 			req.ServerPort,
@@ -1186,9 +1319,6 @@ func ProbeRelay(req schema.ProbeRequest) schema.ProbeResult {
 			req.TlsCaCertPem,
 			timeout,
 		)
-		if verified {
-			out.TlsVerified = true
-		}
 	}()
 
 	if stunAddr := strings.TrimSpace(req.StunServer); stunAddr != "" {
@@ -1203,6 +1333,8 @@ func ProbeRelay(req schema.ProbeRequest) schema.ProbeResult {
 	}
 
 	wg.Wait()
+
+	out.TlsVerified = (out.TCPOK && tcpVerified) || (out.QUICOK && quicVerified)
 
 	if quicWire != "" {
 		out.WireProtocol = quicWire

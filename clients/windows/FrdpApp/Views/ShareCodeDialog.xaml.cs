@@ -2,10 +2,10 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Input;
 using FrdpApp.Models;
+using FrdpApp.Native;
 using FrdpApp.Services;
 using Brush = System.Windows.Media.Brush;
 using Button = System.Windows.Controls.Button;
-using Clipboard = System.Windows.Clipboard;
 using Grid = System.Windows.Controls.Grid;
 
 namespace FrdpApp.Views;
@@ -28,6 +28,10 @@ public partial class ShareCodeDialog : Window
     public ShareCodeDialog(EngineClient engine, HostConnectionInfo? hostToEncode)
     {
         InitializeComponent();
+        double maxWorkHeight = Math.Max(340, SystemParameters.WorkArea.Height - 40);
+        MaxHeight = maxWorkHeight;
+        Height = Math.Min(400, maxWorkHeight);
+
         _engine = engine;
         _hostToEncode = hostToEncode;
         _isEncodeMode = hostToEncode is not null;
@@ -39,7 +43,10 @@ public partial class ShareCodeDialog : Window
             TxtSub.Text = "输入自定义分享口令，将中转服务器信息与本机连接信息打包为单串 AES-256-GCM 密文连接码。";
             TxtPassphraseLabel.Text = "分享口令（用于 AES-256-GCM 加密保护）";
             BtnAction.Content = "生成连接码";
+            BtnAction.IsDefault = true;
+            BtnImport.IsDefault = false;
             TxtCode.IsReadOnly = true;
+            BtnPasteCode.Visibility = Visibility.Collapsed;
             BtnCopy.Visibility = Visibility.Visible;
             BtnCopy.IsEnabled = false;
             BtnClose.Content = "关闭";
@@ -68,7 +75,10 @@ public partial class ShareCodeDialog : Window
 
             ColActionSpacer.Width = new GridLength(0);
             BtnAction.Visibility = Visibility.Collapsed;
+            BtnAction.IsDefault = false;
+            BtnImport.IsDefault = true;
             TxtCode.IsReadOnly = false;
+            BtnPasteCode.Visibility = Visibility.Visible;
             BtnCopy.Visibility = Visibility.Collapsed;
             BtnClose.Content = "取消";
             BtnImport.Visibility = Visibility.Visible;
@@ -86,11 +96,39 @@ public partial class ShareCodeDialog : Window
             {
                 PwdPassphrase.Focus();
             }
+            else if (ClipboardHelper.TryGetText(out string clip) &&
+                     clip.Trim().StartsWith("frdp://v1.", StringComparison.OrdinalIgnoreCase))
+            {
+                TxtCode.Text = clip.Trim();
+                SetStatus("已自动识别剪贴板中的加密连接码，请输入分享口令后回车导入。", "SuccessText");
+                PwdPassphrase.Focus();
+            }
             else
             {
                 TxtCode.Focus();
             }
         };
+    }
+
+    private void OnPasteCodeClick(object sender, RoutedEventArgs e)
+    {
+        if (!ClipboardHelper.TryGetText(out string clip) || string.IsNullOrWhiteSpace(clip))
+        {
+            SetStatus("剪贴板为空或当前被其他程序占用，请手动按 Ctrl+V 粘贴。", "WarningText");
+            TxtCode.Focus();
+            return;
+        }
+        TxtCode.Text = clip.Trim();
+        if (TxtCode.Text.StartsWith("frdp://v1.", StringComparison.OrdinalIgnoreCase))
+        {
+            SetStatus("已从剪贴板粘贴加密连接码，请输入分享口令。", "SuccessText");
+            PwdPassphrase.Focus();
+        }
+        else
+        {
+            SetStatus("已粘贴剪贴板内容（未检测到 frdp://v1. 前缀，请核对内容是否完整）。", "WarningText");
+            TxtCode.Focus();
+        }
     }
 
     private void SetStatus(string text, string brushKey)
@@ -193,12 +231,23 @@ public partial class ShareCodeDialog : Window
                     return;
                 }
                 var decoded = JsonSerializer.Deserialize<ShareDecodeResponse>(res.ResultEvent.Data.Value.GetRawText(), JsonOptions);
-                if (decoded?.Bundle.Host is null)
+                var host = decoded?.Bundle.Host;
+                if (host is null ||
+                    string.IsNullOrWhiteSpace(host.RelayAddr) ||
+                    host.RelayPort < 1 || host.RelayPort > 65535 ||
+                    string.IsNullOrWhiteSpace(host.AuthToken) ||
+                    string.IsNullOrWhiteSpace(host.SecretKey) ||
+                    string.IsNullOrWhiteSpace(host.XtcpProxyName) ||
+                    string.IsNullOrWhiteSpace(host.StcpProxyName))
                 {
-                    SetStatus("解密结果格式无效。", "DangerText");
+                    SetStatus("解密结果缺少必要的中转或代理连接参数。", "DangerText");
                     return;
                 }
-                ImportedHost = decoded.Bundle.Host;
+                if (string.IsNullOrWhiteSpace(host.Id))
+                {
+                    host.Id = Guid.NewGuid().ToString("N")[..10];
+                }
+                ImportedHost = host;
                 DialogResult = true;
                 Close();
             }
@@ -210,6 +259,13 @@ public partial class ShareCodeDialog : Window
                 SetStatus("加解密超时，请重试。", "DangerText");
             }
         }
+        catch (Exception ex)
+        {
+            if (IsLoaded)
+            {
+                SetStatus($"加解密过程异常：{ex.Message}", "DangerText");
+            }
+        }
         finally
         {
             ActiveActionButton.IsEnabled = true;
@@ -219,18 +275,10 @@ public partial class ShareCodeDialog : Window
     private void OnCopyClick(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(TxtCode.Text)) return;
-        for (int attempt = 0; attempt < 3; attempt++)
+        if (ClipboardHelper.TrySetSensitiveText(TxtCode.Text, autoClearSeconds: 45))
         {
-            try
-            {
-                Clipboard.SetText(TxtCode.Text);
-                SetStatus("加密连接码已复制到剪贴板！", "SuccessText");
-                return;
-            }
-            catch
-            {
-                Thread.Sleep(40);
-            }
+            SetStatus("加密连接码已安全复制到剪贴板（不入历史/云同步，45 秒后自动清空）。", "SuccessText");
+            return;
         }
         SetStatus("剪贴板当前被远程桌面或其他程序占用，请全选上方文本框手动按 Ctrl+C 复制。", "WarningText");
     }

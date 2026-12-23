@@ -81,8 +81,50 @@ public sealed class RelayServerInfo
         : $"{Name} ({ServerAddr}:{ServerPort})";
 }
 
-public sealed class HostConnectionInfo
+public sealed class HostConnectionInfo : System.ComponentModel.INotifyPropertyChanged
 {
+    public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+
+    private bool _isSessionActive;
+    private string _activeStatusLabel = string.Empty;
+    private string _activeDotColor = "#047857";
+
+    [JsonIgnore]
+    public bool IsSessionActive
+    {
+        get => _isSessionActive;
+        set
+        {
+            if (_isSessionActive == value) return;
+            _isSessionActive = value;
+            PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(IsSessionActive)));
+        }
+    }
+
+    [JsonIgnore]
+    public string ActiveStatusLabel
+    {
+        get => _activeStatusLabel;
+        set
+        {
+            if (_activeStatusLabel == value) return;
+            _activeStatusLabel = value;
+            PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(ActiveStatusLabel)));
+        }
+    }
+
+    [JsonIgnore]
+    public string ActiveDotColor
+    {
+        get => _activeDotColor;
+        set
+        {
+            if (_activeDotColor == value) return;
+            _activeDotColor = value;
+            PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(ActiveDotColor)));
+        }
+    }
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..10];
 
@@ -737,6 +779,12 @@ public sealed class UpdateInspectResult
     [JsonPropertyName("files")]
     public List<string> Files { get; set; } = [];
 
+    [JsonPropertyName("fileSha256")]
+    public Dictionary<string, string> FileSha256 { get; set; } = [];
+
+    [JsonPropertyName("manifestVerified")]
+    public bool ManifestVerified { get; set; }
+
     [JsonPropertyName("stagedEngineSha256")]
     public string StagedEngineSha256 { get; set; } = string.Empty;
 
@@ -785,6 +833,12 @@ public sealed class SelfUpdatePlan
     [JsonPropertyName("parentPid")]
     public int ParentPid { get; set; }
 
+    [JsonPropertyName("parentStartTimeUnixNano")]
+    public long ParentStartTimeUnixNano { get; set; }
+
+    [JsonPropertyName("parentExePath")]
+    public string ParentExePath { get; set; } = string.Empty;
+
     [JsonPropertyName("relaunchMinimized")]
     public bool RelaunchMinimized { get; set; }
 
@@ -793,6 +847,9 @@ public sealed class SelfUpdatePlan
 
     [JsonPropertyName("expectedEngineSha256")]
     public string ExpectedEngineSha256 { get; set; } = string.Empty;
+
+    [JsonPropertyName("expectedFileSha256")]
+    public Dictionary<string, string> ExpectedFileSha256 { get; set; } = [];
 
     [JsonPropertyName("targetEngineVersion")]
     public string TargetEngineVersion { get; set; } = string.Empty;
@@ -841,4 +898,19 @@ public sealed class SelfUpdateStatus
 
     [JsonPropertyName("acknowledged")]
     public bool Acknowledged { get; set; }
+}
+
+public sealed class HostTelemetryResult
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("telemetryPort")]
+    public int TelemetryPort { get; set; }
+
+    [JsonPropertyName("serviceSynced")]
+    public bool ServiceSynced { get; set; }
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = string.Empty;
 }

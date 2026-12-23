@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	frplog "github.com/fatedier/frp/pkg/util/log"
@@ -12,6 +13,22 @@ import (
 
 	"github.com/frdp/core/internal/schema"
 	"github.com/frdp/core/internal/telemetry"
+)
+
+type frpLogDispatcher struct {
+	active atomic.Pointer[LogHook]
+}
+
+func (d *frpLogDispatcher) Write(p []byte) (int, error) {
+	if h := d.active.Load(); h != nil {
+		return h.Write(p)
+	}
+	return len(p), nil
+}
+
+var (
+	globalLogDispatch     frpLogDispatcher
+	globalLogDispatchOnce sync.Once
 )
 
 const (
@@ -40,7 +57,7 @@ var (
 	reMakeHoleEr    = regexp.MustCompile(`(make hole error|nathole precheck error|nathole prepare error|nathole exchange info error):\s*(.+)$`)
 	reLoginErr      = regexp.MustCompile(`connect to server error:\s*(.+)$`)
 	reControlExit   = regexp.MustCompile(`control message dispatcher exited`)
-	reJoinConn      = regexp.MustCompile(`join connections, localConn\(l\[[^\]]+\] r\[[^\]]+\]\) workConn\(l\[[^\]]+\] r\[([^\]]+)\]\)`)
+	reJoinConn      = regexp.MustCompile(`(?:\[([^\[\]]+)\]\s+)?join connections, localConn\(l\[.+?\] r\[.+?\]\) workConn\(l\[.+?\] r\[(.+?)\]\)`)
 	reBehaviorRole  = regexp.MustCompile(`Role:(\S+)`)
 	reBehaviorMode  = regexp.MustCompile(`Mode:(\d+)`)
 	reBehaviorTTL   = regexp.MustCompile(`TTL:(\d+)`)
@@ -49,39 +66,44 @@ var (
 // LogHook implements io.Writer to intercept FRP v0.72.0 internal logs and emit
 // structured state transitions for the native desktop UI.
 type LogHook struct {
-	mu               sync.Mutex
-	buf              bytes.Buffer
-	emitter          *schema.EventEmitter
-	telemetryRec     *telemetry.Recorder
-	localAddr        string
-	isVisitor        bool
-	protocol         string
-	wireProtocol     string
-	tlsVerified      bool
-	runID            string
-	currentSID       string
-	natType          string
-	natBehavior      string
-	lastHoleMode     string
-	lastHoleRole     string
-	lastHoleStart    time.Time
-	lastConnStart    time.Time
-	activeConnPath   string
-	mode             string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
-	remote           string
-	closed           bool
-	hasUserConn      bool
-	p2pConfirmDelay  time.Duration
-	pendingP2PTimer  *time.Timer
-	pendingP2PSeq    uint64
-	xtcpActiveDelay  time.Duration
-	pendingXtcpTimer *time.Timer
-	pendingXtcpSeq   uint64
+	procMu              sync.RWMutex
+	mu                  sync.Mutex
+	buf                 bytes.Buffer
+	emitter             *schema.EventEmitter
+	telemetryRec        *telemetry.Recorder
+	localAddr           string
+	isVisitor           bool
+	expectedVisitors    int
+	startedVisitors     int
+	protocol            string
+	wireProtocol        string
+	tlsVerified         bool
+	runID               string
+	currentSID          string
+	natType             string
+	natBehavior         string
+	lastHoleMode        string
+	lastHoleRole        string
+	lastHoleStart       time.Time
+	lastConnStart       time.Time
+	activeConnPath      string
+	mode                string // "connecting", "ready", "p2p_xtcp", "relay_stcp"
+	remote              string
+	closed              bool
+	hasUserConn         bool
+	pendingUserXtcpWait bool
+	p2pConfirmDelay     time.Duration
+	pendingP2PTimer     *time.Timer
+	pendingP2PSeq       uint64
+	xtcpActiveDelay     time.Duration
+	pendingXtcpTimer    *time.Timer
+	pendingXtcpSeq      uint64
 
 	onReady              func()
 	readyOnce            sync.Once
 	onP2P                func(remoteAddr string)
 	onJoinConn           func(workRemoteAddr string)
+	onJoinConnWithProxy  func(proxyName, workRemoteAddr string)
 	onStartError         func(errMsg string)
 	onTunnelState        func(online bool, errMsg string)
 	onStunPrepareTimeout func() bool
@@ -176,9 +198,21 @@ func (h *LogHook) SetOnP2P(fn func(remoteAddr string)) {
 	h.mu.Unlock()
 }
 
+func (h *LogHook) SetExpectedVisitors(n int) {
+	h.mu.Lock()
+	h.expectedVisitors = n
+	h.mu.Unlock()
+}
+
 func (h *LogHook) SetOnJoinConn(fn func(workRemoteAddr string)) {
 	h.mu.Lock()
 	h.onJoinConn = fn
+	h.mu.Unlock()
+}
+
+func (h *LogHook) SetOnJoinConnWithProxy(fn func(proxyName, workRemoteAddr string)) {
+	h.mu.Lock()
+	h.onJoinConnWithProxy = fn
 	h.mu.Unlock()
 }
 
@@ -194,13 +228,17 @@ func (h *LogHook) SetOnTunnelState(fn func(online bool, errMsg string)) {
 	h.mu.Unlock()
 }
 
-// Close cancels any pending confirmation timers so stale callbacks never fire after teardown.
+// Close unregisters this hook from FRP's global logger, waits for any in-flight Write/ProcessLine
+// call to finish, and cancels pending confirmation timers so zero events escape after teardown.
 func (h *LogHook) Close() {
+	globalLogDispatch.active.CompareAndSwap(h, nil)
+	h.procMu.Lock()
 	h.mu.Lock()
 	h.closed = true
 	h.cancelPendingP2PLocked()
 	h.cancelPendingXtcpLocked()
 	h.mu.Unlock()
+	h.procMu.Unlock()
 }
 
 func (h *LogHook) cancelPendingP2PLocked() {
@@ -231,18 +269,25 @@ func (h *LogHook) emitState(state, step, localAddr, remoteAddr, natType, proto, 
 	}
 }
 
-// Install redirects FRP's package-global logger into this LogHook at debug level.
+// Install atomically routes FRP's package-global logger into this LogHook at debug level
+// via a process-wide thread-safe dispatcher (zero data race on frplog.Logger across reconnects).
 func (h *LogHook) Install() {
-	writer := goliblog.NewConsoleWriter(goliblog.ConsoleConfig{
-		Colorful: false,
-	}, h)
-	frplog.Logger = frplog.Logger.WithOptions(
-		goliblog.WithOutput(writer),
-		goliblog.WithLevel(goliblog.DebugLevel),
-	)
+	globalLogDispatch.active.Store(h)
+	globalLogDispatchOnce.Do(func() {
+		writer := goliblog.NewConsoleWriter(goliblog.ConsoleConfig{
+			Colorful: false,
+		}, &globalLogDispatch)
+		frplog.Logger = frplog.Logger.WithOptions(
+			goliblog.WithOutput(writer),
+			goliblog.WithLevel(goliblog.DebugLevel),
+		)
+	})
 }
 
 func (h *LogHook) Write(p []byte) (int, error) {
+	h.procMu.RLock()
+	defer h.procMu.RUnlock()
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -296,6 +341,13 @@ func mightMatchAnyState(line string) bool {
 
 // ProcessLine parses a single FRP log line and emits structured state/log events.
 func (h *LogHook) ProcessLine(line string) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+
 	level := detectLevel(line)
 	h.emitLog(level, line)
 
@@ -303,13 +355,22 @@ func (h *LogHook) ProcessLine(line string) {
 		return
 	}
 
-	if m := reJoinConn.FindStringSubmatch(line); len(m) >= 2 {
-		workRemote := strings.TrimSpace(m[1])
+	if m := reJoinConn.FindStringSubmatch(line); len(m) >= 3 {
+		proxyName := strings.TrimSpace(m[1])
+		if strings.Contains(proxyName, ".go:") || strings.Contains(proxyName, "/") {
+			proxyName = ""
+		}
+		workRemote := strings.TrimSpace(m[2])
 		h.mu.Lock()
 		onJoin := h.onJoinConn
+		onJoinProxy := h.onJoinConnWithProxy
 		h.mu.Unlock()
-		if onJoin != nil && workRemote != "" {
-			onJoin(workRemote)
+		if workRemote != "" {
+			if onJoinProxy != nil {
+				onJoinProxy(proxyName, workRemote)
+			} else if onJoin != nil {
+				onJoin(workRemote)
+			}
 		}
 		return
 	}
@@ -320,6 +381,7 @@ func (h *LogHook) ProcessLine(line string) {
 		h.cancelPendingXtcpLocked()
 		h.mode = "connecting"
 		h.remote = ""
+		h.startedVisitors = 0
 		local := h.localAddr
 		nat := h.natType
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
@@ -347,6 +409,7 @@ func (h *LogHook) ProcessLine(line string) {
 		h.cancelPendingXtcpLocked()
 		h.mode = "connecting"
 		h.remote = ""
+		h.startedVisitors = 0
 		local := h.localAddr
 		nat := h.natType
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
@@ -429,12 +492,20 @@ func (h *LogHook) ProcessLine(line string) {
 		h.mu.Lock()
 		h.natType = nat
 		h.natBehavior = behaviorRaw
+		// Start a fresh hole-punching cycle: clear stale sid/mode/role from any prior round.
+		h.currentSID = ""
+		h.lastHoleMode = ""
+		h.lastHoleRole = ""
 		h.lastHoleStart = time.Now()
+		rec := h.telemetryRec
 		mode := h.mode
 		local := h.localAddr
 		remote := h.remote
 		proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 		h.mu.Unlock()
+		if rec != nil {
+			rec.SetSID("")
+		}
 		h.emitState(mode, "nat_prepare", local, remote, nat, proto, wireProto, tlsVer, "本机 NAT 类型探测完成: "+nat)
 		h.recordTelemetry(telemetry.Event{
 			Event: "p2p_attempt",
@@ -490,18 +561,8 @@ func (h *LogHook) ProcessLine(line string) {
 		return
 	}
 
-	if m := reDialQuicErr.FindStringSubmatch(line); len(m) >= 2 {
-		errTxt := strings.TrimSpace(m[1])
-		h.recordTelemetry(telemetry.Event{
-			Event: "p2p_attempt",
-			Level: "warn",
-			Stage: "host_quic",
-			OK:    telemetry.BoolPtr(false),
-			Error: errTxt,
-		})
-		return
-	}
-
+	// Check reInitSessErr BEFORE reDialQuicErr because FRP v0.72.0 emits
+	// "init tunnel session error: dial quic error: <err>" which matches both regexes.
 	if m := reInitSessErr.FindStringSubmatch(line); len(m) >= 2 {
 		errTxt := strings.TrimSpace(m[1])
 		h.mu.Lock()
@@ -534,6 +595,18 @@ func (h *LogHook) ProcessLine(line string) {
 		if wasP2P || hadPending {
 			h.emitState("p2p_lost", "p2p_init_failed", local, "", nat, proto, wireProto, tlsVer, "P2P QUIC 握手未成功，已撤销直连就绪状态并将自动回退加密中转")
 		}
+		return
+	}
+
+	if m := reDialQuicErr.FindStringSubmatch(line); len(m) >= 2 {
+		errTxt := strings.TrimSpace(m[1])
+		h.recordTelemetry(telemetry.Event{
+			Event: "p2p_attempt",
+			Level: "warn",
+			Stage: "host_quic",
+			OK:    telemetry.BoolPtr(false),
+			Error: errTxt,
+		})
 		return
 	}
 
@@ -580,6 +653,7 @@ func (h *LogHook) ProcessLine(line string) {
 		var holeCostMs int64
 		if !h.lastHoleStart.IsZero() {
 			holeCostMs = time.Since(h.lastHoleStart).Milliseconds()
+			h.lastHoleStart = time.Time{}
 		}
 		holeMode := h.lastHoleMode
 		holeRole := h.lastHoleRole
@@ -636,6 +710,14 @@ func (h *LogHook) ProcessLine(line string) {
 			local := h.localAddr
 			proto, wireProto, tlsVer := h.protocol, h.wireProtocol, h.tlsVerified
 			cb := h.onP2P
+			// If a waiting xtcp user connection survived a transient get_tunnel_err and triggered
+			// re-punching, promote it to p2p_active once the new P2P tunnel confirms.
+			promoteWaitingXtcp := h.pendingUserXtcpWait && h.pendingXtcpTimer == nil
+			if promoteWaitingXtcp {
+				h.pendingUserXtcpWait = false
+				h.activeConnPath = "xtcp"
+				h.lastConnStart = time.Now()
+			}
 			h.mu.Unlock()
 			h.recordTelemetry(telemetry.Event{
 				Event:  "p2p_attempt",
@@ -651,6 +733,17 @@ func (h *LogHook) ProcessLine(line string) {
 				},
 			})
 			h.emitState("p2p_xtcp", "p2p_ready", local, remoteAddr, nat, proto, wireProto, tlsVer, "P2P 直连打洞成功 (xtcp): "+remoteAddr)
+			if promoteWaitingXtcp {
+				h.recordTelemetry(telemetry.Event{
+					Event:  "data_path",
+					Path:   "xtcp",
+					Stage:  "p2p_active",
+					Reason: "xtcp_user_conn_repunched",
+					OK:     telemetry.BoolPtr(true),
+					Fields: map[string]any{"remoteAddr": remoteAddr},
+				})
+				h.emitState("p2p_xtcp", "p2p_active", local, remoteAddr, nat, proto, wireProto, tlsVer, "当前远程桌面会话已通过 P2P 直连 (xtcp) 传输: "+remoteAddr)
+			}
 			if cb != nil {
 				cb(remoteAddr)
 			}
@@ -678,6 +771,7 @@ func (h *LogHook) ProcessLine(line string) {
 	if m := reFallback.FindStringSubmatch(line); len(m) >= 2 {
 		h.mu.Lock()
 		h.hasUserConn = true
+		h.pendingUserXtcpWait = false
 		h.cancelPendingP2PLocked()
 		h.cancelPendingXtcpLocked()
 		h.mode = "relay_stcp"
@@ -708,6 +802,7 @@ func (h *LogHook) ProcessLine(line string) {
 	if reStcpConn.MatchString(line) {
 		h.mu.Lock()
 		h.hasUserConn = true
+		h.pendingUserXtcpWait = false
 		h.cancelPendingP2PLocked()
 		h.cancelPendingXtcpLocked()
 		h.mode = "relay_stcp"
@@ -731,6 +826,7 @@ func (h *LogHook) ProcessLine(line string) {
 
 	if reJoinClosed.MatchString(line) {
 		h.mu.Lock()
+		h.pendingUserXtcpWait = false
 		h.cancelPendingXtcpLocked()
 		var durMs int64
 		path := h.activeConnPath
@@ -772,6 +868,7 @@ func (h *LogHook) ProcessLine(line string) {
 			return
 		}
 		h.hasUserConn = true
+		h.pendingUserXtcpWait = true
 		if !h.isVisitor || (h.mode != "p2p_xtcp" && h.pendingP2PTimer == nil) {
 			h.mu.Unlock()
 			return
@@ -788,6 +885,7 @@ func (h *LogHook) ProcessLine(line string) {
 				h.mu.Unlock()
 				return
 			}
+			h.pendingUserXtcpWait = false
 			h.cancelPendingXtcpLocked()
 			h.activeConnPath = "xtcp"
 			h.lastConnStart = time.Now()
@@ -819,6 +917,7 @@ func (h *LogHook) ProcessLine(line string) {
 				return
 			}
 			h.pendingXtcpTimer = nil
+			h.pendingUserXtcpWait = false
 			h.activeConnPath = "xtcp"
 			h.lastConnStart = time.Now()
 			local := h.localAddr
@@ -873,6 +972,17 @@ func (h *LogHook) ProcessLine(line string) {
 
 	if reVisitorRun.MatchString(line) {
 		h.mu.Lock()
+		h.startedVisitors++
+		needed := h.expectedVisitors
+		if needed <= 0 {
+			needed = 1
+		}
+		// In xtcp+stcp mode (needed == 2), wait until both internal stcp (BindPort=-1) and
+		// entry xtcp (listening loopback port) visitors report start success before emitting "ready".
+		if h.startedVisitors < needed {
+			h.mu.Unlock()
+			return
+		}
 		if h.mode == "connecting" {
 			h.mode = "ready"
 		}

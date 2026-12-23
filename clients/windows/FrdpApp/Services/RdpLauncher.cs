@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using FrdpApp.Models;
@@ -43,6 +44,8 @@ public static class RdpLauncher
         bool redirectClipboard = true,
         bool redirectPrinters = true)
     {
+        string cleanEndpoint = ValidateAndNormalizeLoopbackEndpoint(localEndpoint);
+
         string tmpDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FRDP",
@@ -54,13 +57,14 @@ public static class RdpLauncher
         bool isLite = string.Equals(preset, "relay_lite", StringComparison.OrdinalIgnoreCase);
 
         // Extract host IP without port so we can match Windows Credential Manager's TERMSRV/<ip> entry.
-        string hostOnly = ExtractHostPart(localEndpoint);
+        string hostOnly = ExtractHostPart(cleanEndpoint);
         string? savedUser = WindowsCredentialHelper.TryGetSavedRdpUsername(hostOnly)
-            ?? WindowsCredentialHelper.TryGetSavedRdpUsername(localEndpoint);
+            ?? WindowsCredentialHelper.TryGetSavedRdpUsername(cleanEndpoint);
         string? effectiveUser = !string.IsNullOrWhiteSpace(savedUser) ? savedUser : username?.Trim();
+        effectiveUser = SanitizeSingleLineRdpValue(effectiveUser, "RDP 用户名");
 
         var sb = new StringBuilder();
-        sb.AppendLine($"full address:s:{localEndpoint}");
+        sb.AppendLine($"full address:s:{cleanEndpoint}");
         // Allow mstsc to automatically reuse credentials saved in Windows Credential Manager (TERMSRV/<ip>).
         sb.AppendLine("prompt for credentials:i:0");
         sb.AppendLine("promptcredentialonce:i:1");
@@ -160,6 +164,48 @@ public static class RdpLauncher
             }
         }
         catch { }
+    }
+
+    private static string ValidateAndNormalizeLoopbackEndpoint(string localEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(localEndpoint))
+        {
+            throw new ArgumentException("本地回环连接地址不能为空。", nameof(localEndpoint));
+        }
+        string trimmed = localEndpoint.Trim();
+        if (ContainsControlChar(trimmed))
+        {
+            throw new ArgumentException("本地回环连接地址包含非法控制字符。", nameof(localEndpoint));
+        }
+        if (!IPEndPoint.TryParse(trimmed, out IPEndPoint? ep) ||
+            !IPAddress.IsLoopback(ep.Address) ||
+            ep.Port < 1 || ep.Port > 65535)
+        {
+            throw new ArgumentException($"仅允许连接至合法本机回环地址，收到非法端点: {trimmed}", nameof(localEndpoint));
+        }
+        return ep.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+            ? $"[{ep.Address}]:{ep.Port}"
+            : $"{ep.Address}:{ep.Port}";
+    }
+
+    private static string? SanitizeSingleLineRdpValue(string? value, string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        string trimmed = value.Trim();
+        if (ContainsControlChar(trimmed))
+        {
+            throw new ArgumentException($"{fieldName}包含非法换行或控制字符，已阻止写入 .rdp 配置文件。");
+        }
+        return trimmed;
+    }
+
+    private static bool ContainsControlChar(string s)
+    {
+        foreach (char c in s)
+        {
+            if (c < 0x20 || c == 0x7F) return true;
+        }
+        return false;
     }
 
     private static string ExtractHostPart(string endpoint)

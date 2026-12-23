@@ -26,7 +26,7 @@ import (
 	"github.com/frdp/core/internal/winrdp"
 )
 
-const EngineVersion = "2.1.3"
+const EngineVersion = "2.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -344,10 +344,30 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 		}
 	}
 
-	reader := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReaderSize(os.Stdin, 64*1024)
+	const maxWatchLineBytes = 256 * 1024
+	readBoundedLine := func() (string, error) {
+		var lineBuf strings.Builder
+		for {
+			chunk, isPrefix, err := reader.ReadLine()
+			if len(chunk) > 0 {
+				if lineBuf.Len()+len(chunk) > maxWatchLineBytes {
+					// Discard rest of oversized line safely without OOM.
+					for isPrefix && err == nil {
+						_, isPrefix, err = reader.ReadLine()
+					}
+					return "", errors.New("stdin 控制行超过 256 KiB 上限")
+				}
+				lineBuf.Write(chunk)
+			}
+			if !isPrefix || err != nil {
+				return lineBuf.String(), err
+			}
+		}
+	}
 	var req schema.VisitorRequest
 	if watchStdin {
-		line, err := reader.ReadString('\n')
+		line, err := readBoundedLine()
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("读取访客请求失败: %w", err)
 		}
@@ -372,6 +392,7 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 	if telemPort <= 0 {
 		telemPort = req.Host.TelemetryPort
 	}
+	req.TelemetryPort = telemPort
 	telemUpload := req.TelemetryEnabled && telemPort > 0
 	telemRec := telemetry.NewRecorder(telemetry.Config{
 		Role:          "visitor",
@@ -388,7 +409,7 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 		FlushInterval: 60 * time.Second,
 		Secrets:       []string{req.Host.AuthToken, req.Host.SecretKey},
 	})
-	defer telemRec.Close(2500 * time.Millisecond)
+	defer telemRec.Close(2000 * time.Millisecond)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -408,10 +429,14 @@ func cmdVisitor(emitter *schema.EventEmitter) error {
 	if watchStdin {
 		go func() {
 			for {
-				line, err := reader.ReadString('\n')
+				line, err := readBoundedLine()
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event ") {
 					telemRec.RecordRawJSONLine(strings.TrimPrefix(trimmed, "event "))
+					if err != nil {
+						stop()
+						return
+					}
 					continue
 				}
 				if trimmed == "stop" || err != nil {

@@ -10,6 +10,19 @@ public static class DpapiCrypto
 {
     private const uint CryptProtectUiForbidden = 0x01;
     private const uint CryptProtectLocalMachine = 0x04;
+    private static readonly byte[] ZeroChunk = new byte[4096];
+
+    private static void ZeroUnmanaged(IntPtr ptr, int length)
+    {
+        if (ptr == IntPtr.Zero || length <= 0) return;
+        int offset = 0;
+        while (offset < length)
+        {
+            int count = Math.Min(ZeroChunk.Length, length - offset);
+            Marshal.Copy(ZeroChunk, 0, IntPtr.Add(ptr, offset), count);
+            offset += count;
+        }
+    }
 
     public static byte[] Protect(byte[] plaintext, bool localMachine = false)
     {
@@ -17,10 +30,13 @@ public static class DpapiCrypto
 
         var inBlob = new DATA_BLOB();
         var outBlob = new DATA_BLOB();
-        IntPtr inPtr = Marshal.AllocHGlobal(plaintext.Length);
+        IntPtr inPtr = Marshal.AllocHGlobal(Math.Max(1, plaintext.Length));
         try
         {
-            Marshal.Copy(plaintext, 0, inPtr, plaintext.Length);
+            if (plaintext.Length > 0)
+            {
+                Marshal.Copy(plaintext, 0, inPtr, plaintext.Length);
+            }
             inBlob.cbData = (uint)plaintext.Length;
             inBlob.pbData = inPtr;
 
@@ -31,11 +47,15 @@ public static class DpapiCrypto
             }
 
             byte[] result = new byte[outBlob.cbData];
-            Marshal.Copy(outBlob.pbData, result, 0, result.Length);
+            if (result.Length > 0)
+            {
+                Marshal.Copy(outBlob.pbData, result, 0, result.Length);
+            }
             return result;
         }
         finally
         {
+            ZeroUnmanaged(inPtr, plaintext.Length);
             Marshal.FreeHGlobal(inPtr);
             if (outBlob.pbData != IntPtr.Zero)
             {
@@ -50,10 +70,13 @@ public static class DpapiCrypto
 
         var inBlob = new DATA_BLOB();
         var outBlob = new DATA_BLOB();
-        IntPtr inPtr = Marshal.AllocHGlobal(ciphertext.Length);
+        IntPtr inPtr = Marshal.AllocHGlobal(Math.Max(1, ciphertext.Length));
         try
         {
-            Marshal.Copy(ciphertext, 0, inPtr, ciphertext.Length);
+            if (ciphertext.Length > 0)
+            {
+                Marshal.Copy(ciphertext, 0, inPtr, ciphertext.Length);
+            }
             inBlob.cbData = (uint)ciphertext.Length;
             inBlob.pbData = inPtr;
 
@@ -63,7 +86,10 @@ public static class DpapiCrypto
             }
 
             byte[] result = new byte[outBlob.cbData];
-            Marshal.Copy(outBlob.pbData, result, 0, result.Length);
+            if (result.Length > 0)
+            {
+                Marshal.Copy(outBlob.pbData, result, 0, result.Length);
+            }
             return result;
         }
         finally
@@ -71,6 +97,10 @@ public static class DpapiCrypto
             Marshal.FreeHGlobal(inPtr);
             if (outBlob.pbData != IntPtr.Zero)
             {
+                if (outBlob.cbData > 0 && outBlob.cbData <= int.MaxValue)
+                {
+                    ZeroUnmanaged(outBlob.pbData, (int)outBlob.cbData);
+                }
                 LocalFree(outBlob.pbData);
             }
         }

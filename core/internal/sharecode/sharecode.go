@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -21,14 +22,16 @@ import (
 )
 
 const (
-	CodePrefix   = "frdp://v1."
-	wireVersion  = byte(1)
-	saltSize     = 16
-	nonceSize    = 12
-	argonTime    = 3
-	argonMemory  = 64 * 1024 // 64 MiB
-	argonThreads = 4
-	argonKeyLen  = 32 // AES-256
+	CodePrefix          = "frdp://v1."
+	wireVersion         = byte(1)
+	saltSize            = 16
+	nonceSize           = 12
+	argonTime           = 3
+	argonMemory         = 64 * 1024 // 64 MiB
+	argonThreads        = 4
+	argonKeyLen         = 32 // AES-256
+	MaxShareCodeLength  = 32 * 1024
+	MaxPassphraseLength = 1024
 )
 
 var (
@@ -37,15 +40,54 @@ var (
 	ErrDecryptFailed   = errors.New("解密失败：口令错误或连接码已被篡改")
 )
 
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func validateStrictHostSecurity(host *schema.HostConnectionInfo) error {
 	ca := strings.TrimSpace(host.TlsCaCertPem)
 	if ca == "" {
 		return errors.New("缺少中转服务器 TLS CA 证书（FRDP v2.0+ 不兼容旧版无 CA 连接码，请先同步中转 CA 后重新导出）")
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM([]byte(ca)) {
-		return errors.New("中转 TLS CA 证书格式无效（无法解析 PEM）")
+	if len(ca) > 32*1024 {
+		return errors.New("中转 TLS CA 证书内容过大")
 	}
+
+	rest := []byte(ca)
+	now := time.Now().UTC()
+	validCACount := 0
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			if len(bytes.TrimSpace(rest)) > 0 && validCACount == 0 {
+				return errors.New("中转 TLS CA 证书格式无效（无法解析 PEM）")
+			}
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return fmt.Errorf("中转 TLS CA 证书包含非证书 PEM 块 (%s)，禁止混入私钥或其他数据", block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("中转 TLS CA 证书解析失败: %w", err)
+		}
+		if now.After(cert.NotAfter) {
+			return errors.New("中转 TLS CA 证书已过期，请重新部署中转刷新证书后导出")
+		}
+		if cert.BasicConstraintsValid && cert.IsCA {
+			validCACount++
+		}
+	}
+	if validCACount == 0 {
+		return errors.New("中转 TLS CA 证书无效（未包含有效的 CA 根证书块）")
+	}
+
 	host.TlsCaCertPem = ca + "\n"
 	wp := strings.ToLower(strings.TrimSpace(host.WireProtocol))
 	if wp != "" && wp != schema.DefaultWireProtocol {
@@ -55,19 +97,80 @@ func validateStrictHostSecurity(host *schema.HostConnectionInfo) error {
 	return nil
 }
 
+func validateHostConnectionInfo(host *schema.HostConnectionInfo) error {
+	host.ID = strings.TrimSpace(host.ID)
+	host.Name = strings.TrimSpace(host.Name)
+	host.HostName = strings.TrimSpace(host.HostName)
+	host.RelayAddr = strings.TrimSpace(host.RelayAddr)
+	host.AuthToken = strings.TrimSpace(host.AuthToken)
+	host.Protocol = strings.ToLower(strings.TrimSpace(host.Protocol))
+	host.StunServer = strings.TrimSpace(host.StunServer)
+	host.XtcpProxyName = strings.TrimSpace(host.XtcpProxyName)
+	host.StcpProxyName = strings.TrimSpace(host.StcpProxyName)
+	host.SecretKey = strings.TrimSpace(host.SecretKey)
+	host.RdpUsername = strings.TrimSpace(host.RdpUsername)
+	host.PreferredPreset = strings.TrimSpace(host.PreferredPreset)
+	host.StcpLimit = strings.TrimSpace(host.StcpLimit)
+
+	if host.RelayAddr == "" || host.RelayPort < 1 || host.RelayPort > 65535 {
+		return errors.New("中转服务器地址或端口无效（端口须在 1–65535 之间）")
+	}
+	if host.AuthToken == "" || host.SecretKey == "" {
+		return errors.New("缺少必要的认证 Token 或 SecretKey")
+	}
+	if host.XtcpProxyName == "" || host.StcpProxyName == "" {
+		return errors.New("缺少必要的 xtcp / stcp 代理名称")
+	}
+	if host.Protocol != "" && host.Protocol != "quic" && host.Protocol != "tcp" {
+		return fmt.Errorf("不支持的传输协议 %q（仅支持 quic 或 tcp）", host.Protocol)
+	}
+	if host.RdpPort < 0 || host.RdpPort > 65535 {
+		return fmt.Errorf("无效的 RDP 端口: %d", host.RdpPort)
+	}
+	if host.TelemetryPort < 0 || host.TelemetryPort > 65535 {
+		return fmt.Errorf("无效的遥测汇聚端口: %d", host.TelemetryPort)
+	}
+	if host.FallbackTimeoutMs < 0 || host.FallbackTimeoutMs > 60000 {
+		return fmt.Errorf("无效的回退超时配置: %d ms", host.FallbackTimeoutMs)
+	}
+
+	singleLineFields := []struct {
+		label string
+		val   string
+	}{
+		{"ID", host.ID},
+		{"显示名称", host.Name},
+		{"主机名", host.HostName},
+		{"中转地址", host.RelayAddr},
+		{"AuthToken", host.AuthToken},
+		{"协议", host.Protocol},
+		{"STUN 服务器", host.StunServer},
+		{"xtcp 代理名", host.XtcpProxyName},
+		{"stcp 代理名", host.StcpProxyName},
+		{"SecretKey", host.SecretKey},
+		{"RDP 用户名", host.RdpUsername},
+		{"画质预设", host.PreferredPreset},
+		{"中转限速", host.StcpLimit},
+	}
+	for _, f := range singleLineFields {
+		if containsControlChar(f.val) {
+			return fmt.Errorf("连接信息字段「%s」包含非法换行或控制字符", f.label)
+		}
+	}
+
+	return validateStrictHostSecurity(host)
+}
+
 // Encode encrypts a HostConnectionInfo bundle into a compact single-string share code:
 // frdp://v1.<base64url(version || salt(16) || nonce(12) || aes256gcm(zlib(json)))>
 func Encode(host schema.HostConnectionInfo, passphrase string) (string, error) {
 	if len(strings.TrimSpace(passphrase)) == 0 {
 		return "", ErrEmptyPassphrase
 	}
-	if strings.TrimSpace(host.RelayAddr) == "" || host.RelayPort <= 0 {
-		return "", errors.New("中转服务器地址或端口无效")
+	if len(passphrase) > MaxPassphraseLength {
+		return "", fmt.Errorf("加密口令长度超过上限 (%d)", MaxPassphraseLength)
 	}
-	if strings.TrimSpace(host.AuthToken) == "" || strings.TrimSpace(host.SecretKey) == "" {
-		return "", errors.New("缺少必要的认证 Token 或 SecretKey")
-	}
-	if err := validateStrictHostSecurity(&host); err != nil {
+	if err := validateHostConnectionInfo(&host); err != nil {
 		return "", err
 	}
 
@@ -80,6 +183,7 @@ func Encode(host schema.HostConnectionInfo, passphrase string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("序列化连接信息失败: %w", err)
 	}
+	defer clear(rawJSON)
 
 	var compressed bytes.Buffer
 	zw, err := zlib.NewWriterLevel(&compressed, zlib.BestCompression)
@@ -104,6 +208,7 @@ func Encode(host schema.HostConnectionInfo, passphrase string) (string, error) {
 	}
 
 	key := argon2.IDKey([]byte(passphrase), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -136,8 +241,14 @@ func Decode(code string, passphrase string) (schema.ShareBundle, error) {
 	if !strings.HasPrefix(code, CodePrefix) {
 		return out, ErrInvalidFormat
 	}
+	if len(code) > MaxShareCodeLength {
+		return out, fmt.Errorf("连接码长度超过安全上限 (%d 字节)", MaxShareCodeLength)
+	}
 	if len(strings.TrimSpace(passphrase)) == 0 {
 		return out, ErrEmptyPassphrase
+	}
+	if len(passphrase) > MaxPassphraseLength {
+		return out, fmt.Errorf("加密口令长度超过上限 (%d)", MaxPassphraseLength)
 	}
 
 	encoded := strings.TrimPrefix(code, CodePrefix)
@@ -155,6 +266,7 @@ func Decode(code string, passphrase string) (schema.ShareBundle, error) {
 	ciphertext := packet[1+saltSize+nonceSize:]
 
 	key := argon2.IDKey([]byte(passphrase), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return out, err
@@ -169,6 +281,7 @@ func Decode(code string, passphrase string) (schema.ShareBundle, error) {
 	if err != nil {
 		return out, ErrDecryptFailed
 	}
+	defer clear(plainZlib)
 
 	zr, err := zlib.NewReader(bytes.NewReader(plainZlib))
 	if err != nil {
@@ -181,13 +294,19 @@ func Decode(code string, passphrase string) (schema.ShareBundle, error) {
 	if err != nil {
 		return out, fmt.Errorf("读取连接信息失败: %w", err)
 	}
+	defer clear(rawJSON)
+	var extra [1]byte
+	if n, _ := zr.Read(extra[:]); n > 0 {
+		return out, errors.New("连接信息解压后超过 64 KiB 安全上限")
+	}
+
 	if err := json.Unmarshal(rawJSON, &out); err != nil {
 		return out, fmt.Errorf("解析连接信息 JSON 失败: %w", err)
 	}
 	if out.Version != schema.SchemaVersion {
 		return out, fmt.Errorf("不支持的连接码版本: %d", out.Version)
 	}
-	if err := validateStrictHostSecurity(&out.Host); err != nil {
+	if err := validateHostConnectionInfo(&out.Host); err != nil {
 		return out, err
 	}
 	return out, nil

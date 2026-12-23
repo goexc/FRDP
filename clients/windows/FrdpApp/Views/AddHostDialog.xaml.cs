@@ -10,10 +10,15 @@ namespace FrdpApp.Views;
 public partial class AddHostDialog : Window
 {
     public HostConnectionInfo ResultHost { get; private set; }
+    private bool _showAuthToken;
+    private bool _showSecretKey;
 
     public AddHostDialog(HostConnectionInfo? existing = null, string? defaultPreset = null)
     {
         InitializeComponent();
+        double maxWorkHeight = Math.Max(420, SystemParameters.WorkArea.Height - 40);
+        MaxHeight = maxWorkHeight;
+        Height = Math.Min(580, maxWorkHeight);
         ResultHost = existing is not null
             ? new HostConnectionInfo
             {
@@ -35,7 +40,9 @@ public partial class AddHostDialog : Window
                 KeepTunnelOpen = existing.KeepTunnelOpen,
                 FallbackTimeoutMs = existing.FallbackTimeoutMs,
                 PreferredPreset = existing.PreferredPreset,
-                StcpBandwidthLimit = existing.StcpBandwidthLimit
+                StcpBandwidthLimit = existing.StcpBandwidthLimit,
+                TelemetryEnabled = existing.TelemetryEnabled,
+                TelemetryPort = existing.TelemetryPort
             }
             : new HostConnectionInfo
             {
@@ -47,16 +54,61 @@ public partial class AddHostDialog : Window
         TxtName.Text = ResultHost.Name;
         TxtRelayAddr.Text = ResultHost.RelayAddr;
         TxtRelayPort.Text = ResultHost.RelayPort.ToString();
+        PwdAuthToken.Password = ResultHost.AuthToken;
         TxtAuthToken.Text = ResultHost.AuthToken;
         TxtTlsCaPem.Text = ResultHost.TlsCaCertPem;
         TxtXtcpName.Text = ResultHost.XtcpProxyName;
         TxtStcpName.Text = ResultHost.StcpProxyName;
+        PwdSecretKey.Password = ResultHost.SecretKey;
         TxtSecretKey.Text = ResultHost.SecretKey;
         TxtRdpUser.Text = ResultHost.RdpUsername;
         CmbProto.SelectedIndex = string.Equals(ResultHost.Protocol, "tcp", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         TxtStun.Text = string.IsNullOrWhiteSpace(ResultHost.StunServer) ? "stun.miwifi.com:3478" : ResultHost.StunServer;
         TxtFallbackMs.Text = ResultHost.FallbackTimeoutMs.ToString();
         ChkKeepOpen.IsChecked = ResultHost.KeepTunnelOpen;
+    }
+
+    private string CurrentAuthToken => (_showAuthToken ? TxtAuthToken.Text : PwdAuthToken.Password).Trim();
+    private string CurrentSecretKey => (_showSecretKey ? TxtSecretKey.Text : PwdSecretKey.Password).Trim();
+
+    private void OnToggleAuthTokenClick(object sender, RoutedEventArgs e)
+    {
+        if (!_showAuthToken)
+        {
+            TxtAuthToken.Text = PwdAuthToken.Password;
+            PwdAuthToken.Visibility = Visibility.Collapsed;
+            TxtAuthToken.Visibility = Visibility.Visible;
+            BtnToggleAuthToken.Content = "隐藏";
+            _showAuthToken = true;
+        }
+        else
+        {
+            PwdAuthToken.Password = TxtAuthToken.Text;
+            TxtAuthToken.Visibility = Visibility.Collapsed;
+            PwdAuthToken.Visibility = Visibility.Visible;
+            BtnToggleAuthToken.Content = "显示";
+            _showAuthToken = false;
+        }
+    }
+
+    private void OnToggleSecretKeyClick(object sender, RoutedEventArgs e)
+    {
+        if (!_showSecretKey)
+        {
+            TxtSecretKey.Text = PwdSecretKey.Password;
+            PwdSecretKey.Visibility = Visibility.Collapsed;
+            TxtSecretKey.Visibility = Visibility.Visible;
+            BtnToggleSecretKey.Content = "隐藏";
+            _showSecretKey = true;
+        }
+        else
+        {
+            PwdSecretKey.Password = TxtSecretKey.Text;
+            TxtSecretKey.Visibility = Visibility.Collapsed;
+            PwdSecretKey.Visibility = Visibility.Visible;
+            BtnToggleSecretKey.Content = "显示";
+            _showSecretKey = false;
+        }
     }
 
     private void OnBrowseCaCertClick(object sender, RoutedEventArgs e)
@@ -85,21 +137,39 @@ public partial class AddHostDialog : Window
 
     private void OnSave(object sender, RoutedEventArgs e)
     {
+        string authToken = CurrentAuthToken;
+        string secretKey = CurrentSecretKey;
+
         if (string.IsNullOrWhiteSpace(TxtRelayAddr.Text) ||
             !int.TryParse(TxtRelayPort.Text, out int port) || port < 1 || port > 65535 ||
-            string.IsNullOrWhiteSpace(TxtAuthToken.Text) ||
+            string.IsNullOrWhiteSpace(authToken) ||
             string.IsNullOrWhiteSpace(TxtXtcpName.Text) ||
             string.IsNullOrWhiteSpace(TxtStcpName.Text) ||
-            string.IsNullOrWhiteSpace(TxtSecretKey.Text))
+            string.IsNullOrWhiteSpace(secretKey))
         {
             MessageBox.Show(this, "请完整填写中转服务器地址、有效端口 (1-65535)、Token、xtcp/stcp 代理名与 SecretKey。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        string name = string.IsNullOrWhiteSpace(TxtName.Text) ? TxtXtcpName.Text.Trim() : TxtName.Text.Trim();
+        string relayAddr = TxtRelayAddr.Text.Trim();
+        string xtcpName = TxtXtcpName.Text.Trim();
+        string stcpName = TxtStcpName.Text.Trim();
+        string rdpUser = TxtRdpUser.Text.Trim();
+        string stunServer = TxtStun.Text.Trim();
+
+        if (ContainsControlChar(name) || ContainsControlChar(relayAddr) || ContainsControlChar(authToken) ||
+            ContainsControlChar(xtcpName) || ContainsControlChar(stcpName) || ContainsControlChar(secretKey) ||
+            ContainsControlChar(rdpUser) || ContainsControlChar(stunServer))
+        {
+            MessageBox.Show(this, "主机参数（含登录用户名、代理名与密钥）不能包含换行符或不可见控制字符。", "参数无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         string caPem = TxtTlsCaPem.Text.Trim();
         if (!IsValidCaPem(caPem))
         {
-            MessageBox.Show(this, "FRDP v2.0+ 强制校验中转 TLS CA 证书，请粘贴有效的 PEM 证书（含 BEGIN/END CERTIFICATE），或优先使用「导入加密连接码」。", "缺少有效 TLS CA 证书", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "FRDP v2.0+ 强制校验未过期的中转 TLS CA 证书（严禁粘贴私钥块），请粘贴有效的 PEM CA 证书或优先使用「导入加密连接码」。", "缺少有效 TLS CA 证书", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -109,22 +179,22 @@ public partial class AddHostDialog : Window
         }
         fallbackMs = Math.Clamp(fallbackMs, 500, 30000);
 
-        ResultHost.Name = string.IsNullOrWhiteSpace(TxtName.Text) ? TxtXtcpName.Text.Trim() : TxtName.Text.Trim();
+        ResultHost.Name = name;
         if (string.IsNullOrWhiteSpace(ResultHost.HostName))
         {
             ResultHost.HostName = ResultHost.Name;
         }
-        ResultHost.RelayAddr = TxtRelayAddr.Text.Trim();
+        ResultHost.RelayAddr = relayAddr;
         ResultHost.RelayPort = port;
-        ResultHost.AuthToken = TxtAuthToken.Text.Trim();
+        ResultHost.AuthToken = authToken;
         ResultHost.TlsCaCertPem = caPem + "\n";
         ResultHost.WireProtocol = "v2";
-        ResultHost.XtcpProxyName = TxtXtcpName.Text.Trim();
-        ResultHost.StcpProxyName = TxtStcpName.Text.Trim();
-        ResultHost.SecretKey = TxtSecretKey.Text.Trim();
-        ResultHost.RdpUsername = TxtRdpUser.Text.Trim();
+        ResultHost.XtcpProxyName = xtcpName;
+        ResultHost.StcpProxyName = stcpName;
+        ResultHost.SecretKey = secretKey;
+        ResultHost.RdpUsername = rdpUser;
         ResultHost.Protocol = CmbProto.SelectedIndex == 1 ? "tcp" : "quic";
-        ResultHost.StunServer = TxtStun.Text.Trim();
+        ResultHost.StunServer = stunServer;
         ResultHost.FallbackTimeoutMs = fallbackMs;
         ResultHost.KeepTunnelOpen = ChkKeepOpen.IsChecked == true;
 
@@ -132,9 +202,20 @@ public partial class AddHostDialog : Window
         Close();
     }
 
+    private static bool ContainsControlChar(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        foreach (char c in s)
+        {
+            if (c < 0x20 || c == 0x7F) return true;
+        }
+        return false;
+    }
+
     private static bool IsValidCaPem(string pem)
     {
         if (string.IsNullOrWhiteSpace(pem) ||
+            pem.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase) ||
             !pem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal) ||
             !pem.Contains("-----END CERTIFICATE-----", StringComparison.Ordinal))
         {
@@ -143,7 +224,18 @@ public partial class AddHostDialog : Window
         try
         {
             using var cert = X509Certificate2.CreateFromPem(pem);
-            return cert.RawData.Length > 0;
+            if (cert.RawData.Length == 0 || DateTime.UtcNow >= cert.NotAfter.ToUniversalTime())
+            {
+                return false;
+            }
+            foreach (var ext in cert.Extensions)
+            {
+                if (ext is X509BasicConstraintsExtension bc)
+                {
+                    return bc.CertificateAuthority;
+                }
+            }
+            return false;
         }
         catch
         {

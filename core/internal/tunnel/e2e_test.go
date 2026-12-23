@@ -110,24 +110,37 @@ func TestEndToEndXTCPFallbackToSTCPDataPlane(t *testing.T) {
 	}
 
 	hostCtx, hostCancel := context.WithCancel(ctx)
-	defer hostCancel()
 	var hostMu sync.Mutex
 	var hostEvents bytes.Buffer
 	hostEmitter := schema.NewEventEmitter(&syncWriter{mu: &hostMu, buf: &hostEvents}, hostCfg.AuthToken, hostCfg.SecretKey)
+	hostDone := make(chan struct{})
 	go func() {
+		defer close(hostDone)
 		_ = RunHost(hostCtx, hostCfg, hostEmitter)
+	}()
+	defer func() {
+		hostCancel()
+		<-hostDone
 	}()
 
 	// Wait deterministically for host stcp+xtcp proxies to finish registering on frps.
 	regDeadline := time.Now().Add(8 * time.Second)
+	hostRegistered := false
 	for time.Now().Before(regDeadline) {
 		hostMu.Lock()
 		s := hostEvents.String()
 		hostMu.Unlock()
 		if strings.Contains(s, "被控代理已上线: frdp-e2e-stcp") && strings.Contains(s, "被控代理已上线: frdp-e2e-xtcp") {
+			hostRegistered = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !hostRegistered {
+		hostMu.Lock()
+		hDump := hostEvents.String()
+		hostMu.Unlock()
+		t.Fatalf("host proxies did not register in time; host events:\n%s", hDump)
 	}
 
 	// 4. Start embedded visitor (xtcp with fallbackTo stcp + 700ms timeout).
@@ -157,31 +170,46 @@ func TestEndToEndXTCPFallbackToSTCPDataPlane(t *testing.T) {
 	}
 
 	visCtx, visCancel := context.WithCancel(ctx)
-	defer visCancel()
 	var visMu sync.Mutex
 	var visEvents bytes.Buffer
 	visEmitter := schema.NewEventEmitter(&syncWriter{mu: &visMu, buf: &visEvents}, hostCfg.AuthToken, hostCfg.SecretKey)
+	visDone := make(chan struct{})
 	go func() {
+		defer close(visDone)
 		_ = RunVisitor(visCtx, visReq, visEmitter)
 	}()
+	defer func() {
+		visCancel()
+		<-visDone
+	}()
 
-	// Wait for visitor loopback listener to come up.
+	// Wait for visitor "ready" event first so we never connect to ResolveLoopbackBindPort's transient probe socket.
 	localAddr := net.JoinHostPort("127.0.0.1", itoa(visPort))
-	var conn net.Conn
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		c, derr := net.DialTimeout("tcp", localAddr, 500*time.Millisecond)
-		if derr == nil {
-			conn = c
+	readyDeadline := time.Now().Add(6 * time.Second)
+	visReady := false
+	for time.Now().Before(readyDeadline) {
+		visMu.Lock()
+		vs := visEvents.String()
+		visMu.Unlock()
+		if strings.Contains(vs, `"state":"ready"`) {
+			visReady = true
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	if conn == nil {
+	if !visReady {
 		visMu.Lock()
 		evDump := visEvents.String()
 		visMu.Unlock()
-		t.Fatalf("visitor did not listen on %s; events:\n%s", localAddr, evDump)
+		t.Fatalf("visitor did not become ready on %s; events:\n%s", localAddr, evDump)
+	}
+
+	conn, err := net.DialTimeout("tcp", localAddr, 2*time.Second)
+	if err != nil {
+		visMu.Lock()
+		evDump := visEvents.String()
+		visMu.Unlock()
+		t.Fatalf("visitor dial failed on %s: %v; events:\n%s", localAddr, err, evDump)
 	}
 	defer conn.Close()
 
@@ -343,8 +371,8 @@ func TestEndToEndPlanAQuicFallbackToTCPAndTLSPinning(t *testing.T) {
 
 	// 3. Verify wrong pinned CA is strictly rejected by ProbeFRPHandshake (MITM protection!).
 	okWrong, _, _, verifiedWrong, errWrong := ProbeFRPHandshake(ctx, "127.0.0.1", frpsPort, token, "tcp", "v2", wrongCAPEM, 3*time.Second)
-	if okWrong || !verifiedWrong || !strings.Contains(strings.ToLower(errWrong), "x509") && !strings.Contains(strings.ToLower(errWrong), "certificate") {
-		t.Fatalf("expected wrong pinned CA to be rejected with TLS cert error, got ok=%v verified=%v err=%q", okWrong, verifiedWrong, errWrong)
+	if okWrong || verifiedWrong || (!strings.Contains(strings.ToLower(errWrong), "x509") && !strings.Contains(strings.ToLower(errWrong), "certificate")) {
+		t.Fatalf("expected wrong pinned CA to be rejected with TLS cert error (verified=false), got ok=%v verified=%v err=%q", okWrong, verifiedWrong, errWrong)
 	}
 
 	// Verify correct pinned CA succeeds over TCP + Wire v2 while QUIC fails cleanly.
@@ -382,8 +410,9 @@ func TestEndToEndPlanAQuicFallbackToTCPAndTLSPinning(t *testing.T) {
 	)
 	hostEmitter := schema.NewEventEmitter(&syncWriter{mu: &hostMu, buf: &hostBuf}, token, hostCfg.SecretKey)
 	hostCtx, hostCancel := context.WithCancel(ctx)
-	defer hostCancel()
+	hostDone := make(chan struct{})
 	go func() {
+		defer close(hostDone)
 		_ = RunHostWithHooks(hostCtx, hostCfg, hostEmitter, HostRuntimeHooks{
 			OnTunnelState: func(online bool, _, proto, wp string, tlsVerif bool, _ string) {
 				hostMu.Lock()
@@ -401,6 +430,10 @@ func TestEndToEndPlanAQuicFallbackToTCPAndTLSPinning(t *testing.T) {
 			},
 		})
 	}()
+	defer func() {
+		hostCancel()
+		<-hostDone
+	}()
 
 	select {
 	case <-hostOnlineSig:
@@ -416,14 +449,22 @@ func TestEndToEndPlanAQuicFallbackToTCPAndTLSPinning(t *testing.T) {
 
 	// Wait deterministically for both xtcp and stcp proxies to finish registering on frps before starting visitor.
 	regDeadline := time.Now().Add(8 * time.Second)
+	hostRegistered := false
 	for time.Now().Before(regDeadline) {
 		hostMu.Lock()
 		hs := hostBuf.String()
 		hostMu.Unlock()
 		if strings.Contains(hs, "被控代理已上线: frdp-plana-stcp") && strings.Contains(hs, "被控代理已上线: frdp-plana-xtcp") {
+			hostRegistered = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !hostRegistered {
+		hostMu.Lock()
+		hDump := hostBuf.String()
+		hostMu.Unlock()
+		t.Fatalf("host Plan A proxies did not register in time; host events:\n%s", hDump)
 	}
 
 	// 5. Start Visitor configured with Protocol="quic" + TlsCaCertPem -> must also auto-fallback to TCP + Wire v2!
@@ -456,27 +497,43 @@ func TestEndToEndPlanAQuicFallbackToTCPAndTLSPinning(t *testing.T) {
 	var visBuf bytes.Buffer
 	visEmitter := schema.NewEventEmitter(&syncWriter{mu: &visMu, buf: &visBuf}, token, hostCfg.SecretKey)
 	visCtx, visCancel := context.WithCancel(ctx)
-	defer visCancel()
+	visDone := make(chan struct{})
 	go func() {
+		defer close(visDone)
 		_ = RunVisitor(visCtx, visReq, visEmitter)
 	}()
+	defer func() {
+		visCancel()
+		<-visDone
+	}()
 
+	// Wait for visitor "ready" event first so we never connect to ResolveLoopbackBindPort's transient probe socket.
 	localAddr := net.JoinHostPort("127.0.0.1", itoa(visPort))
-	var conn net.Conn
-	deadline := time.Now().Add(14 * time.Second)
-	for time.Now().Before(deadline) {
-		c, derr := net.DialTimeout("tcp", localAddr, 500*time.Millisecond)
-		if derr == nil {
-			conn = c
+	readyDeadline := time.Now().Add(14 * time.Second)
+	visReady := false
+	for time.Now().Before(readyDeadline) {
+		visMu.Lock()
+		vs := visBuf.String()
+		visMu.Unlock()
+		if strings.Contains(vs, `"state":"ready"`) {
+			visReady = true
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	if conn == nil {
+	if !visReady {
 		visMu.Lock()
 		evDump := visBuf.String()
 		visMu.Unlock()
-		t.Fatalf("visitor did not auto-fallback to TCP and listen on %s; events:\n%s", localAddr, evDump)
+		t.Fatalf("visitor did not auto-fallback to TCP and become ready on %s; events:\n%s", localAddr, evDump)
+	}
+
+	conn, err := net.DialTimeout("tcp", localAddr, 2*time.Second)
+	if err != nil {
+		visMu.Lock()
+		evDump := visBuf.String()
+		visMu.Unlock()
+		t.Fatalf("visitor dial failed on %s: %v; events:\n%s", localAddr, err, evDump)
 	}
 	defer conn.Close()
 

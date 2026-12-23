@@ -257,4 +257,75 @@ func TestRemoteActivityRelayNotOverwrittenByP2PAndTunnelTelemetry(t *testing.T) 
 	if snap.TunnelOnline || snap.TunnelState != "stopped" {
 		t.Fatalf("expected stopped tunnel telemetry after OnServiceStop, got online=%v state=%q", snap.TunnelOnline, snap.TunnelState)
 	}
+
+	// 5. Late callbacks AFTER OnServiceStop MUST be ignored (no resurrection to ServiceRunning=true).
+	tracker.UpdateTunnelStatus(true, "online", "quic", "v2", true, "")
+	tracker.Reconcile(wtsEventRemoteConnect, true)
+	raw, _ = os.ReadFile(statusPath)
+	snap = schema.RemoteActivitySnapshot{}
+	_ = json.Unmarshal(raw, &snap)
+	if snap.ServiceRunning || snap.TunnelOnline || snap.TunnelState != "stopped" {
+		t.Fatalf("late callbacks after OnServiceStop resurrected running state: %+v", snap)
+	}
+}
+
+func TestRemoteActivityDelayedClientNameUpdatesInPlaceWithoutGhostDisconnect(t *testing.T) {
+	tmpDir := t.TempDir()
+	statusPath := filepath.Join(tmpDir, "public", "remote-activity.json")
+	backupPath := filepath.Join(tmpDir, "legal-notice-backup.json")
+
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	observed := []observedRdpSession{
+		{SessionID: 5, ClientName: "", UserName: "Admin", ClientAddr: "127.0.0.1"},
+	}
+	store := &memLegalNoticeStore{caption: "", capExists: true, text: "", textExists: true}
+	tracker := &remoteActivityTracker{
+		statusPath:    statusPath,
+		querySessions: func() []observedRdpSession { return observed },
+		nowFn:         func() time.Time { return now },
+		guard:         &LegalNoticeGuard{store: store, backupPath: backupPath},
+		active:        map[uint32]*trackedSession{},
+	}
+
+	tracker.RecordInboundTunnel("frdp_p2p", "203.0.113.50:55000")
+	tracker.Reconcile(wtsEventRemoteConnect, true)
+
+	// 1.2s later WTS populates the real ClientName -> must update IN PLACE, NOT create a 1s ghost disconnect!
+	now = now.Add(1200 * time.Millisecond)
+	observed[0].ClientName = "LAPTOP-REAL"
+	tracker.Reconcile(wtsEventRemoteConnect, true)
+
+	raw, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	var snap schema.RemoteActivitySnapshot
+	_ = json.Unmarshal(raw, &snap)
+	if len(snap.RecentSessions) != 1 {
+		t.Fatalf("expected exactly 1 recent session (no 1s ghost disconnect!), got %d: %+v", len(snap.RecentSessions), snap.RecentSessions)
+	}
+	if snap.RecentSessions[0].ClientName != "LAPTOP-REAL" || snap.RecentSessions[0].DisconnectedAt != "" {
+		t.Fatalf("expected in-place ClientName update while still open, got: %+v", snap.RecentSessions[0])
+	}
+}
+
+func TestLegalNoticeGuardRefusesToWipePolicyOnCorruptBackup(t *testing.T) {
+	backupPath := filepath.Join(t.TempDir(), "corrupt-backup.json")
+	if err := os.WriteFile(backupPath, []byte("{corrupt json"), 0o600); err != nil {
+		t.Fatalf("write corrupt backup: %v", err)
+	}
+	store := &memLegalNoticeStore{
+		caption:    frdpLegalNoticeCaption,
+		capExists:  true,
+		text:       "existing enterprise text",
+		textExists: true,
+	}
+	guard := &LegalNoticeGuard{store: store, backupPath: backupPath}
+
+	if err := guard.Restore(); err == nil {
+		t.Fatalf("expected Restore() to fail on corrupt backup instead of wiping policy")
+	}
+	if store.writes != 0 {
+		t.Fatalf("expected zero registry writes on corrupt backup, got %d", store.writes)
+	}
 }

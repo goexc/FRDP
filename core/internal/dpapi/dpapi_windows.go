@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,6 +47,18 @@ func (b *dataBlob) toBytes() []byte {
 	return out
 }
 
+func (b *dataBlob) zeroAndFree() {
+	if b.pbData == nil {
+		return
+	}
+	if b.cbData > 0 {
+		clear(unsafe.Slice(b.pbData, b.cbData))
+	}
+	_, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(b.pbData)))
+	b.pbData = nil
+	b.cbData = 0
+}
+
 // Protect encrypts plaintext using Windows DPAPI.
 // When localMachine is true, any process on the same machine with file read access
 // (such as NT AUTHORITY\SYSTEM Windows Service) can decrypt it.
@@ -65,10 +78,12 @@ func Protect(plaintext []byte, localMachine bool) ([]byte, error) {
 		uintptr(flags),
 		uintptr(unsafe.Pointer(&outBlob)),
 	)
+	runtime.KeepAlive(inBlob)
+	runtime.KeepAlive(plaintext)
 	if r == 0 {
 		return nil, fmt.Errorf("CryptProtectData failed: %w", err)
 	}
-	defer windows.LocalFree(windows.Handle(unsafe.Pointer(outBlob.pbData)))
+	defer outBlob.zeroAndFree()
 	return outBlob.toBytes(), nil
 }
 
@@ -88,10 +103,12 @@ func Unprotect(ciphertext []byte) ([]byte, error) {
 		uintptr(cryptProtectUIForbidden),
 		uintptr(unsafe.Pointer(&outBlob)),
 	)
+	runtime.KeepAlive(inBlob)
+	runtime.KeepAlive(ciphertext)
 	if r == 0 {
 		return nil, fmt.Errorf("CryptUnprotectData failed: %w", err)
 	}
-	defer windows.LocalFree(windows.Handle(unsafe.Pointer(outBlob.pbData)))
+	defer outBlob.zeroAndFree()
 	return outBlob.toBytes(), nil
 }
 

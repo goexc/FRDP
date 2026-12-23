@@ -2,8 +2,16 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -185,9 +193,10 @@ func TestLogHookP2PConfirmDelayInitSessionErrorAndKeepAliveLoss(t *testing.T) {
 	hook.SetP2PConfirmDelay(60 * time.Millisecond)
 	defer hook.Close()
 
-	// 1. P2P hole punched, then init tunnel session immediately fails -> pending timer MUST be canceled (no false p2p_xtcp).
+	// 1. P2P hole punched, then init tunnel session immediately fails with FRP v0.72.0's real log line
+	// ("init tunnel session error: dial quic error: ...") -> pending timer MUST be canceled (no false p2p_xtcp).
 	hook.ProcessLine("2026-12-22 08:01:00.000 [I] [visitor/xtcp.go:312] establishing nat hole connection successful, sid [s1], remoteAddr [5.6.7.8:43210]")
-	hook.ProcessLine("2026-12-22 08:01:00.010 [W] [visitor/xtcp.go:316] init tunnel session error: timeout: no recent network activity")
+	hook.ProcessLine("2026-12-22 08:01:00.010 [W] [visitor/xtcp.go:316] init tunnel session error: dial quic error: timeout: no recent network activity")
 	time.Sleep(110 * time.Millisecond)
 
 	mu.Lock()
@@ -497,5 +506,127 @@ func TestLogHookEmitsStructuredTelemetryWithRunIDAndSID(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("expected %s in telemetry jsonl:\n%s", want, text)
 		}
+	}
+}
+
+func TestLogHookEntryVisitorGatingCloseSafetyIPv6AndRepunch(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		out bytes.Buffer
+	)
+	emitter := schema.NewEventEmitter(&syncWriter{mu: &mu, buf: &out})
+	hook := NewLogHook(emitter, "127.27.1.5:23455")
+	hook.SetVisitorMode(true)
+	hook.SetExpectedVisitors(2)
+	hook.SetP2PConfirmDelay(35 * time.Millisecond)
+	hook.SetXtcpActiveDelay(35 * time.Millisecond)
+
+	// 1. First visitor start (internal stcp BindPort=-1) MUST NOT emit "ready" prematurely.
+	hook.ProcessLine("2026-12-23 10:00:00.100 [I] [visitor/visitor_manager.go:135] [run1] start visitor success")
+	mu.Lock()
+	if strings.Contains(out.String(), `"state":"ready"`) {
+		mu.Unlock()
+		t.Fatalf("first visitor start (internal stcp BindPort=-1) must not emit ready prematurely:\n%s", out.String())
+	}
+	mu.Unlock()
+
+	// 2. Second visitor start (listening entry xtcp visitor) MUST emit "ready".
+	hook.ProcessLine("2026-12-23 10:00:00.200 [I] [visitor/visitor_manager.go:135] [run1] start visitor success")
+	mu.Lock()
+	if !strings.Contains(out.String(), `"state":"ready"`) {
+		mu.Unlock()
+		t.Fatalf("expected ready after entry xtcp visitor started:\n%s", out.String())
+	}
+	mu.Unlock()
+
+	// 3. IPv6 + proxy-name extraction in reJoinConn.
+	var gotProxy, gotRemote string
+	hook.SetOnJoinConnWithProxy(func(proxyName, workRemoteAddr string) {
+		gotProxy = proxyName
+		gotRemote = workRemoteAddr
+	})
+	hook.ProcessLine("2026-12-23 10:00:01.000 [D] [proxy/proxy.go:239] [run1] [frdp-host-xtcp] join connections, localConn(l[127.0.0.1:5000] r[127.0.0.1:3389]) workConn(l[[::1]:40000] r[[2001:db8::1]:51234])")
+	if gotProxy != "frdp-host-xtcp" || gotRemote != "[2001:db8::1]:51234" {
+		t.Fatalf("expected IPv6 proxy/remote extraction, got proxy=%q remote=%q", gotProxy, gotRemote)
+	}
+
+	// 4. Waiting xtcp user connection survives transient get_tunnel_err -> re-punch -> promotes to p2p_active!
+	hook.ProcessLine("2026-12-23 10:00:02.000 [I] [visitor/xtcp.go:312] establishing nat hole connection successful, sid [s1], remoteAddr [5.6.7.8:40000]")
+	time.Sleep(60 * time.Millisecond)
+	hook.ProcessLine("2026-12-23 10:00:02.100 [D] [visitor/xtcp.go:156] get a new xtcp user connection")
+	hook.ProcessLine("2026-12-23 10:00:02.110 [W] [visitor/xtcp.go:223] get tunnel connection error: Application error 0x0 (remote)")
+	hook.ProcessLine("2026-12-23 10:00:02.200 [I] [visitor/xtcp.go:275] nathole prepare success, nat type: EasyNAT, behavior: BehaviorNoChange")
+	hook.ProcessLine("2026-12-23 10:00:02.300 [I] [visitor/xtcp.go:312] establishing nat hole connection successful, sid [s2], remoteAddr [5.6.7.8:40001]")
+	time.Sleep(80 * time.Millisecond)
+
+	mu.Lock()
+	afterRepunch := out.String()
+	mu.Unlock()
+	if !strings.Contains(afterRepunch, `"step":"p2p_active"`) || !strings.Contains(afterRepunch, `"remoteAddr":"5.6.7.8:40001"`) {
+		t.Fatalf("expected waiting xtcp user conn to promote to p2p_active after repunch, got:\n%s", afterRepunch)
+	}
+
+	// 5. After Close(), graceful teardown logs MUST NOT emit false control_disconnected events.
+	hook.Close()
+	mu.Lock()
+	lenBefore := out.Len()
+	mu.Unlock()
+	_, _ = hook.Write([]byte("2026-12-23 10:00:05.000 [D] [client/control.go:286] control message dispatcher exited\n"))
+	hook.ProcessLine("2026-12-23 10:00:05.001 [D] [client/control.go:286] control message dispatcher exited")
+	mu.Lock()
+	lenAfter := out.Len()
+	mu.Unlock()
+	if lenAfter != lenBefore {
+		t.Fatalf("expected zero output emitted after hook.Close(), grew by %d bytes", lenAfter-lenBefore)
+	}
+}
+
+func TestCheckStunDetailedContextCancellationAndProxyClear(t *testing.T) {
+	// 1. Canceled context aborts STUN probe immediately without waiting for timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	det := CheckStunDetailedContext(ctx, "203.0.113.1:3478", 3*time.Second)
+	if det.Reachable || time.Since(start) > 300*time.Millisecond {
+		t.Fatalf("expected immediate cancel abort, got reachable=%v elapsed=%v err=%q", det.Reachable, time.Since(start), det.Error)
+	}
+
+	// 2. BuildHostFRPConfigs & BuildVisitorFRPConfigs MUST clear ambient HTTP_PROXY env var.
+	t.Setenv("http_proxy", "http://127.0.0.1:7890")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Proxy Test CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+
+	hCommon, _, err := BuildHostFRPConfigs(schema.LocalHostServiceConfig{
+		RelayAddr: "203.0.113.10", RelayPort: 7100, AuthToken: "tok12345678",
+		SecretKey: "sec12345678", XtcpProxyName: "p-xtcp", StcpProxyName: "p-stcp",
+		TlsCaCertPem: caPEM, Protocol: "tcp",
+	})
+	if err != nil {
+		t.Fatalf("BuildHostFRPConfigs failed: %v", err)
+	}
+	if hCommon.Transport.ProxyURL != "" {
+		t.Fatalf("expected host ProxyURL cleared despite HTTP_PROXY env, got %q", hCommon.Transport.ProxyURL)
+	}
+
+	vCommon, _, err := BuildVisitorFRPConfigs(schema.VisitorRequest{
+		Host: schema.HostConnectionInfo{
+			RelayAddr: "203.0.113.10", RelayPort: 7100, AuthToken: "tok12345678",
+			SecretKey: "sec12345678", XtcpProxyName: "p-xtcp", StcpProxyName: "p-stcp",
+			TlsCaCertPem: caPEM, Protocol: "tcp",
+		},
+	}, "127.0.0.1", 23456)
+	if err != nil {
+		t.Fatalf("BuildVisitorFRPConfigs failed: %v", err)
+	}
+	if vCommon.Transport.ProxyURL != "" {
+		t.Fatalf("expected visitor ProxyURL cleared despite HTTP_PROXY env, got %q", vCommon.Transport.ProxyURL)
 	}
 }

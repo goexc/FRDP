@@ -53,9 +53,9 @@
                        Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" TextWrapping="Wrap"/>
             <StackPanel Grid.Column="2" Orientation="Horizontal">
                 <Button x:Name="BtnDisable" Content="暂不开启（仅本地记录）" Style="{StaticResource SecondaryButton}"
-                        MinWidth="136" Margin="0,0,10,0" Click="OnDisableClick"/>
+                        MinWidth="136" Margin="0,0,10,0" IsCancel="True" Click="OnDisableClick"/>
                 <Button x:Name="BtnEnable" Content="开启排障模式" Style="{StaticResource PrimaryButton}"
-                        MinWidth="126" Click="OnEnableClick"/>
+                        MinWidth="126" IsDefault="True" Click="OnEnableClick"/>
             </StackPanel>
         </Grid>
     </Grid>

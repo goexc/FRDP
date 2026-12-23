@@ -116,6 +116,8 @@ func buildHostFRPConfigsWithTransport(
 	if err := common.Complete(); err != nil {
 		return nil, nil, fmt.Errorf("初始化公共配置失败: %w", err)
 	}
+	// Never inherit ambient HTTP_PROXY/HTTPS_PROXY into TCP+TLS fallback control links.
+	common.Transport.ProxyURL = ""
 
 	xtcp := &v1.XTCPProxyConfig{
 		ProxyBaseConfig: v1.ProxyBaseConfig{
@@ -175,7 +177,7 @@ func RunHost(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *sc
 // RunHostWithHooks runs the embedded FRP host client with Plan A runtime QUIC -> TCP fallback,
 // strict in-memory TLS CA verification, mandatory WireProtocol v2, and real online/inbound telemetry.
 func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, emitter *schema.EventEmitter, hooks HostRuntimeHooks) error {
-	debug.SetMemoryLimit(64 * 1024 * 1024)
+	debug.SetMemoryLimit(128 * 1024 * 1024)
 
 	if emitter != nil {
 		emitter.AddSecret(cfg.AuthToken)
@@ -253,6 +255,12 @@ func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, em
 
 	proto := preferredProto
 	backoff := 3 * time.Second
+	var (
+		cachedStunEffective string
+		cachedStunFellBack  bool
+		cachedStunAt        time.Time
+	)
+	const hostStunCacheTTL = 5 * time.Minute
 	if hooks.Telemetry != nil {
 		hooks.Telemetry.Record(telemetry.Event{
 			Event: "env_context",
@@ -277,45 +285,64 @@ func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, em
 		if effectiveStun == "" {
 			effectiveStun = schema.DefaultStunServer
 		}
-		resolvedStun, stunFellBack, primaryDetail, fallbackDetail := ResolveEffectiveStunServerDetailed(effectiveStun, schema.DefaultStunServer)
-		if hooks.Telemetry != nil {
-			stunOK := primaryDetail.Reachable
-			if stunFellBack && fallbackDetail != nil {
-				stunOK = fallbackDetail.Reachable
+		var (
+			resolvedStun string
+			stunFellBack bool
+		)
+		if cachedStunEffective != "" && time.Since(cachedStunAt) < hostStunCacheTTL {
+			resolvedStun = cachedStunEffective
+			stunFellBack = cachedStunFellBack
+		} else {
+			var (
+				primaryDetail  StunProbeDetail
+				fallbackDetail *StunProbeDetail
+			)
+			resolvedStun, stunFellBack, primaryDetail, fallbackDetail = ResolveEffectiveStunServerDetailedContext(ctx, effectiveStun, schema.DefaultStunServer)
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			fields := map[string]any{
-				"configured": effectiveStun,
-				"effective":  resolvedStun,
-				"fellBack":   stunFellBack,
-				"step1Ok":    primaryDetail.Step1OK,
-				"step1Ms":    primaryDetail.Step1Ms,
-				"step2Ok":    primaryDetail.Step2OK,
-				"step2Ms":    primaryDetail.Step2Ms,
-			}
-			if fallbackDetail != nil {
-				fields["fallbackStep1Ok"] = fallbackDetail.Step1OK
-				fields["fallbackStep2Ok"] = fallbackDetail.Step2OK
-				fields["fallbackTotalMs"] = fallbackDetail.TotalMs
-				if fallbackDetail.Error != "" {
-					fields["fallbackError"] = fallbackDetail.Error
+			cachedStunEffective = resolvedStun
+			cachedStunFellBack = stunFellBack
+			cachedStunAt = time.Now()
+			if hooks.Telemetry != nil {
+				stunOK := primaryDetail.Reachable
+				if stunFellBack && fallbackDetail != nil {
+					stunOK = fallbackDetail.Reachable
 				}
+				fields := map[string]any{
+					"configured": effectiveStun,
+					"effective":  resolvedStun,
+					"fellBack":   stunFellBack,
+					"step1Ok":    primaryDetail.Step1OK,
+					"step1Ms":    primaryDetail.Step1Ms,
+					"step2Ok":    primaryDetail.Step2OK,
+					"step2Ms":    primaryDetail.Step2Ms,
+				}
+				if fallbackDetail != nil {
+					fields["fallbackStep1Ok"] = fallbackDetail.Step1OK
+					fields["fallbackStep2Ok"] = fallbackDetail.Step2OK
+					fields["fallbackTotalMs"] = fallbackDetail.TotalMs
+					if fallbackDetail.Error != "" {
+						fields["fallbackError"] = fallbackDetail.Error
+					}
+				}
+				lvl := "info"
+				if stunFellBack || !stunOK {
+					lvl = "warn"
+				}
+				hooks.Telemetry.Record(telemetry.Event{
+					Event:  "stun_probe",
+					Level:  lvl,
+					Proto:  proto,
+					OK:     telemetry.BoolPtr(stunOK),
+					CostMs: primaryDetail.TotalMs,
+					Error:  primaryDetail.Error,
+					Fields: fields,
+				})
 			}
-			lvl := "info"
-			if stunFellBack || !stunOK {
-				lvl = "warn"
+			if stunFellBack && emitter != nil {
+				emitter.Log("warn", fmt.Sprintf("被控端检测到自建 STUN (%s) 不可达，当前会话自动回退公共 STUN (%s)。", effectiveStun, resolvedStun))
 			}
-			hooks.Telemetry.Record(telemetry.Event{
-				Event:  "stun_probe",
-				Level:  lvl,
-				Proto:  proto,
-				OK:     telemetry.BoolPtr(stunOK),
-				CostMs: primaryDetail.TotalMs,
-				Error:  primaryDetail.Error,
-				Fields: fields,
-			})
-		}
-		if stunFellBack && emitter != nil {
-			emitter.Log("warn", fmt.Sprintf("被控端检测到自建 STUN (%s) 不可达，当前会话自动回退公共 STUN (%s)。", effectiveStun, resolvedStun))
 		}
 		effectiveStun = resolvedStun
 
@@ -364,18 +391,30 @@ func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, em
 					lastP2PTelemetryAt  time.Time
 					suppressedP2PCount  int
 				)
-				hook.SetOnJoinConn(func(workRemoteAddr string) {
+				hook.SetOnJoinConnWithProxy(func(proxyName, workRemoteAddr string) {
 					addr := strings.TrimSpace(workRemoteAddr)
-					if addr == "" || isKnownRelayRemote(addr) {
+					if addr == "" {
+						return
+					}
+					// Prefer explicit FRP proxy-name attribution over relay-IP heuristics so
+					// DDNS rotation or relay IP churn never mislabels STCP traffic as P2P.
+					if proxyName != "" {
+						if proxyName != cfg.XtcpProxyName {
+							return
+						}
+					} else if isKnownRelayRemote(addr) {
 						return
 					}
 					if hooks.Telemetry != nil {
 						now := time.Now()
 						inboundMu.Lock()
-						shouldRecord := addr != lastP2PPeer || now.Sub(lastP2PTelemetryAt) >= 5*time.Minute
+						samePeer := addr == lastP2PPeer
+						shouldRecord := !samePeer || now.Sub(lastP2PTelemetryAt) >= 5*time.Minute
 						suppressed := 0
 						if shouldRecord {
-							suppressed = suppressedP2PCount
+							if samePeer {
+								suppressed = suppressedP2PCount
+							}
 							lastP2PPeer = addr
 							lastP2PTelemetryAt = now
 							suppressedP2PCount = 0
@@ -541,6 +580,11 @@ func RunHostWithHooks(ctx context.Context, cfg schema.LocalHostServiceConfig, em
 		go func() {
 			defer close(closeDone)
 			<-attemptCtx.Done()
+			// On graceful parent shutdown, detach LogHook BEFORE closing FRP service so expected
+			// teardown logs ("control message dispatcher exited") never emit false disconnect alerts.
+			if ctx.Err() != nil && hook != nil {
+				hook.Close()
+			}
 			svr.Close()
 		}()
 

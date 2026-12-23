@@ -2,6 +2,7 @@ param(
     [switch]$SkipWpf,
     [switch]$NoLaunch,
     [switch]$NoZip,
+    [switch]$SkipAudit,
     [string]$Configuration = "Release"
 )
 
@@ -9,10 +10,26 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $CoreDir = Join-Path $RepoRoot "core"
 $WpfProj = Join-Path $RepoRoot "clients\windows\FrdpApp\FrdpApp.csproj"
+$EngineMainGo = Join-Path $CoreDir "cmd\frdp-engine\main.go"
 $DistDir = Join-Path $RepoRoot "dist\FRDP-Windows-x64"
 $AppExe = Join-Path $DistDir "FRDP.exe"
 
-New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+# Verify version synchronization between WPF FrdpApp.csproj and Go core EngineVersion (AGENTS.md invariant).
+$csprojText = Get-Content -Path $WpfProj -Raw
+if ($csprojText -notmatch '<Version>([^<]+)</Version>') {
+    throw "Could not parse <Version> from $WpfProj"
+}
+$appVer = $Matches[1].Trim()
+
+$mainGoText = Get-Content -Path $EngineMainGo -Raw
+if ($mainGoText -notmatch 'const\s+EngineVersion\s*=\s*"([^"]+)"') {
+    throw "Could not parse EngineVersion from $EngineMainGo"
+}
+$engineVer = $Matches[1].Trim()
+if ($appVer -ne $engineVer) {
+    throw "Version mismatch: FrdpApp.csproj ($appVer) != core/cmd/frdp-engine/main.go ($engineVer). Keep both synchronized before building."
+}
+Write-Host "==> Verified synchronized FRDP version: v$appVer" -ForegroundColor Cyan
 
 # Clean any legacy Windows-side Linux frps artifacts (Option B: server-side 3-tier acquisition).
 Remove-Item -Recurse -Force (Join-Path $RepoRoot "assets\frps") -ErrorAction SilentlyContinue
@@ -25,6 +42,12 @@ if ($runningApps) {
     $runningApps | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 600
 }
+
+# Clean stale artifacts in DistDir before full build so stray DLLs/files never enter the offline upgrade ZIP.
+if (-not $SkipWpf -and (Test-Path $DistDir)) {
+    Remove-Item -Recurse -Force $DistDir -ErrorAction SilentlyContinue
+}
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 Write-Host "==> [1/4] Running Go core unit & E2E tests..." -ForegroundColor Cyan
 Push-Location $CoreDir
@@ -55,12 +78,41 @@ if (-not $SkipWpf -and (Test-Path $WpfProj)) {
         -o $DistDir
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
-    if (-not $NoZip) {
-        $appVer = "1.0.0"
-        $csprojText = Get-Content -Path $WpfProj -Raw
-        if ($csprojText -match '<Version>([^<]+)</Version>') {
-            $appVer = $Matches[1].Trim()
+    # Generate frdp-package.json integrity manifest (full-file SHA-256 + versions) for zero-execution offline verification.
+    $frpVer = "0.72.0"
+    $verJsonRaw = (& (Join-Path $DistDir "frdp-engine.exe") version 2>$null) -join "`n"
+    if ($verJsonRaw -match '"frpVersion"\s*:\s*"([^"]+)"') {
+        $frpVer = $Matches[1].Trim()
+    }
+    $manifestPath = Join-Path $DistDir "frdp-package.json"
+    if (Test-Path $manifestPath) {
+        Remove-Item -Force $manifestPath
+    }
+    $filesMap = [ordered]@{}
+    $distFiles = Get-ChildItem -Path $DistDir -Recurse -File | Sort-Object FullName
+    $distPrefix = (Resolve-Path $DistDir).Path.TrimEnd('\') + '\'
+    foreach ($f in $distFiles) {
+        $rel = $f.FullName.Substring($distPrefix.Length).Replace('\', '/')
+        if ($rel -ieq "frdp-package.json") { continue }
+        $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+        $filesMap[$rel] = [ordered]@{
+            sha256 = $hash
+            size   = [int64]$f.Length
         }
+    }
+    $manifestObj = [ordered]@{
+        schemaVersion = 1
+        engineVersion = $appVer
+        frpVersion    = $frpVer
+        arch          = "amd64"
+        builtAt       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        files         = $filesMap
+    }
+    $manifestJson = $manifestObj | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "    Generated integrity manifest frdp-package.json ($($filesMap.Count) files, v$appVer / FRP v$frpVer)." -ForegroundColor Green
+
+    if (-not $NoZip) {
         $zipPath = Join-Path (Split-Path -Parent $DistDir) "FRDP-Windows-x64-v$appVer.zip"
         Write-Host "==> Packaging offline upgrade archive: $zipPath" -ForegroundColor Cyan
         if (Test-Path $zipPath) {
@@ -98,9 +150,12 @@ if ($hostSvc) {
             Write-Host "==> Ensuring FRDPHostService is Running..." -ForegroundColor Cyan
             Start-Service -Name "FRDPHostService"
         }
+        $hostSvc.Refresh()
+        Write-Host "    FRDPHostService status: $($hostSvc.Status)" -ForegroundColor Green
+    } else {
+        $hostSvc.Refresh()
+        Write-Host "    [WARN] Not running elevated: skipped syncing C:\ProgramData\FRDP\frdp-engine.exe (FRDPHostService status: $($hostSvc.Status)). Re-run elevated to sync service binary." -ForegroundColor Yellow
     }
-    $hostSvc.Refresh()
-    Write-Host "    FRDPHostService status: $($hostSvc.Status)" -ForegroundColor Green
 }
 
 if (-not $NoLaunch -and -not $SkipWpf -and (Test-Path $AppExe)) {
@@ -113,6 +168,15 @@ if (-not $NoLaunch -and -not $SkipWpf -and (Test-Path $AppExe)) {
     }
 } else {
     Write-Host "==> [4/4] Skipping launch (NoLaunch=$NoLaunch, SkipWpf=$SkipWpf)." -ForegroundColor Yellow
+}
+
+if (-not $SkipAudit) {
+    $auditScript = Join-Path $RepoRoot ".agents\skills\frdp-security-host-audit\scripts\security-audit.ps1"
+    if (Test-Path $auditScript) {
+        Write-Host "==> Running static security & AV compliance audit..." -ForegroundColor Cyan
+        & $auditScript
+        if ($LASTEXITCODE -ne 0) { throw "Security & compliance audit failed" }
+    }
 }
 
 Write-Host "`nBuild succeeded! Output directory: $DistDir" -ForegroundColor Green

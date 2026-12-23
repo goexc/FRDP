@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,9 +32,29 @@ const (
 	DefaultFlushInterval  = 5 * time.Minute
 	DefaultFlushBatchSize = 32
 	MaxPendingQueue       = 256
+	MaxSingleEventBytes   = 16 * 1024  // cap individual event payload so it can never form an un-uploadable poison pill
 	MaxUploadBodyBytes    = 100 * 1024 // keep safely under server's 128 KiB limit
 	TimestampLayout       = "2006-01-02T15:04:05.000Z"
 )
+
+type pendingEntry struct {
+	seq  uint64
+	line []byte
+}
+
+type ingestHTTPError struct {
+	statusCode int
+}
+
+func (e *ingestHTTPError) Error() string {
+	return fmt.Sprintf("telemetry ingest HTTP %d", e.statusCode)
+}
+
+func (e *ingestHTTPError) isPermanentClientRejection() bool {
+	return e.statusCode == http.StatusBadRequest ||
+		e.statusCode == http.StatusRequestEntityTooLarge ||
+		e.statusCode == http.StatusUnprocessableEntity
+}
 
 var reSafeNode = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 
@@ -104,11 +126,21 @@ type Recorder struct {
 	tlsCaCertPem   string
 	flushInterval  time.Duration
 	flushBatchSize int
-	httpClient     *http.Client
-	pending        [][]byte
-	flushMu        sync.Mutex
-	flushing       atomic.Bool
-	closed         bool
+	httpClient       *http.Client
+	pending          []pendingEntry
+	flushMu          sync.Mutex
+	flushing         atomic.Bool
+	droppedCount     atomic.Uint64
+	uploadErrorCount atomic.Uint64
+	closed           bool
+}
+
+// Stats returns diagnostic counters for ring-buffer/poison-pill drops and failed upload attempts.
+func (r *Recorder) Stats() (dropped, uploadErrors uint64) {
+	if r == nil {
+		return 0, 0
+	}
+	return r.droppedCount.Load(), r.uploadErrorCount.Load()
 }
 
 // DefaultVisitorLogPath returns %LocalAppData%\FRDP\logs\visitor-events.jsonl (or temp fallback).
@@ -210,6 +242,69 @@ func NewRecorder(cfg Config) *Recorder {
 	return r
 }
 
+func expandTelemetrySecrets(s string) []string {
+	if len(strings.TrimSpace(s)) < 4 {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(cand string) {
+		if len(cand) < 4 {
+			return
+		}
+		if _, ok := seen[cand]; ok {
+			return
+		}
+		seen[cand] = struct{}{}
+		out = append(out, cand)
+		if jb, err := json.Marshal(cand); err == nil && len(jb) >= 2 {
+			esc := string(jb[1 : len(jb)-1])
+			if esc != cand && len(esc) >= 4 {
+				if _, ok := seen[esc]; !ok {
+					seen[esc] = struct{}{}
+					out = append(out, esc)
+				}
+			}
+		}
+	}
+	add(s)
+	if strings.ContainsAny(s, "\r\n") {
+		for _, rawLine := range strings.Split(s, "\n") {
+			line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+			if len(line) >= 12 && !strings.HasPrefix(line, "-----") {
+				add(line)
+			}
+		}
+	}
+	return out
+}
+
+func (r *Recorder) addSecretLocked(s string) {
+	variants := expandTelemetrySecrets(s)
+	if len(variants) == 0 {
+		return
+	}
+	changed := false
+	for _, v := range variants {
+		exists := false
+		for _, existing := range r.secrets {
+			if existing == v {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			r.secrets = append(r.secrets, v)
+			changed = true
+		}
+	}
+	if changed {
+		sort.SliceStable(r.secrets, func(i, j int) bool {
+			return len(r.secrets[i]) > len(r.secrets[j])
+		})
+	}
+}
+
 // AddSecret registers a secret string that will be redacted from all persisted and uploaded events.
 func (r *Recorder) AddSecret(s string) {
 	if r == nil || len(strings.TrimSpace(s)) < 4 {
@@ -217,12 +312,7 @@ func (r *Recorder) AddSecret(s string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, existing := range r.secrets {
-		if existing == s {
-			return
-		}
-	}
-	r.secrets = append(r.secrets, s)
+	r.addSecretLocked(s)
 }
 
 // SetUploadConfig updates the server upload target & switch at runtime (e.g. host service hot-reload).
@@ -237,18 +327,7 @@ func (r *Recorder) SetUploadConfig(enabled bool, relayAddr string, port int, aut
 	r.telemetryPort = port
 	r.authToken = strings.TrimSpace(authToken)
 	r.tlsCaCertPem = strings.TrimSpace(caCertPEM)
-	if len(r.authToken) >= 4 {
-		found := false
-		for _, s := range r.secrets {
-			if s == r.authToken {
-				found = true
-				break
-			}
-		}
-		if !found {
-			r.secrets = append(r.secrets, r.authToken)
-		}
-	}
+	r.addSecretLocked(r.authToken)
 	r.rebuildHTTPClientLocked()
 }
 
@@ -351,12 +430,14 @@ func (r *Recorder) Record(ev Event) {
 
 	shouldTriggerBatch := false
 	if r.uploadEnabled && r.httpClient != nil {
+		entry := pendingEntry{seq: ev.Seq, line: line}
 		if len(r.pending) >= MaxPendingQueue {
 			// Bounded ring drop-oldest so memory never grows unbounded when relay is offline.
 			copy(r.pending, r.pending[1:])
-			r.pending[len(r.pending)-1] = line
+			r.pending[len(r.pending)-1] = entry
+			r.droppedCount.Add(1)
 		} else {
-			r.pending = append(r.pending, line)
+			r.pending = append(r.pending, entry)
 		}
 		if len(r.pending) >= r.flushBatchSize {
 			shouldTriggerBatch = true
@@ -389,23 +470,79 @@ func (r *Recorder) RecordRawJSONLine(rawJSON string) {
 	r.Record(ev)
 }
 
+func redactTelemetryString(s string, secrets []string) string {
+	out := s
+	for _, sec := range secrets {
+		if sec != "" && strings.Contains(out, sec) {
+			out = strings.ReplaceAll(out, sec, "***REDACTED***")
+		}
+	}
+	return out
+}
+
+func redactTelemetryValue(v any, secrets []string) any {
+	switch val := v.(type) {
+	case string:
+		return redactTelemetryString(val, secrets)
+	case map[string]any:
+		cp := make(map[string]any, len(val))
+		for k, item := range val {
+			cp[k] = redactTelemetryValue(item, secrets)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(val))
+		for i, item := range val {
+			cp[i] = redactTelemetryValue(item, secrets)
+		}
+		return cp
+	case []string:
+		cp := make([]string, len(val))
+		for i, item := range val {
+			cp[i] = redactTelemetryString(item, secrets)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
 func (r *Recorder) marshalRedactedLocked(ev Event) ([]byte, error) {
+	if len(r.secrets) > 0 {
+		// Pre-marshal redaction prevents JSON-escaped characters (\n, \", \\, <, >, &)
+		// from bypassing substring checks.
+		ev.Stage = redactTelemetryString(ev.Stage, r.secrets)
+		ev.Reason = redactTelemetryString(ev.Reason, r.secrets)
+		ev.Error = redactTelemetryString(ev.Error, r.secrets)
+		if len(ev.Fields) > 0 {
+			if m, ok := redactTelemetryValue(ev.Fields, r.secrets).(map[string]any); ok {
+				ev.Fields = m
+			}
+		}
+	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return nil, err
 	}
+	if len(raw) > MaxSingleEventBytes {
+		origLen := len(raw)
+		if len(ev.Error) > 512 {
+			ev.Error = ev.Error[:512] + "...(truncated)"
+		}
+		ev.Fields = map[string]any{
+			"truncated": true,
+			"origBytes": origLen,
+		}
+		raw, err = json.Marshal(ev)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(r.secrets) == 0 {
 		return raw, nil
 	}
-	s := string(raw)
-	changed := false
-	for _, sec := range r.secrets {
-		if sec != "" && strings.Contains(s, sec) {
-			s = strings.ReplaceAll(s, sec, "***REDACTED***")
-			changed = true
-		}
-	}
-	if !changed {
+	s := redactTelemetryString(string(raw), r.secrets)
+	if s == string(raw) {
 		return raw, nil
 	}
 	return []byte(s), nil
@@ -510,7 +647,7 @@ func (r *Recorder) Flush(ctx context.Context) error {
 	return r.flushOnce(ctx)
 }
 
-// Close flushes queued events best-effort (bounded to timeout) and marks the recorder closed.
+// Close marks the recorder closed immediately and drains queued upload batches best-effort within timeout.
 func (r *Recorder) Close(timeout time.Duration) {
 	if r == nil {
 		return
@@ -518,14 +655,42 @@ func (r *Recorder) Close(timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	_ = r.flushOnce(ctx)
-	cancel()
-
 	r.mu.Lock()
 	r.closed = true
+	r.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for ctx.Err() == nil {
+		r.mu.Lock()
+		hasPending := r.uploadEnabled && r.httpClient != nil && len(r.pending) > 0
+		r.mu.Unlock()
+		if !hasPending {
+			break
+		}
+		if err := r.flushOnce(ctx); err != nil {
+			break
+		}
+	}
+
+	r.mu.Lock()
+	clear(r.pending)
 	r.pending = nil
 	r.mu.Unlock()
+}
+
+func (r *Recorder) prunePendingUpToLocked(maxSeq uint64) {
+	dropUntil := 0
+	for dropUntil < len(r.pending) && r.pending[dropUntil].seq <= maxSeq {
+		dropUntil++
+	}
+	if dropUntil == 0 {
+		return
+	}
+	remaining := len(r.pending) - dropUntil
+	copy(r.pending, r.pending[dropUntil:])
+	clear(r.pending[remaining:])
+	r.pending = r.pending[:remaining]
 }
 
 func (r *Recorder) flushOnce(ctx context.Context) error {
@@ -538,15 +703,18 @@ func (r *Recorder) flushOnce(ctx context.Context) error {
 		return nil
 	}
 
-	// Build a single bounded batch <= MaxUploadBodyBytes.
+	// Build a single bounded batch <= MaxUploadBodyBytes and record its maxSeq so concurrent
+	// ring-buffer shifts during HTTP upload never delete newly recorded events.
 	var body bytes.Buffer
 	count := 0
-	for _, line := range r.pending {
-		if count > 0 && body.Len()+len(line)+1 > MaxUploadBodyBytes {
+	var maxSentSeq uint64
+	for _, entry := range r.pending {
+		if count > 0 && body.Len()+len(entry.line)+1 > MaxUploadBodyBytes {
 			break
 		}
-		body.Write(line)
+		body.Write(entry.line)
 		body.WriteByte('\n')
+		maxSentSeq = entry.seq
 		count++
 	}
 	client := r.httpClient
@@ -562,15 +730,20 @@ func (r *Recorder) flushOnce(ctx context.Context) error {
 
 	err := uploadSignedBatch(ctx, client, endpoint, token, role, nodeID, body.Bytes())
 	if err != nil {
+		r.uploadErrorCount.Add(1)
+		var httpErr *ingestHTTPError
+		if errors.As(err, &httpErr) && httpErr.isPermanentClientRejection() {
+			// Drop poison-pill batch rejected permanently by server (400/413/422) so subsequent events are not blocked.
+			r.mu.Lock()
+			r.prunePendingUpToLocked(maxSentSeq)
+			r.mu.Unlock()
+			r.droppedCount.Add(uint64(count))
+		}
 		return err
 	}
 
 	r.mu.Lock()
-	if count >= len(r.pending) {
-		r.pending = r.pending[:0]
-	} else {
-		r.pending = append(r.pending[:0], r.pending[count:]...)
-	}
+	r.prunePendingUpToLocked(maxSentSeq)
 	r.mu.Unlock()
 	return nil
 }
@@ -628,7 +801,7 @@ func uploadSignedBatch(ctx context.Context, client *http.Client, endpoint, authT
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("telemetry ingest HTTP %d", resp.StatusCode)
+		return &ingestHTTPError{statusCode: resp.StatusCode}
 	}
 	return nil
 }

@@ -2,8 +2,11 @@ package selfupdate
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -452,5 +455,241 @@ func TestInspectV2AntiLockoutGuardBlocksMissingHostCA(t *testing.T) {
 	})
 	if err != nil || res.EngineVersion != "2.0.0" {
 		t.Fatalf("expected v2.0.0 preflight with valid CA to succeed, got res=%+v err=%v", res, err)
+	}
+}
+
+func buildManifestJSON(t *testing.T, engVer, frpVer string, entries map[string]string) string {
+	t.Helper()
+	files := make(map[string]PackageManifestEntry, len(entries))
+	for name, content := range entries {
+		sum := sha256.Sum256([]byte(content))
+		files[name] = PackageManifestEntry{
+			SHA256: hex.EncodeToString(sum[:]),
+			Size:   int64(len(content)),
+		}
+	}
+	m := PackageManifest{
+		SchemaVersion: 1,
+		EngineVersion: engVer,
+		FrpVersion:    frpVer,
+		Arch:          "amd64",
+		Files:         files,
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	return string(raw)
+}
+
+func TestInspectManifestVerificationAndTamperRejection(t *testing.T) {
+	root := t.TempDir()
+	installDir := filepath.Join(root, "install")
+	_ = os.MkdirAll(installDir, 0o755)
+
+	// 1. Valid manifest passes and sets ManifestVerified=true + FileSha256 map.
+	entries := validPackageEntries("", "engine-v220")
+	entries[PackageManifestFile] = buildManifestJSON(t, "2.2.0", "0.72.0", entries)
+	okZip := filepath.Join(root, "valid-manifest.zip")
+	createTestZip(t, okZip, entries)
+
+	res, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+		ZipPath:    okZip,
+		StagingDir: filepath.Join(root, "staging-ok"),
+		InstallDir: installDir,
+	}, nil, InspectOptions{
+		ProbeEngineVersion: func(string) (string, string, error) { return "2.2.0", "0.72.0", nil },
+		QueryServiceState:  func() hostsvc.ServiceState { return hostsvc.ServiceState{} },
+		IsAdmin:            func() bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("expected valid manifest inspect to succeed, got: %v", err)
+	}
+	if !res.ManifestVerified {
+		t.Fatalf("expected ManifestVerified=true")
+	}
+	if len(res.FileSha256) != len(entries) || res.FileSha256["FRDP.exe"] == "" {
+		t.Fatalf("expected full FileSha256 map populated, got %d entries", len(res.FileSha256))
+	}
+
+	// 2. Tampered FRDP.exe after manifest generation must fail.
+	tampered := validPackageEntries("", "engine-v220")
+	tampered[PackageManifestFile] = buildManifestJSON(t, "2.2.0", "0.72.0", tampered)
+	tampered["FRDP.exe"] = "evil-tampered-exe-bytes"
+	tamperedZip := filepath.Join(root, "tampered.zip")
+	createTestZip(t, tamperedZip, tampered)
+	if _, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+		ZipPath:    tamperedZip,
+		StagingDir: filepath.Join(root, "staging-tampered"),
+		InstallDir: installDir,
+	}, nil, InspectOptions{
+		ProbeEngineVersion: func(string) (string, string, error) { return "2.2.0", "0.72.0", nil },
+	}); err == nil || !strings.Contains(err.Error(), "清单") {
+		t.Fatalf("expected tampered manifest failure, got: %v", err)
+	}
+
+	// 3. Extra unlisted file in ZIP must fail manifest check.
+	extra := validPackageEntries("", "engine-v220")
+	extra[PackageManifestFile] = buildManifestJSON(t, "2.2.0", "0.72.0", extra)
+	extra["rogue.dll"] = "hijack"
+	extraZip := filepath.Join(root, "extra.zip")
+	createTestZip(t, extraZip, extra)
+	if _, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+		ZipPath:    extraZip,
+		StagingDir: filepath.Join(root, "staging-extra"),
+		InstallDir: installDir,
+	}, nil, InspectOptions{
+		ProbeEngineVersion: func(string) (string, string, error) { return "2.2.0", "0.72.0", nil },
+	}); err == nil || !strings.Contains(err.Error(), "清单") {
+		t.Fatalf("expected unlisted file manifest failure, got: %v", err)
+	}
+}
+
+func TestInspectRejectsDosReservedNamesAndDirectoryFlood(t *testing.T) {
+	root := t.TempDir()
+	installDir := filepath.Join(root, "install")
+	_ = os.MkdirAll(installDir, 0o755)
+
+	for _, badName := range []string{"CON.txt", "sub/NUL", "FRDP.exe."} {
+		zpath := filepath.Join(root, "bad-"+strings.ReplaceAll(badName, "/", "_")+".zip")
+		createTestZip(t, zpath, map[string]string{badName: "x"})
+		if _, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+			ZipPath:    zpath,
+			StagingDir: filepath.Join(root, "st-"+strings.ReplaceAll(badName, "/", "_")),
+			InstallDir: installDir,
+		}, nil, InspectOptions{
+			ProbeEngineVersion: func(string) (string, string, error) { return "2.2.0", "0.72.0", nil },
+		}); err == nil {
+			t.Fatalf("expected unsafe zip entry %q to be rejected", badName)
+		}
+	}
+
+	// Directory flood exceeding MaxExtractedFileCount must be rejected.
+	floodZip := filepath.Join(root, "dir-flood.zip")
+	f, err := os.Create(floodZip)
+	if err != nil {
+		t.Fatalf("create flood zip: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	for i := 0; i <= MaxExtractedFileCount+10; i++ {
+		if _, err := zw.Create(fmt.Sprintf("d%04d/", i)); err != nil {
+			t.Fatalf("create dir entry: %v", err)
+		}
+	}
+	_ = zw.Close()
+	_ = f.Close()
+
+	if _, err := InspectAndStageWithOptions(schema.UpdateInspectRequest{
+		ZipPath:    floodZip,
+		StagingDir: filepath.Join(root, "st-flood"),
+		InstallDir: installDir,
+	}, nil, InspectOptions{
+		ProbeEngineVersion: func(string) (string, string, error) { return "2.2.0", "0.72.0", nil },
+	}); err == nil || !strings.Contains(err.Error(), "超过安全上限") {
+		t.Fatalf("expected directory flood to be rejected, got: %v", err)
+	}
+}
+
+func TestExecutePlanPathGuardsFullFileHashesAndProtectedSyncSource(t *testing.T) {
+	root := t.TempDir()
+	installDir := filepath.Join(root, "install")
+	stagingDir := filepath.Join(root, "staging")
+	payloadDir := filepath.Join(stagingDir, "payload")
+	outsideDir := filepath.Join(root, "outside")
+	statusPath := filepath.Join(root, "status.json")
+
+	_ = os.MkdirAll(installDir, 0o755)
+	_ = os.MkdirAll(payloadDir, 0o755)
+	_ = os.MkdirAll(outsideDir, 0o755)
+	_ = os.WriteFile(filepath.Join(installDir, "FRDP.exe"), []byte("orig-exe"), 0o644)
+	for rel, content := range validPackageEntries("", "engine-v220") {
+		_ = os.WriteFile(filepath.Join(payloadDir, rel), []byte(content), 0o644)
+	}
+	engSha, _ := fileSHA256(filepath.Join(payloadDir, "frdp-engine.exe"))
+
+	// 1. Path traversal in AppExeName must be rejected before any mutation.
+	if err := ExecutePlan(schema.SelfUpdatePlan{
+		PlanID:               "bad-appexe",
+		StagingDir:           stagingDir,
+		PayloadDir:           payloadDir,
+		InstallDir:           installDir,
+		AppExeName:           `..\evil.exe`,
+		ExpectedEngineSha256: engSha,
+		StatusFilePath:       statusPath,
+	}, ExecuteOptions{}); err == nil {
+		t.Fatalf("expected traversal AppExeName to be rejected")
+	}
+
+	// 2. PayloadDir outside StagingDir must be rejected.
+	if err := ExecutePlan(schema.SelfUpdatePlan{
+		PlanID:               "bad-payload",
+		StagingDir:           stagingDir,
+		PayloadDir:           outsideDir,
+		InstallDir:           installDir,
+		AppExeName:           "FRDP.exe",
+		ExpectedEngineSha256: engSha,
+		StatusFilePath:       statusPath,
+	}, ExecuteOptions{}); err == nil {
+		t.Fatalf("expected PayloadDir outside StagingDir to be rejected")
+	}
+
+	// 3. Tampered FRDP.exe caught by ExpectedFileSha256 before mutation.
+	allHashes := map[string]string{}
+	for rel := range validPackageEntries("", "engine-v220") {
+		h, _ := fileSHA256(filepath.Join(payloadDir, rel))
+		allHashes[rel] = h
+	}
+	tamperedHashes := map[string]string{}
+	for k, v := range allHashes {
+		tamperedHashes[k] = v
+	}
+	tamperedHashes["FRDP.exe"] = "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := ExecutePlan(schema.SelfUpdatePlan{
+		PlanID:               "bad-frdp-sha",
+		StagingDir:           stagingDir,
+		PayloadDir:           payloadDir,
+		InstallDir:           installDir,
+		AppExeName:           "FRDP.exe",
+		ExpectedEngineSha256: engSha,
+		ExpectedFileSha256:   tamperedHashes,
+		StatusFilePath:       statusPath,
+	}, ExecuteOptions{
+		WaitProcessFunc: func(int, time.Duration, time.Duration) error { return nil },
+		LaunchAppFunc:   func(string, string, bool) error { return nil },
+	}); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected tampered FRDP.exe to be rejected by ExpectedFileSha256, got: %v", err)
+	}
+	gotOrig, _ := os.ReadFile(filepath.Join(installDir, "FRDP.exe"))
+	if string(gotOrig) != "orig-exe" {
+		t.Fatalf("installDir must not be mutated on file hash mismatch")
+	}
+
+	// 4. SyncServiceFunc MUST receive the protected stagedEnginePath inside PayloadDir (NOT InstallDir).
+	var syncedPath string
+	err := ExecutePlan(schema.SelfUpdatePlan{
+		PlanID:               "sync-source-check",
+		StagingDir:           stagingDir,
+		PayloadDir:           payloadDir,
+		InstallDir:           installDir,
+		AppExeName:           "FRDP.exe",
+		SyncHostService:      true,
+		ExpectedEngineSha256: engSha,
+		ExpectedFileSha256:   allHashes,
+		TargetEngineVersion:  "2.2.0",
+		StatusFilePath:       statusPath,
+	}, ExecuteOptions{
+		WaitProcessFunc: func(int, time.Duration, time.Duration) error { return nil },
+		SyncServiceFunc: func(p string, _ time.Duration) (bool, bool, error) {
+			syncedPath = p
+			return true, true, nil
+		},
+		LaunchAppFunc: func(string, string, bool) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("ExecutePlan failed: %v", err)
+	}
+	wantStagedEngine := filepath.Join(payloadDir, "frdp-engine.exe")
+	if !strings.EqualFold(filepath.Clean(syncedPath), filepath.Clean(wantStagedEngine)) {
+		t.Fatalf("SyncServiceFunc must read from protected staged engine %q, got %q", wantStagedEngine, syncedPath)
 	}
 }

@@ -53,9 +53,13 @@ public sealed class RemoteActivityMonitor : IDisposable
     private DispatcherTimer? _pollTimer;
     private CancellationTokenSource? _returnDelayCts;
 
+    private readonly object _cacheLock = new();
     private RemoteActivitySnapshot? _cachedSnapshot;
     private DateTime _cachedFileMtimeUtc = DateTime.MinValue;
     private readonly Dictionary<uint, string> _localFirstSeenAt = [];
+    private int _refreshInFlight;
+    private int _pendingForceEmit;
+    private int _pendingRefresh;
 
     private bool _wasCurrentSessionRemote;
     private ActiveRemoteSession? _lastKnownActivePrimary;
@@ -103,12 +107,16 @@ public sealed class RemoteActivityMonitor : IDisposable
 
     public void ApplyExternalSnapshot(RemoteActivitySnapshot? snapshot)
     {
-        if (snapshot is not null)
+        lock (_cacheLock)
         {
             _cachedSnapshot = snapshot;
-            if (File.Exists(_activityFilePath))
+            if (snapshot is not null && File.Exists(_activityFilePath))
             {
                 try { _cachedFileMtimeUtc = File.GetLastWriteTimeUtc(_activityFilePath); } catch { }
+            }
+            else
+            {
+                _cachedFileMtimeUtc = DateTime.MinValue;
             }
         }
         RefreshNow(forceEmit: true);
@@ -117,9 +125,57 @@ public sealed class RemoteActivityMonitor : IDisposable
     public void RefreshNow(bool forceEmit = false)
     {
         if (_disposed) return;
+        if (forceEmit)
+        {
+            Interlocked.Exchange(ref _pendingForceEmit, 1);
+        }
+        if (Interlocked.CompareExchange(ref _refreshInFlight, 1, 0) != 0)
+        {
+            Interlocked.Exchange(ref _pendingRefresh, 1);
+            return;
+        }
 
-        TryReloadSnapshotIfChanged();
-        var state = BuildMergedState();
+        _ = Task.Run(RefreshWorkerLoop);
+    }
+
+    private void RefreshWorkerLoop()
+    {
+        try
+        {
+            while (!_disposed)
+            {
+                Interlocked.Exchange(ref _pendingRefresh, 0);
+                bool force = Interlocked.Exchange(ref _pendingForceEmit, 0) != 0;
+
+                TryReloadSnapshotIfChanged();
+                var state = BuildMergedState();
+
+                if (!_disposed)
+                {
+                    _dispatcher.BeginInvoke(() => ApplyComputedStateOnUi(state, force));
+                }
+
+                if (Volatile.Read(ref _pendingRefresh) == 0 && Volatile.Read(ref _pendingForceEmit) == 0)
+                {
+                    break;
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _refreshInFlight, 0);
+            if (!_disposed && (Volatile.Read(ref _pendingRefresh) != 0 || Volatile.Read(ref _pendingForceEmit) != 0))
+            {
+                RefreshNow(forceEmit: false);
+            }
+        }
+    }
+
+    private void ApplyComputedStateOnUi(RemoteActivityState state, bool forceEmit)
+    {
+        if (_disposed) return;
+
         CurrentState = state;
 
         if (state.PrimaryActiveSession is not null)
@@ -195,10 +251,12 @@ public sealed class RemoteActivityMonitor : IDisposable
             {
                 await Task.Delay(1100, ct);
                 if (ct.IsCancellationRequested || _disposed) return;
+                TryReloadSnapshotIfChanged();
+                var freshState = BuildMergedState();
                 await _dispatcher.InvokeAsync(() =>
                 {
                     if (ct.IsCancellationRequested || _disposed) return;
-                    RefreshNow(forceEmit: true);
+                    ApplyComputedStateOnUi(freshState, forceEmit: true);
                     if (!CurrentState.IsCurrentSessionRemote)
                     {
                         LocalConsoleReturned?.Invoke(new LocalConsoleReturnEventArgs
@@ -232,10 +290,29 @@ public sealed class RemoteActivityMonitor : IDisposable
             };
             fsw.Changed += onChange;
             fsw.Created += onChange;
+            fsw.Deleted += onChange;
             fsw.Renamed += (_, _) =>
             {
                 if (_disposed) return;
                 _dispatcher.BeginInvoke(() => RefreshNow(forceEmit: false));
+            };
+            fsw.Error += (_, _) =>
+            {
+                if (_disposed) return;
+                _dispatcher.BeginInvoke(() =>
+                {
+                    if (_watcher is not null)
+                    {
+                        try
+                        {
+                            _watcher.EnableRaisingEvents = false;
+                            _watcher.Dispose();
+                        }
+                        catch { }
+                        _watcher = null;
+                    }
+                    RefreshNow(forceEmit: false);
+                });
             };
             _watcher = fsw;
         }
@@ -246,16 +323,32 @@ public sealed class RemoteActivityMonitor : IDisposable
     {
         try
         {
-            if (!File.Exists(_activityFilePath)) return;
+            if (!File.Exists(_activityFilePath))
+            {
+                // Explicitly clear stale cache when remote-activity.json is removed (e.g., uninstall),
+                // preventing UI from ghost-reporting "Service Running / Online".
+                lock (_cacheLock)
+                {
+                    _cachedSnapshot = null;
+                    _cachedFileMtimeUtc = DateTime.MinValue;
+                }
+                return;
+            }
             DateTime mtime = File.GetLastWriteTimeUtc(_activityFilePath);
-            if (_cachedSnapshot is not null && mtime == _cachedFileMtimeUtc) return;
+            lock (_cacheLock)
+            {
+                if (_cachedSnapshot is not null && mtime == _cachedFileMtimeUtc) return;
+            }
 
             using var fs = new FileStream(_activityFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var parsed = JsonSerializer.Deserialize<RemoteActivitySnapshot>(fs, JsonOptions);
             if (parsed is not null)
             {
-                _cachedSnapshot = parsed;
-                _cachedFileMtimeUtc = mtime;
+                lock (_cacheLock)
+                {
+                    _cachedSnapshot = parsed;
+                    _cachedFileMtimeUtc = mtime;
+                }
             }
         }
         catch { }
@@ -265,7 +358,11 @@ public sealed class RemoteActivityMonitor : IDisposable
     {
         var cur = WtsSessionMonitor.QueryCurrentSession();
         var liveWts = WtsSessionMonitor.QueryActiveRemoteSessions();
-        var snap = _cachedSnapshot;
+        RemoteActivitySnapshot? snap;
+        lock (_cacheLock)
+        {
+            snap = _cachedSnapshot;
+        }
 
         var snapActiveBySid = new Dictionary<uint, ActiveRemoteSession>();
         if (snap?.ActiveSessions is not null)
@@ -278,50 +375,53 @@ public sealed class RemoteActivityMonitor : IDisposable
 
         var active = new List<ActiveRemoteSession>();
         var liveSids = new HashSet<uint>();
-        foreach (var obs in liveWts)
+        lock (_cacheLock)
         {
-            liveSids.Add(obs.SessionId);
-            if (!_localFirstSeenAt.TryGetValue(obs.SessionId, out string? firstSeen))
+            foreach (var obs in liveWts)
             {
-                firstSeen = DateTime.Now.ToString("O");
-                _localFirstSeenAt[obs.SessionId] = firstSeen;
+                liveSids.Add(obs.SessionId);
+                if (!_localFirstSeenAt.TryGetValue(obs.SessionId, out string? firstSeen))
+                {
+                    firstSeen = DateTime.Now.ToString("O");
+                    _localFirstSeenAt[obs.SessionId] = firstSeen;
+                }
+
+                if (snapActiveBySid.TryGetValue(obs.SessionId, out var enriched))
+                {
+                    active.Add(new ActiveRemoteSession
+                    {
+                        SessionId = obs.SessionId,
+                        ClientName = !string.IsNullOrWhiteSpace(obs.ClientName) ? obs.ClientName : enriched.ClientName,
+                        UserName = !string.IsNullOrWhiteSpace(obs.UserName) ? obs.UserName : enriched.UserName,
+                        ClientAddr = !string.IsNullOrWhiteSpace(obs.ClientAddr) ? obs.ClientAddr : enriched.ClientAddr,
+                        AccessChannel = enriched.AccessChannel,
+                        PeerAddr = enriched.PeerAddr,
+                        ConnectedAt = !string.IsNullOrWhiteSpace(enriched.ConnectedAt) ? enriched.ConnectedAt : firstSeen,
+                        ViaFrdp = enriched.ViaFrdp
+                    });
+                }
+                else
+                {
+                    bool viaFrdp = WtsSessionMonitor.IsLoopbackAddress(obs.ClientAddr);
+                    active.Add(new ActiveRemoteSession
+                    {
+                        SessionId = obs.SessionId,
+                        ClientName = !string.IsNullOrWhiteSpace(obs.ClientName) ? obs.ClientName : "远端主机",
+                        UserName = obs.UserName,
+                        ClientAddr = obs.ClientAddr,
+                        AccessChannel = viaFrdp ? "frdp_tunnel" : "direct_rdp",
+                        PeerAddr = viaFrdp ? string.Empty : obs.ClientAddr,
+                        ConnectedAt = firstSeen,
+                        ViaFrdp = viaFrdp
+                    });
+                }
             }
 
-            if (snapActiveBySid.TryGetValue(obs.SessionId, out var enriched))
+            // Prune stale local first-seen timestamps.
+            foreach (var oldSid in _localFirstSeenAt.Keys.Where(k => !liveSids.Contains(k)).ToList())
             {
-                active.Add(new ActiveRemoteSession
-                {
-                    SessionId = obs.SessionId,
-                    ClientName = !string.IsNullOrWhiteSpace(obs.ClientName) ? obs.ClientName : enriched.ClientName,
-                    UserName = !string.IsNullOrWhiteSpace(obs.UserName) ? obs.UserName : enriched.UserName,
-                    ClientAddr = !string.IsNullOrWhiteSpace(obs.ClientAddr) ? obs.ClientAddr : enriched.ClientAddr,
-                    AccessChannel = enriched.AccessChannel,
-                    PeerAddr = enriched.PeerAddr,
-                    ConnectedAt = !string.IsNullOrWhiteSpace(enriched.ConnectedAt) ? enriched.ConnectedAt : firstSeen,
-                    ViaFrdp = enriched.ViaFrdp
-                });
+                _localFirstSeenAt.Remove(oldSid);
             }
-            else
-            {
-                bool viaFrdp = WtsSessionMonitor.IsLoopbackAddress(obs.ClientAddr);
-                active.Add(new ActiveRemoteSession
-                {
-                    SessionId = obs.SessionId,
-                    ClientName = !string.IsNullOrWhiteSpace(obs.ClientName) ? obs.ClientName : "远端主机",
-                    UserName = obs.UserName,
-                    ClientAddr = obs.ClientAddr,
-                    AccessChannel = viaFrdp ? "frdp_tunnel" : "direct_rdp",
-                    PeerAddr = viaFrdp ? string.Empty : obs.ClientAddr,
-                    ConnectedAt = firstSeen,
-                    ViaFrdp = viaFrdp
-                });
-            }
-        }
-
-        // Prune stale local first-seen timestamps.
-        foreach (var oldSid in _localFirstSeenAt.Keys.Where(k => !liveSids.Contains(k)).ToList())
-        {
-            _localFirstSeenAt.Remove(oldSid);
         }
 
         bool svcRunning = snap?.ServiceRunning ?? false;

@@ -91,9 +91,15 @@ function Invoke-RemoteShellScript {
 
 if (-not $SkipServer -and -not [string]::IsNullOrWhiteSpace($ServerHost)) {
     $sshExe = Resolve-OpenSshTool "ssh"
-    $scpExe = Resolve-OpenSshTool "scp"
     if (-not $sshExe) {
         throw "OpenSSH client (ssh.exe) not found in PATH or standard OpenSSH/Git directories; pass -SkipServer for local-only analysis."
+    }
+    $tarExe = (Get-Command "tar.exe" -ErrorAction SilentlyContinue).Source
+    if (-not $tarExe -and (Test-Path "C:\Windows\System32\tar.exe")) {
+        $tarExe = "C:\Windows\System32\tar.exe"
+    }
+    if (-not $tarExe) {
+        throw "tar.exe not found on Windows; unable to unpack single-SSH diagnostics bundle."
     }
 
     $sshBaseArgs = @("-p", "$SshPort", "-o", "BatchMode=no", "-o", "ConnectTimeout=15")
@@ -102,59 +108,97 @@ if (-not $SkipServer -and -not [string]::IsNullOrWhiteSpace($ServerHost)) {
     }
     $target = if ([string]::IsNullOrWhiteSpace($SshUser)) { $ServerHost } else { "$SshUser@$ServerHost" }
 
-    Write-Host "[Server]        Using SSH: $sshExe" -ForegroundColor Gray
-    Write-Host "[Server]        Pulling frps-rdp, frdp-stun, frdp-telemetry journals & netstat from $target (since '$Since')..." -ForegroundColor Cyan
+    Write-Host "[Server]        Using single-session SSH: $sshExe (only 1 auth prompt)" -ForegroundColor Gray
+    Write-Host "[Server]        Pulling frps-rdp, frdp-stun, frdp-telemetry journals, netstat & client JSONL from $target (since '$Since')..." -ForegroundColor Cyan
 
     # Single-quote safe $Since for remote POSIX sh
     $safeSince = $Since.Replace("'", "'`"'`"'")
 
-    $frpsScript = "journalctl -u frps-rdp.service --since '$safeSince' --no-pager 2>/dev/null | grep -v 'receive heartbeat' || true"
-    $frpsOut = Invoke-RemoteShellScript -SshExe $sshExe -BaseArgs $sshBaseArgs -Target $target -ScriptBody $frpsScript
-    [System.IO.File]::WriteAllLines((Join-Path $BatchDir "server-frps.log"), @($frpsOut), [System.Text.UTF8Encoding]::new($false))
+    # Collect everything inside one remote POSIX sh invocation and stream a single tar.gz over stdout
+    # so password or key-passphrase users only authenticate once instead of 6 times.
+    $bundleScript = @"
+set -u
+export LC_ALL=C LANG=C
+WORK=`$(mktemp -d /tmp/frdp-diag.XXXXXX)
+trap 'rm -rf "`$WORK"' EXIT
+mkdir -p "`$WORK/server-clients"
 
-    $stunScript = "journalctl -u frdp-stun.service --since '$safeSince' --no-pager 2>/dev/null || true"
-    $stunOut = Invoke-RemoteShellScript -SshExe $sshExe -BaseArgs $sshBaseArgs -Target $target -ScriptBody $stunScript
-    [System.IO.File]::WriteAllLines((Join-Path $BatchDir "server-stun.log"), @($stunOut), [System.Text.UTF8Encoding]::new($false))
+journalctl -u frps-rdp.service --since '$safeSince' --no-pager 2>/dev/null | grep -v 'receive heartbeat' > "`$WORK/server-frps.log" || true
+journalctl -u frdp-stun.service --since '$safeSince' --no-pager 2>/dev/null > "`$WORK/server-stun.log" || true
+journalctl -u frdp-telemetry.service --since '$safeSince' --no-pager 2>/dev/null > "`$WORK/server-telemetry-svc.log" || true
 
-    $telemSvcScript = "journalctl -u frdp-telemetry.service --since '$safeSince' --no-pager 2>/dev/null || true"
-    $telemSvcOut = Invoke-RemoteShellScript -SshExe $sshExe -BaseArgs $sshBaseArgs -Target $target -ScriptBody $telemSvcScript
-    [System.IO.File]::WriteAllLines((Join-Path $BatchDir "server-telemetry-svc.log"), @($telemSvcOut), [System.Text.UTF8Encoding]::new($false))
+{
+  echo "=== DATE UTC ==="
+  date -u
+  echo "=== SERVICES ==="
+  systemctl is-active frps-rdp.service frdp-stun.service frdp-telemetry.service 2>/dev/null || true
+  echo "=== FRPS.TOML (REDACTED) ==="
+  if [ -f /etc/frp-rdp/frps.toml ]; then
+    sed -E 's/(auth\.token[[:space:]]*=[[:space:]]*).*/\1"***REDACTED***"/' /etc/frp-rdp/frps.toml
+  fi
+  echo "=== SS SUMMARY ==="
+  ss -s 2>/dev/null || true
+  echo "=== UDP SNMP ==="
+  nstat -az UdpInDatagrams UdpNoPorts UdpInErrors UdpOutDatagrams UdpRcvbufErrors UdpSndbufErrors 2>/dev/null || grep -E '^Udp:' /proc/net/snmp 2>/dev/null || true
+} > "`$WORK/server-netstat.txt"
 
-    $netScript = @'
-echo "=== DATE UTC ==="
-date -u
-echo "=== SERVICES ==="
-systemctl is-active frps-rdp.service frdp-stun.service frdp-telemetry.service 2>/dev/null || true
-echo "=== FRPS.TOML (REDACTED) ==="
-if [ -f /etc/frp-rdp/frps.toml ]; then
-  sed -E 's/(auth\.token[[:space:]]*=[[:space:]]*).*/\1"***REDACTED***"/' /etc/frp-rdp/frps.toml
-fi
-echo "=== SS SUMMARY ==="
-ss -s 2>/dev/null || true
-echo "=== UDP SNMP ==="
-nstat -az UdpInDatagrams UdpNoPorts UdpInErrors UdpOutDatagrams UdpRcvbufErrors UdpSndbufErrors 2>/dev/null || grep -E '^Udp:' /proc/net/snmp 2>/dev/null || true
-'@
-    $netOut = Invoke-RemoteShellScript -SshExe $sshExe -BaseArgs $sshBaseArgs -Target $target -ScriptBody $netScript
-    [System.IO.File]::WriteAllLines((Join-Path $BatchDir "server-netstat.txt"), @($netOut), [System.Text.UTF8Encoding]::new($false))
+for f in /var/lib/frp-rdp/telemetry/*.jsonl; do
+  if [ -f "`$f" ]; then
+    cp -f "`$f" "`$WORK/server-clients/" 2>/dev/null || true
+  fi
+done
 
-    # Pull server-aggregated client JSONL archive if /var/lib/frp-rdp/telemetry contains files
-    $hasRemoteTelem = Invoke-RemoteShellScript -SshExe $sshExe -BaseArgs $sshBaseArgs -Target $target -ScriptBody "ls -1 /var/lib/frp-rdp/telemetry/*.jsonl 2>/dev/null | wc -l"
-    $remoteFileCount = 0
-    [void][int]::TryParse(($hasRemoteTelem | Select-Object -First 1).ToString().Trim(), [ref]$remoteFileCount)
-    if ($remoteFileCount -gt 0) {
-        if (-not $scpExe) {
-            throw "OpenSSH scp.exe not found; unable to download $remoteFileCount aggregated client file(s)."
+tar -czf - -C "`$WORK" .
+"@
+
+    $lfBundle = $bundleScript -replace "`r`n", "`n"
+    $b64Bundle = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes($lfBundle))
+    $tmpTarGz = Join-Path $BatchDir "server-bundle.tar.gz"
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $sshExe
+    $argParts = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $sshBaseArgs) {
+        if ($a -match '[\s"]') {
+            $argParts.Add('"' + ($a -replace '"', '\"') + '"')
+        } else {
+            $argParts.Add($a)
         }
-        Write-Host "[Server]        Found $remoteFileCount aggregated client JSONL file(s) in /var/lib/frp-rdp/telemetry/, downloading..." -ForegroundColor Cyan
-        $scpArgs = @("-P", "$SshPort", "-o", "ConnectTimeout=15")
-        if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
-            $scpArgs += @("-i", $IdentityFile)
+    }
+    $argParts.Add($target)
+    $argParts.Add("`"printf '%s' '$b64Bundle' | base64 -d | sh`"")
+    $psi.Arguments = ($argParts -join " ")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $false
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $outFs = [System.IO.File]::Create($tmpTarGz)
+        try {
+            $proc.StandardOutput.BaseStream.CopyTo($outFs)
+        } finally {
+            $outFs.Dispose()
         }
-        $dstClients = Join-Path $BatchDir "server-clients"
-        & $scpExe @scpArgs "$target`:/var/lib/frp-rdp/telemetry/*.jsonl" $dstClients
-        Write-Host "[Server]        Downloaded aggregated client JSONL files to $dstClients" -ForegroundColor Green
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            throw "Single-session SSH diagnostics collection failed with exit code $($proc.ExitCode)"
+        }
+    } finally {
+        $proc.Dispose()
+    }
+
+    & $tarExe -xzf $tmpTarGz -C $BatchDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to extract server diagnostics archive $tmpTarGz"
+    }
+    Remove-Item -Force $tmpTarGz -ErrorAction SilentlyContinue
+
+    $downloadedClients = @(Get-ChildItem -Path (Join-Path $BatchDir "server-clients") -Filter "*.jsonl" -File -ErrorAction SilentlyContinue)
+    if ($downloadedClients.Count -gt 0) {
+        Write-Host "[Server]        Downloaded journals + $($downloadedClients.Count) aggregated client JSONL file(s) in 1 SSH session." -ForegroundColor Green
     } else {
-        Write-Host "[Server]        No aggregated client files under /var/lib/frp-rdp/telemetry/ (switch may be off or idle)." -ForegroundColor Yellow
+        Write-Host "[Server]        Downloaded journals & netstat in 1 SSH session (no aggregated client JSONL files found)." -ForegroundColor Yellow
     }
 } elseif (-not $SkipServer) {
     Write-Host "[Server]        Skipped (pass -ServerHost <ip> to also pull Linux relay server & aggregated client logs)." -ForegroundColor Yellow

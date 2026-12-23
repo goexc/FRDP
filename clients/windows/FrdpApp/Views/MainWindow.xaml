@@ -163,8 +163,8 @@
                     </StackPanel>
                     <StackPanel x:Name="PanelConnectHeaderActions" Grid.Column="2" Orientation="Horizontal"
                                 HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
-                        <Button Content="导入连接码" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="OnImportShareCodeClick"/>
-                        <Button Content="+ 手动添加" Style="{StaticResource SecondaryButton}" Click="OnAddHostClick"/>
+                        <Button Content="导入连接码" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnImportShareCodeClick"/>
+                        <Button Content="+ 手动添加" Style="{StaticResource GhostButton}" Click="OnAddHostClick"/>
                     </StackPanel>
                 </Grid>
 
@@ -201,10 +201,11 @@
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="*"/>
                                 <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
-                            <Grid Margin="4,0,4,10">
+                            <Grid Grid.Row="0" Margin="4,0,4,8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
@@ -214,11 +215,36 @@
                                 <TextBlock x:Name="TxtHostCount" Grid.Column="1" FontSize="11.5"
                                            Foreground="{StaticResource TextMuted}" VerticalAlignment="Center"/>
                             </Grid>
-                            <ListBox x:Name="LstHosts" Grid.Row="1" BorderThickness="0" Padding="0" Background="Transparent"
+                            <Grid x:Name="PanelHostSearch" Grid.Row="1" Margin="0,0,0,8">
+                                <TextBox x:Name="TxtHostSearch" MinHeight="30" Padding="9,4,26,4" FontSize="12"
+                                         TextChanged="OnHostSearchChanged"
+                                         ToolTip="按名称、中转地址或代理名快速筛选主机（双击或按 Enter 立即连接）"/>
+                                <TextBlock x:Name="TxtHostSearchPlaceholder" Text="搜索主机名或中转地址..." FontSize="12"
+                                           Foreground="{StaticResource TextMuted}" IsHitTestVisible="False"
+                                           VerticalAlignment="Center" Margin="11,0,0,0"/>
+                                <Button x:Name="BtnClearHostSearch" Content="×" Style="{StaticResource GhostButton}"
+                                        HorizontalAlignment="Right" VerticalAlignment="Center" Padding="6,2" FontSize="13"
+                                        Foreground="{StaticResource TextMuted}" Visibility="Collapsed" Click="OnClearHostSearchClick"/>
+                            </Grid>
+                            <ListBox x:Name="LstHosts" Grid.Row="2" BorderThickness="0" Padding="0" Background="Transparent"
                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
                                      ScrollViewer.CanContentScroll="False"
-                                     SelectionChanged="OnHostSelected" HorizontalContentAlignment="Stretch">
+                                     SelectionChanged="OnHostSelected"
+                                     MouseDoubleClick="OnHostListDoubleClick"
+                                     KeyDown="OnHostListKeyDown"
+                                     HorizontalContentAlignment="Stretch">
+                                <ListBox.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="连接并打开远程桌面 (Enter)" Click="OnConnectAndLaunchClick"/>
+                                        <MenuItem Header="仅建立安全隧道" Click="OnConnectOnlyClick"/>
+                                        <Separator/>
+                                        <MenuItem Header="生成加密连接码..." Click="OnExportSelectedHostClick"/>
+                                        <MenuItem Header="编辑主机信息..." Click="OnEditHostClick"/>
+                                        <Separator/>
+                                        <MenuItem Header="删除此主机" Click="OnDeleteHostClick"/>
+                                    </ContextMenu>
+                                </ListBox.ContextMenu>
                                 <ListBox.ItemContainerStyle>
                                     <Style TargetType="ListBoxItem">
                                         <Setter Property="Padding" Value="0"/>
@@ -252,18 +278,49 @@
                                         <StackPanel>
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="8"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Grid.Column="0" Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5"
+                                                <Ellipse Grid.Column="0" Width="8" Height="8" Margin="0,0,7,0" VerticalAlignment="Center"
+                                                         Fill="{Binding ActiveDotColor}">
+                                                    <Ellipse.Style>
+                                                        <Style TargetType="Ellipse">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsSessionActive}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Ellipse.Style>
+                                                </Ellipse>
+                                                <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5"
                                                            Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"
                                                            VerticalAlignment="Center"/>
-                                                <Border Grid.Column="2" Background="White" BorderBrush="{StaticResource BorderSubtle}"
-                                                        BorderThickness="1" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding DisplayProtocol}" FontSize="10" FontWeight="SemiBold"
-                                                               Foreground="{StaticResource TextSecondary}"/>
-                                                </Border>
+                                                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Border Background="{StaticResource SuccessBg}" BorderBrush="{StaticResource SuccessBorder}"
+                                                            BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,5,0" VerticalAlignment="Center">
+                                                        <Border.Style>
+                                                            <Style TargetType="Border">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsSessionActive}" Value="True">
+                                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </Border.Style>
+                                                        <TextBlock Text="{Binding ActiveStatusLabel}" FontSize="10" FontWeight="SemiBold"
+                                                                   Foreground="{StaticResource SuccessText}"/>
+                                                    </Border>
+                                                    <Border Background="White" BorderBrush="{StaticResource BorderSubtle}"
+                                                            BorderThickness="1" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding DisplayProtocol}" FontSize="10" FontWeight="SemiBold"
+                                                                   Foreground="{StaticResource TextSecondary}"/>
+                                                    </Border>
+                                                </StackPanel>
                                             </Grid>
                                             <TextBlock Text="{Binding DisplayRelay}" FontSize="11.5"
                                                        Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"
@@ -286,7 +343,7 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
 
-                            <Border Grid.Row="2" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,1,0,0"
+                            <Border Grid.Row="3" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,1,0,0"
                                     Margin="0,8,0,0" Padding="0,8,0,0">
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
                                     <Button Content="编辑" Style="{StaticResource GhostButton}" FontSize="12" Padding="8,4" Click="OnEditHostClick"/>
@@ -451,7 +508,9 @@
                                                     VerticalAlignment="Bottom" Click="OnConnectOnlyClick"/>
                                         </Grid>
 
-                                        <CheckBox x:Name="ChkForceRelay" Content="强制仅走公网加密中转（用于测试兜底链路）" Margin="0,0,0,14"/>
+                                        <CheckBox x:Name="ChkForceRelay" Margin="0,0,0,14">
+                                            <TextBlock Text="强制仅走公网加密中转（用于测试兜底链路）" TextWrapping="Wrap"/>
+                                        </CheckBox>
 
                                         <!-- Subtle Telemetry Strip -->
                                         <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
@@ -562,8 +621,10 @@
                                         <TextBlock x:Name="TxtRelayReadySub" FontSize="12" Foreground="#065F46" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
                                     </StackPanel>
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                        <Button x:Name="BtnProbeRelayQuick" Content="检测连通性" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnProbeRelayClick"/>
-                                        <Button Content="修改 / 重部署" Style="{StaticResource GhostButton}" Click="OnExpandRelayFormClick"/>
+                                        <Button x:Name="BtnProbeRelayQuick" Content="检测连通性" Style="{StaticResource SecondaryButton}" Margin="0,0,6,0" Click="OnProbeRelayClick"/>
+                                        <Button Content="修改 / 重部署" Style="{StaticResource GhostButton}" Margin="0,0,2,0" Click="OnExpandRelayFormClick"/>
+                                        <Button x:Name="BtnRemoveLocalRelay" Content="移除记录" Style="{StaticResource GhostButton}" Foreground="{StaticResource TextSecondary}"
+                                                ToolTip="仅从本机保存列表中移除此中转记录（不影响远端服务器）" Click="OnRemoveLocalRelayClick"/>
                                     </StackPanel>
                                 </Grid>
                             </Border>
@@ -606,15 +667,17 @@
                                 <!-- Password Auth -->
                                 <StackPanel x:Name="PanelAuthPassword" Visibility="Collapsed" Margin="0,0,0,12">
                                     <TextBlock Text="SSH 密码（仅内存传输，不落盘）" Style="{StaticResource FieldLabel}"/>
-                                    <PasswordBox x:Name="PwdSshPassword" MaxWidth="360" HorizontalAlignment="Left"/>
+                                    <PasswordBox x:Name="PwdSshPassword" Width="320" MaxWidth="360" HorizontalAlignment="Left"/>
                                 </StackPanel>
 
                                 <!-- Existing Relay Direct Input (for 2nd/3rd host PCs) -->
                                 <StackPanel x:Name="PanelManualRelay" Visibility="Collapsed" Margin="0,0,0,12">
                                     <Grid Margin="0,0,0,10">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="110"/>
-                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="10"/>
+                                            <ColumnDefinition Width="92"/>
+                                            <ColumnDefinition Width="10"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0">
@@ -622,6 +685,13 @@
                                             <TextBox x:Name="TxtManualRelayPort" Text="7100"/>
                                         </StackPanel>
                                         <StackPanel Grid.Column="2">
+                                            <TextBlock Text="默认协议" Style="{StaticResource FieldLabel}"/>
+                                            <ComboBox x:Name="CmbManualRelayProto" SelectedIndex="0">
+                                                <ComboBoxItem Content="quic"/>
+                                                <ComboBoxItem Content="tcp"/>
+                                            </ComboBox>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="4">
                                             <TextBlock Text="中转认证 Token" Style="{StaticResource FieldLabel}"/>
                                             <PasswordBox x:Name="PwdManualRelayToken"/>
                                         </StackPanel>
@@ -700,9 +770,10 @@
                                                 BorderThickness="1" CornerRadius="8" Padding="11,9" Margin="0,0,0,12">
                                             <StackPanel>
                                                 <CheckBox x:Name="ChkDeployTelemetry"
-                                                          Content="开启全链路协议观测与服务端日志汇聚（排障模式，默认关闭）"
                                                           FontWeight="Medium"
-                                                          Checked="OnDeployTelemetryOptionChanged" Unchecked="OnDeployTelemetryOptionChanged"/>
+                                                          Checked="OnDeployTelemetryOptionChanged" Unchecked="OnDeployTelemetryOptionChanged">
+                                                    <TextBlock Text="开启全链路协议观测与服务端日志汇聚（排障模式，默认关闭）" TextWrapping="Wrap"/>
+                                                </CheckBox>
                                                 <StackPanel x:Name="PanelDeployTelemetryPort" Visibility="Collapsed" Margin="22,8,0,0">
                                                     <Grid Margin="0,0,0,4">
                                                         <Grid.ColumnDefinitions>
@@ -867,8 +938,8 @@
                                     <TextBlock x:Name="TxtShareSummaryLine" FontSize="12" Foreground="#1D4ED8" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <Button Content="生成加密连接码" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="OnGenerateShareCodeClick"/>
-                                    <Button x:Name="BtnToggleDetailsDrawer" Content="查看连接信息" Style="{StaticResource SecondaryButton}" Click="OnToggleDetailsDrawerClick"/>
+                                    <Button x:Name="BtnGenerateShareCode" Content="生成加密连接码" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnGenerateShareCodeClick"/>
+                                    <Button x:Name="BtnToggleDetailsDrawer" Content="查看连接信息" Style="{StaticResource GhostButton}" Click="OnToggleDetailsDrawerClick"/>
                                 </StackPanel>
                             </Grid>
 
@@ -943,9 +1014,10 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <CheckBox x:Name="ChkLegalNoticeOnRemote" Grid.Column="0"
-                                          Content="被远控期间启用 Windows 登录前提示（LegalNoticeText）"
                                           FontWeight="Medium" VerticalAlignment="Center"
-                                          Checked="OnLegalNoticeToggleChanged" Unchecked="OnLegalNoticeToggleChanged"/>
+                                          Checked="OnLegalNoticeToggleChanged" Unchecked="OnLegalNoticeToggleChanged">
+                                    <TextBlock Text="被远控期间启用 Windows 登录前提示（LegalNoticeText）" TextWrapping="Wrap"/>
+                                </CheckBox>
                                 <Border x:Name="PillLegalNoticeState" Grid.Column="2" Background="{StaticResource NeutralPillBg}"
                                         CornerRadius="10" Padding="9,3" VerticalAlignment="Center">
                                     <TextBlock x:Name="TxtPillLegalNoticeState" Text="未开启" FontSize="11" FontWeight="SemiBold"
@@ -1035,18 +1107,24 @@
                             <CheckBox x:Name="ChkAutoStart" Content="开机自动启动 FRDP 客户端" FontWeight="Medium"
                                       Checked="OnAutoStartOptionChanged" Unchecked="OnAutoStartOptionChanged"/>
 
-                            <CheckBox x:Name="ChkStartMinimized" Content="开机自启时静默最小化到系统托盘（不弹出主窗口）"
+                            <CheckBox x:Name="ChkStartMinimized"
                                       Margin="24,4,0,12" IsChecked="True" IsEnabled="False"
-                                      Checked="OnAutoStartOptionChanged" Unchecked="OnAutoStartOptionChanged"/>
+                                      Checked="OnAutoStartOptionChanged" Unchecked="OnAutoStartOptionChanged">
+                                <TextBlock Text="开机自启时静默最小化到系统托盘（不弹出主窗口）" TextWrapping="Wrap"/>
+                            </CheckBox>
 
                             <Border Height="1" Background="{StaticResource BorderSubtle}" Margin="0,2,0,12"/>
 
-                            <CheckBox x:Name="ChkMinimizeToTray" Content="点击窗口关闭按钮 (×) 时最小化到托盘继续运行（推荐，防止误断远程隧道）"
-                                      IsChecked="True" Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
+                            <CheckBox x:Name="ChkMinimizeToTray"
+                                      IsChecked="True" Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged">
+                                <TextBlock Text="点击窗口关闭按钮 (×) 时最小化到托盘继续运行（推荐，防止误断远程隧道）" TextWrapping="Wrap"/>
+                            </CheckBox>
 
-                            <CheckBox x:Name="ChkNotifyRemoteOnUnlock" Content="本地解锁或接管桌面时，通过系统通知提醒离席期间的被控记录（推荐）"
+                            <CheckBox x:Name="ChkNotifyRemoteOnUnlock"
                                       IsChecked="True" Margin="0,4,0,4"
-                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
+                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged">
+                                <TextBlock Text="本地解锁或接管桌面时，通过系统通知提醒离席期间的被控记录（推荐）" TextWrapping="Wrap"/>
+                            </CheckBox>
 
                             <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
                                     BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,12,0,0">
@@ -1224,14 +1302,18 @@
                             </StackPanel>
 
                             <CheckBox x:Name="ChkAutoDisconnectOnMstscExit"
-                                      Content="关闭远程桌面窗口 (mstsc) 后自动断开隧道（15 秒宽限期，防止后台长期挂起）"
                                       IsChecked="True" Margin="0,0,0,8"
-                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
+                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged">
+                                <TextBlock Text="关闭远程桌面窗口 (mstsc) 后自动断开隧道（15 秒宽限期，防止后台长期挂起）" TextWrapping="Wrap"/>
+                            </CheckBox>
 
                             <CheckBox x:Name="ChkTelemetryUpload"
-                                      Content="排障模式：本机作为主控端和被控端时，均自动向中转服务端汇聚脱敏诊断日志（零密钥，需中转已开启汇聚口）"
-                                      IsChecked="False" Margin="0,0,0,12"
-                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged"/>
+                                      IsChecked="False" Margin="0,0,0,6"
+                                      Checked="OnPreferenceChanged" Unchecked="OnPreferenceChanged">
+                                <TextBlock Text="排障模式：本机作为主控端和被控端时，均自动向中转服务端汇聚脱敏诊断日志（零密钥，需中转已开启汇聚口）" TextWrapping="Wrap"/>
+                            </CheckBox>
+
+                            <TextBlock x:Name="TxtTelemetryFeedback" Visibility="Collapsed" FontSize="12" Margin="22,0,0,10" TextWrapping="Wrap"/>
 
                             <TextBlock Text="远程桌面本地资源共享（默认关闭智能卡 / Windows Hello / WebAuthn）" Style="{StaticResource FieldLabel}"/>
                             <WrapPanel Margin="0,0,0,12">
@@ -1285,6 +1367,11 @@
                         <TextBlock Text="所有密码、Token 与访问密钥均已自动脱敏。" Style="{StaticResource PageSubtitle}" TextWrapping="Wrap"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <ComboBox x:Name="CmbLogFilter" Width="118" MinHeight="32" Margin="0,0,8,0" SelectedIndex="0" SelectionChanged="OnLogFilterChanged">
+                            <ComboBoxItem Content="全部日志" Tag="all"/>
+                            <ComboBoxItem Content="警告与错误" Tag="warn"/>
+                        </ComboBox>
+                        <CheckBox x:Name="ChkLogAutoScroll" Content="自动滚动" IsChecked="True" VerticalAlignment="Center" Margin="0,0,10,0"/>
                         <Button Content="打开诊断目录" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnOpenDiagnosticsLogsClick"/>
                         <Button Content="复制日志" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnCopyLogsClick"/>
                         <Button Content="清空" Style="{StaticResource SecondaryButton}" Click="OnClearLogsClick"/>

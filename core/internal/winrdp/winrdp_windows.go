@@ -25,7 +25,63 @@ const (
 	regRDPTcpPath     = `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`
 	regTSPolicyPath   = `SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services`
 	regLsaPath        = `SYSTEM\CurrentControlSet\Control\Lsa`
+	regCurrentVerPath = `SOFTWARE\Microsoft\Windows NT\CurrentVersion`
 )
+
+var (
+	modSlc                         = windows.NewLazySystemDLL("slc.dll")
+	procSLGetWindowsInformationDwd = modSlc.NewProc("SLGetWindowsInformationDWORD")
+)
+
+func checkRDPHostLicenseAndPolicy() error {
+	// 1. Check Windows Software Licensing policy (returns 0 on Windows Home editions where termsrv refuses to listen).
+	if err := procSLGetWindowsInformationDwd.Find(); err == nil {
+		if namePtr, perr := windows.UTF16PtrFromString("TerminalServices-RemoteConnectionManager-AllowRemoteConnections"); perr == nil {
+			var allowed uint32
+			r, _, _ := procSLGetWindowsInformationDwd.Call(
+				uintptr(unsafe.Pointer(namePtr)),
+				uintptr(unsafe.Pointer(&allowed)),
+			)
+			if r == 0 && allowed == 0 {
+				return fmt.Errorf("当前 Windows 版本（如家庭版 Home）不支持作为原生远程桌面被控主机（系统授权禁止 TermService 监听 3389），请升级至专业版/企业版/工作站版")
+			}
+		}
+	} else {
+		// Fallback to EditionID registry check if slc.dll is unavailable.
+		if k, err := registry.OpenKey(registry.LOCAL_MACHINE, regCurrentVerPath, registry.QUERY_VALUE); err == nil {
+			edition, _, gerr := k.GetStringValue("EditionID")
+			_ = k.Close()
+			if gerr == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(edition)), "core") {
+				return fmt.Errorf("检测到当前系统为 Windows 家庭版 (%s)，微软未授权家庭版开启原生远程桌面主机服务（TermService 不会监听 3389）", edition)
+			}
+		}
+	}
+
+	// 2. Check Group Policy override (takes precedence over Control\Terminal Server).
+	if gpoDeny, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "fDenyTSConnections"); ok && gpoDeny == 1 {
+		return fmt.Errorf("检测到组策略强制禁用了远程桌面（HKLM\\%s\\fDenyTSConnections=1），请先在组策略编辑器中解除该限制", regTSPolicyPath)
+	}
+	return nil
+}
+
+func waitLocalRDPListening(port int, timeout time.Duration) bool {
+	if port <= 0 || port > 65535 {
+		port = 3389
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	deadline := time.Now().Add(timeout)
+	for {
+		c, err := net.DialTimeout("tcp", addr, 400*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
 
 // IsForceGuestEnabled reports whether LSA "forceguest" is set to 1 (Guest-only LAN sharing model).
 func IsForceGuestEnabled() bool {
@@ -70,8 +126,14 @@ func Inspect() Status {
 	if v, ok := readDWORD(registry.LOCAL_MACHINE, regTermServerPath, "fDenyTSConnections"); ok {
 		st.RDPEnabled = (v == 0)
 	}
+	if gpoDeny, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "fDenyTSConnections"); ok {
+		st.RDPEnabled = (gpoDeny == 0)
+	}
 	if v, ok := readDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "UserAuthentication"); ok {
 		st.NLAEnabled = (v == 1)
+	}
+	if gpoNLA, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "UserAuthentication"); ok {
+		st.NLAEnabled = (gpoNLA == 1)
 	}
 	st.ForceGuestEnabled = IsForceGuestEnabled()
 	if v, ok := readDWORD(registry.LOCAL_MACHINE, regTSPolicyPath, "AVCHardwareEncodePreferred"); ok {
@@ -99,6 +161,10 @@ func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) (ConfigureRes
 	}
 
 	if enableRDP {
+		// 0. Reject Windows Home editions and Group Policy blocks upfront rather than reporting false success.
+		if err := checkRDPHostLicenseAndPolicy(); err != nil {
+			return res, err
+		}
 		// 1. Enable Remote Desktop (fDenyTSConnections = 0)
 		if err := writeDWORD(registry.LOCAL_MACHINE, regTermServerPath, "fDenyTSConnections", 0); err != nil {
 			return res, fmt.Errorf("开启远程桌面失败: %w", err)
@@ -122,9 +188,13 @@ func Configure(enableRDP bool, enableH264 bool, enableAVC444 bool) (ConfigureRes
 				_ = writeDWORD(registry.LOCAL_MACHINE, regRDPTcpPath, "SecurityLayer", nextLayer)
 			}
 		}
-		// 3. Ensure TermService is Auto-Start and Running
+		// 3. Ensure TermService is Auto-Start, Running, and actually listening on 127.0.0.1:<rdpPort>.
 		if err := ensureTermServiceRunning(); err != nil {
 			return res, fmt.Errorf("启动 TermService 失败: %w", err)
+		}
+		rdpPort := QueryRDPPort()
+		if !waitLocalRDPListening(rdpPort, 3*time.Second) {
+			return res, fmt.Errorf("TermService 已启动，但本地 127.0.0.1:%d 未检测到 RDP 监听（请确认当前 Windows 版本支持远程桌面被控且端口未被占用）", rdpPort)
 		}
 		// Note: Because FRP forwards strictly over 127.0.0.1:3389, we intentionally do NOT open
 		// external public firewall rules for 3389 unless already configured by the user.
@@ -185,21 +255,28 @@ func writeDWORD(root registry.Key, path, name string, val uint32) error {
 }
 
 func isServiceRunning(name string) bool {
-	m, err := mgr.Connect()
+	// Use read-only SCM permissions so standard (non-admin) users accurately detect TermService.
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return false
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(name)
+	defer windows.CloseServiceHandle(scm)
+
+	svcNamePtr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return false
 	}
-	defer s.Close()
-	st, err := s.Query()
+	s, err := windows.OpenService(scm, svcNamePtr, windows.SERVICE_QUERY_STATUS)
 	if err != nil {
 		return false
 	}
-	return st.State == svc.Running
+	defer windows.CloseServiceHandle(s)
+
+	var status windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(s, &status); err != nil {
+		return false
+	}
+	return status.CurrentState == windows.SERVICE_RUNNING
 }
 
 func ensureTermServiceRunning() error {
@@ -215,8 +292,8 @@ func ensureTermServiceRunning() error {
 	defer s.Close()
 
 	cfg, err := s.Config()
-	if err == nil && cfg.StartType == mgr.StartDisabled {
-		cfg.StartType = mgr.StartManual
+	if err == nil && cfg.StartType != mgr.StartAutomatic {
+		cfg.StartType = mgr.StartAutomatic
 		_ = s.UpdateConfig(cfg)
 	}
 	st, err := s.Query()
@@ -226,10 +303,28 @@ func ensureTermServiceRunning() error {
 	if st.State == svc.Running {
 		return nil
 	}
-	if err := s.Start(); err != nil {
-		return err
+	if st.State == svc.StopPending {
+		stopDeadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(stopDeadline) {
+			time.Sleep(300 * time.Millisecond)
+			st, err = s.Query()
+			if err != nil {
+				return err
+			}
+			if st.State == svc.Stopped || st.State == svc.Running {
+				break
+			}
+		}
+		if st.State == svc.Running {
+			return nil
+		}
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	if st.State != svc.StartPending {
+		if err := s.Start(); err != nil {
+			return err
+		}
+	}
+	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err = s.Query()
 		if err == nil && st.State == svc.Running {
@@ -302,6 +397,9 @@ func inspectInterfaces() (ips []string, tunAdapters []string) {
 			strings.Contains(nameLower, "mihomo") ||
 			strings.Contains(nameLower, "wintun") ||
 			strings.Contains(nameLower, "sing-box") ||
+			strings.Contains(nameLower, "flclash") ||
+			strings.Contains(nameLower, "nekoray") ||
+			strings.Contains(nameLower, "v2ray") ||
 			strings.Contains(nameLower, "tun")
 
 		for _, a := range addrs {
@@ -314,10 +412,11 @@ func inspectInterfaces() (ips []string, tunAdapters []string) {
 				continue
 			}
 			ipStr := v4.String()
-			if strings.HasPrefix(ipStr, "198.18.") {
+			isFakeTunIP := v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+			if isFakeTunIP || (v4[0] == 172 && v4[1] == 19) {
 				isTun = true
 			}
-			if !strings.HasPrefix(ipStr, "169.254.") {
+			if !strings.HasPrefix(ipStr, "169.254.") && !isFakeTunIP {
 				ips = append(ips, fmt.Sprintf("%s (%s)", ipStr, iface.Name))
 			}
 		}

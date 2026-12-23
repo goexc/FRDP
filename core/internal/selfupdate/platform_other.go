@@ -4,13 +4,10 @@ package selfupdate
 
 import (
 	"errors"
-	"os/exec"
 	"time"
 )
 
-func configureHiddenWindow(_ *exec.Cmd) {}
-
-func waitForProcessExit(_ int, _, _ time.Duration) error {
+func waitForProcessExitWithIdentity(_ int, _ int64, _ string, _, _ time.Duration) error {
 	return nil
 }
 

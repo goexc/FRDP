@@ -151,10 +151,13 @@ ATTR_OTHER_ADDRESS = 0x802C
 
 DEFAULT_RATE_PER_SEC = 5.0
 DEFAULT_BURST = 20.0
+DEFAULT_GLOBAL_RATE_PER_SEC = 500.0
+DEFAULT_GLOBAL_BURST = 2000.0
 DEFAULT_MAX_IPS = 4096
 DEFAULT_IDLE_TTL = 60.0
 DEFAULT_CLEANUP_INTERVAL = 30.0
 DEFAULT_STATS_INTERVAL = 60.0
+MAX_PACKETS_PER_TICK = 256
 
 
 class StunWindowStats:
@@ -223,9 +226,11 @@ class PerIPRateLimiter:
 
     def _evict_stale(self, now: float) -> None:
         self._last_cleanup = now
-        stale = [ip for ip, item in self._buckets.items() if (now - item[1]) >= self.idle_ttl]
-        for ip in stale:
-            del self._buckets[ip]
+        while self._buckets:
+            oldest_ip, item = next(iter(self._buckets.items()))
+            if (now - item[1]) < self.idle_ttl:
+                break
+            del self._buckets[oldest_ip]
 
     def allow(self, ip: str, now: Optional[float] = None) -> bool:
         if now is None:
@@ -253,6 +258,35 @@ class PerIPRateLimiter:
 
         self._buckets[ip] = (tokens - 1.0, now)
         return True
+
+
+class GlobalTokenBucket:
+    """Global anti-amplification rate limiter capping total UDP STUN responses across all source IPs."""
+
+    def __init__(self, rate: float = DEFAULT_GLOBAL_RATE_PER_SEC, burst: float = DEFAULT_GLOBAL_BURST) -> None:
+        self.rate = max(1.0, float(rate))
+        self.burst = max(1.0, float(burst))
+        self._tokens = self.burst
+        self._last_ts = time.monotonic()
+
+    def allow(self, now: Optional[float] = None) -> bool:
+        if now is None:
+            now = time.monotonic()
+        elapsed = now - self._last_ts
+        if elapsed > 0.0:
+            self._tokens = min(self.burst, self._tokens + elapsed * self.rate)
+            self._last_ts = now
+        if self._tokens < 1.0:
+            return False
+        self._tokens -= 1.0
+        return True
+
+
+def is_valid_binding_request_header(data: bytes) -> bool:
+    if len(data) < 20 or len(data) > 1280:
+        return False
+    msg_type, msg_len, cookie = struct.unpack("!HHI", data[:8])
+    return msg_type == BINDING_REQUEST and cookie == MAGIC_COOKIE and (msg_len % 4) == 0 and (20 + msg_len) == len(data)
 
 
 def pack_ipv4_attr(attr_type: int, ip_bytes: bytes, port: int, xor: bool = False) -> bytes:
@@ -399,6 +433,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_stop)
 
     limiter = PerIPRateLimiter(rate=args.rate, burst=args.burst, max_entries=args.max_ips)
+    global_limiter = GlobalTokenBucket()
     stats = StunWindowStats(max_ips=args.max_ips)
     last_stats_flush = time.monotonic()
     sock_primary = bind_udp(args.listen, args.port)
@@ -420,7 +455,8 @@ def main() -> int:
             for key, _ in events:
                 sock = key.fileobj
                 other_port, is_primary = key.data
-                while True:
+                # Bound per-tick drain so a flood on sock_primary cannot starve sock_alt, SIGTERM, or stats flush.
+                for _ in range(MAX_PACKETS_PER_TICK):
                     try:
                         data, addr = sock.recvfrom(2048)
                     except BlockingIOError:
@@ -431,8 +467,12 @@ def main() -> int:
                         stats.primary_reqs += 1
                     else:
                         stats.alt_reqs += 1
+                    # Validate STUN header BEFORE touching per-IP LRU table so 1-byte spoofed garbage cannot evict throttled IPs.
+                    if not is_valid_binding_request_header(data):
+                        stats.malformed += 1
+                        continue
                     stats.note_ip(addr[0])
-                    if not limiter.allow(addr[0]):
+                    if not global_limiter.allow() or not limiter.allow(addr[0]):
                         stats.rate_limited += 1
                         continue
                     resp = build_binding_response(data, addr[0], addr[1], public_ip_bytes, other_port)
@@ -467,9 +507,9 @@ if __name__ == "__main__":
 // RenderStunSystemdUnit generates an isolated hardened systemd unit for frdp-stun.service
 // running under the unprivileged frp-rdp user.
 func RenderStunSystemdUnit(python3Path, publicIP string, stunPort, stunAltPort int) (string, error) {
-	py := strings.TrimSpace(python3Path)
-	if !strings.HasPrefix(py, "/") || strings.ContainsAny(py, " \t\r\n'\"\\;") {
-		return "", fmt.Errorf("无效的 python3 路径: %q", python3Path)
+	py, err := ValidateRemotePython3Path(python3Path)
+	if err != nil {
+		return "", err
 	}
 	ip := net.ParseIP(strings.TrimSpace(publicIP))
 	if ip == nil || ip.To4() == nil {
@@ -492,6 +532,8 @@ ExecStart=%s -u %s --public-ip %s --port %d --alt-port %d
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=4096
+TasksMax=16
+MemoryMax=64M
 OOMScoreAdjust=-500
 NoNewPrivileges=true
 PrivateTmp=true
@@ -507,6 +549,9 @@ WantedBy=multi-user.target
 func doProbeStunBinding(conn *net.UDPConn, client *stun.Client, target *net.UDPAddr, timeout time.Duration, maxAttempts int) (stun.BindingResponse, error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
 	}
 	tx, err := stun.NewBindingTransaction(target)
 	if err != nil {
@@ -539,6 +584,9 @@ func doProbeStunBinding(conn *net.UDPConn, client *stun.Client, target *net.UDPA
 		if !errors.As(err, &netErr) || !netErr.Timeout() {
 			return stun.BindingResponse{}, err
 		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("stun probe timeout")
 	}
 	return stun.BindingResponse{}, lastErr
 }

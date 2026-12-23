@@ -4,6 +4,7 @@ package hostsvc
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,10 +12,42 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/frdp/core/internal/schema"
 )
+
+func withCrossProcessHostMutex(enabled bool, fn func() error) error {
+	if !enabled {
+		return fn()
+	}
+	var h windows.Handle
+	for _, name := range []string{`Global\FRDP_HostState_v1`, `Local\FRDP_HostState_v1`} {
+		ptr, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			continue
+		}
+		handle, err := windows.CreateMutex(nil, false, ptr)
+		if handle != 0 {
+			h = handle
+			break
+		}
+		if err == nil {
+			break
+		}
+	}
+	if h == 0 {
+		return fn()
+	}
+	defer windows.CloseHandle(h)
+
+	ev, err := windows.WaitForSingleObject(h, 5000)
+	if err == nil && (ev == windows.WAIT_OBJECT_0 || ev == uint32(windows.WAIT_ABANDONED)) {
+		defer windows.ReleaseMutex(h)
+	}
+	return fn()
+}
 
 const (
 	regPoliciesSystemPath  = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
@@ -100,19 +133,25 @@ func (g *LegalNoticeGuard) Sync(enabled bool, sessions []schema.ActiveRemoteSess
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if !enabled || len(sessions) == 0 {
-		err := g.restoreLocked()
-		return g.active, err
-	}
-	err := g.applyLocked(sessions)
-	return g.active, err
+	useGlobalMutex := strings.EqualFold(filepath.Clean(g.backupPath), filepath.Clean(LegalNoticeBackupPath()))
+	var syncErr error
+	_ = withCrossProcessHostMutex(useGlobalMutex, func() error {
+		if !enabled || len(sessions) == 0 {
+			syncErr = g.restoreLocked()
+		} else {
+			syncErr = g.applyLocked(sessions)
+		}
+		return nil
+	})
+	return g.active, syncErr
 }
 
 // Restore restores the backed-up LegalNotice policy (or clears stale FRDP notice if backup is missing).
 func (g *LegalNoticeGuard) Restore() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.restoreLocked()
+	useGlobalMutex := strings.EqualFold(filepath.Clean(g.backupPath), filepath.Clean(LegalNoticeBackupPath()))
+	return withCrossProcessHostMutex(useGlobalMutex, g.restoreLocked)
 }
 
 // RestoreLegalNoticeIfBackedUp cleans up any FRDP-applied LegalNotice on uninstall or disabling.
@@ -133,15 +172,31 @@ func (g *LegalNoticeGuard) loadBackupLocked() (*legalNoticeBackup, error) {
 }
 
 func (g *LegalNoticeGuard) saveBackupLocked(b legalNoticeBackup) error {
-	if err := os.MkdirAll(filepath.Dir(g.backupPath), 0o700); err != nil {
+	dir := filepath.Dir(g.backupPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := g.backupPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "legal-notice-backup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if g.hardenFn != nil {
@@ -160,6 +215,11 @@ func (g *LegalNoticeGuard) saveBackupLocked(b legalNoticeBackup) error {
 func (g *LegalNoticeGuard) applyLocked(sessions []schema.ActiveRemoteSession) error {
 	backup, err := g.loadBackupLocked()
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			// Refuse to overwrite an existing unreadable/corrupt backup file so a pre-existing
+			// enterprise GPO LegalNotice can never be silently destroyed.
+			return fmt.Errorf("读取已有 LegalNotice 备份文件失败（拒绝覆写原策略）: %w", err)
+		}
 		// Create initial backup from current registry BEFORE FRDP modifies it.
 		curCap, capExists, curTxt, txtExists, rerr := g.store.Read()
 		if rerr != nil {
@@ -215,6 +275,11 @@ func (g *LegalNoticeGuard) restoreLocked() error {
 		g.active = false
 		g.lastBody = ""
 		return nil
+	}
+	if berr != nil && !errors.Is(berr, os.ErrNotExist) {
+		// Never treat permission/sharing/JSON errors as "no backup" — doing so would erase
+		// a pre-existing enterprise LegalNotice policy with empty strings!
+		return fmt.Errorf("读取 LegalNotice 原值备份失败，已跳过清空以保护原系统策略: %w", berr)
 	}
 
 	// No backup file exists: still check for a stale FRDP-owned notice to guarantee zero residue.

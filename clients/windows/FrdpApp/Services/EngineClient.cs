@@ -30,8 +30,11 @@ public sealed class EngineClient : IDisposable
     private readonly JobObject _jobObject = new();
     private Process? _activeVisitor;
     private StreamWriter? _visitorStdin;
+    private Task? _activeVisitorExitTask;
     private readonly object _visitorLock = new();
+    private readonly object _visitorProcLifecycleLock = new();
     private bool _disposed;
+    private const int VisitorGracefulStopTimeoutMs = 3500;
 
     public string EnginePath { get; }
 
@@ -74,17 +77,23 @@ public sealed class EngineClient : IDisposable
     private static string ResolveEnginePath()
     {
         string baseDir = AppContext.BaseDirectory;
-        string[] candidates =
+        string primary = Path.Combine(baseDir, "frdp-engine.exe");
+        if (File.Exists(primary)) return primary;
+
+#if DEBUG
+        // Parent-directory fallbacks are strictly limited to Debug IDE builds to prevent
+        // binary planting from user-writable ancestor folders (e.g. C:\dist) in Release builds.
+        string[] devCandidates =
         [
-            Path.Combine(baseDir, "frdp-engine.exe"),
             Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "..", "dist", "FRDP-Windows-x64", "frdp-engine.exe")),
             Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "dist", "FRDP-Windows-x64", "frdp-engine.exe")),
         ];
-        foreach (string c in candidates)
+        foreach (string c in devCandidates)
         {
             if (File.Exists(c)) return c;
         }
-        return Path.Combine(baseDir, "frdp-engine.exe");
+#endif
+        return primary;
     }
 
     public async Task<EngineCommandResult> RunCommandAsync(
@@ -199,7 +208,12 @@ public sealed class EngineClient : IDisposable
         {
             lock (_visitorLock)
             {
-                return _activeVisitor is not null && !_activeVisitor.HasExited;
+                if (_activeVisitor is null) return false;
+                lock (_visitorProcLifecycleLock)
+                {
+                    try { return !_activeVisitor.HasExited; }
+                    catch { return false; }
+                }
             }
         }
     }
@@ -209,8 +223,29 @@ public sealed class EngineClient : IDisposable
         Action<EngineEvent> onEvent,
         Action<int> onExited)
     {
-        StopVisitor();
+        StopVisitor(waitSynchronously: true);
+        StartVisitorCore(visitorRequest, onEvent, onExited);
+    }
 
+    public async Task StartVisitorAsync(
+        object visitorRequest,
+        Action<EngineEvent> onEvent,
+        Action<int> onExited,
+        Func<bool>? shouldContinue = null)
+    {
+        await StopVisitorAsync().ConfigureAwait(false);
+        if (_disposed || (shouldContinue is not null && !shouldContinue()))
+        {
+            return;
+        }
+        StartVisitorCore(visitorRequest, onEvent, onExited);
+    }
+
+    private void StartVisitorCore(
+        object visitorRequest,
+        Action<EngineEvent> onEvent,
+        Action<int> onExited)
+    {
         if (!File.Exists(EnginePath))
         {
             onEvent(new EngineEvent { Type = "error", Message = $"未找到核心引擎: {EnginePath}" });
@@ -262,13 +297,7 @@ public sealed class EngineClient : IDisposable
             return;
         }
 
-        lock (_visitorLock)
-        {
-            _activeVisitor = proc;
-            _visitorStdin = proc.StandardInput;
-        }
-
-        _ = Task.Run(async () =>
+        Task exitTask = Task.Run(async () =>
         {
             try
             {
@@ -312,20 +341,39 @@ public sealed class EngineClient : IDisposable
                     {
                         _activeVisitor = null;
                         _visitorStdin = null;
+                        _activeVisitorExitTask = null;
                     }
                 }
-                try { proc.Dispose(); } catch { }
+                lock (_visitorProcLifecycleLock)
+                {
+                    try { proc.Dispose(); } catch { }
+                }
             }
         });
+
+        lock (_visitorLock)
+        {
+            _activeVisitor = proc;
+            _visitorStdin = proc.StandardInput;
+            _activeVisitorExitTask = exitTask;
+        }
     }
 
     public void SendVisitorTelemetryEvent(object telemetryEvent)
     {
         lock (_visitorLock)
         {
-            if (_activeVisitor is null || _activeVisitor.HasExited || _visitorStdin is null)
+            if (_activeVisitor is null || _visitorStdin is null)
             {
                 return;
+            }
+            lock (_visitorProcLifecycleLock)
+            {
+                try
+                {
+                    if (_activeVisitor.HasExited) return;
+                }
+                catch { return; }
             }
             try
             {
@@ -339,59 +387,106 @@ public sealed class EngineClient : IDisposable
         }
     }
 
-    public void StopVisitor(bool waitSynchronously = false)
+    private (Process? proc, StreamWriter? stdin, Task? exitTask) DetachActiveVisitor()
     {
-        Process? proc;
-        StreamWriter? stdin;
         lock (_visitorLock)
         {
-            proc = _activeVisitor;
-            stdin = _visitorStdin;
+            var res = (_activeVisitor, _visitorStdin, _activeVisitorExitTask);
             _activeVisitor = null;
             _visitorStdin = null;
+            _activeVisitorExitTask = null;
+            return res;
         }
+    }
 
-        if (proc is null) return;
+    private static void SendStopSignal(StreamWriter? stdin)
+    {
+        if (stdin is null) return;
         try
         {
-            if (stdin is not null)
-            {
-                stdin.WriteLine("stop");
-                stdin.Flush();
-                stdin.Close();
-            }
+            stdin.WriteLine("stop");
+            stdin.Flush();
+            stdin.Close();
         }
         catch { }
+    }
 
-        if (waitSynchronously)
+    private void ForceKillVisitorSafe(Process proc)
+    {
+        lock (_visitorProcLifecycleLock)
         {
             try
             {
-                if (!proc.WaitForExit(1500))
-                {
-                    proc.Kill(entireProcessTree: true);
-                }
+                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
             }
             catch { }
+        }
+    }
+
+    public async Task StopVisitorAsync()
+    {
+        var (proc, stdin, exitTask) = DetachActiveVisitor();
+        if (proc is null) return;
+
+        SendStopSignal(stdin);
+
+        if (exitTask is not null)
+        {
+            var completed = await Task.WhenAny(exitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
+            if (!ReferenceEquals(completed, exitTask))
+            {
+                ForceKillVisitorSafe(proc);
+                await Task.WhenAny(exitTask, Task.Delay(1000)).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            ForceKillVisitorSafe(proc);
+        }
+    }
+
+    public void StopVisitor(bool waitSynchronously = false)
+    {
+        var (proc, stdin, exitTask) = DetachActiveVisitor();
+        if (proc is null) return;
+
+        SendStopSignal(stdin);
+
+        if (waitSynchronously)
+        {
+            if (exitTask is not null)
+            {
+                if (!exitTask.Wait(VisitorGracefulStopTimeoutMs))
+                {
+                    ForceKillVisitorSafe(proc);
+                    try { exitTask.Wait(1000); } catch { }
+                }
+            }
+            else
+            {
+                ForceKillVisitorSafe(proc);
+            }
             return;
         }
 
-        // Wait & fallback-kill off the UI thread so Disconnect / Host switching never freezes WPF.
+        // Wait & fallback-kill off the UI thread so Disconnect never freezes WPF.
         // Ownership of proc.Dispose() stays exclusively with the stdout reader task's finally block.
         _ = Task.Run(async () =>
         {
             try
             {
-                using var cts = new CancellationTokenSource(1500);
-                await proc.WaitForExitAsync(cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                try
+                if (exitTask is not null)
                 {
-                    if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+                    var completed = await Task.WhenAny(exitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
+                    if (!ReferenceEquals(completed, exitTask))
+                    {
+                        ForceKillVisitorSafe(proc);
+                    }
                 }
-                catch { }
+                else
+                {
+                    ForceKillVisitorSafe(proc);
+                }
             }
             catch { }
         });

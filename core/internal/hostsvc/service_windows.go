@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -48,11 +47,7 @@ func SetEngineVersion(ver string) {
 }
 
 func DataDir() string {
-	pd := os.Getenv("ProgramData")
-	if pd == "" {
-		pd = `C:\ProgramData`
-	}
-	return filepath.Join(pd, "FRDP")
+	return filepath.Join(resolveProgramDataDir(), "FRDP")
 }
 
 func ConfigFilePath() string {
@@ -134,7 +129,7 @@ func SyncServiceBinary(newExePath string, healthCheckWait time.Duration) (synced
 	defer s.Close()
 
 	st, qerr := s.Query()
-	wasRunning := qerr == nil && st.State == svc.Running
+	wasRunning := qerr == nil && (st.State == svc.Running || st.State == svc.StartPending)
 
 	dstExe := InstalledExePath()
 	newHash, err := FileSHA256(newExePath)
@@ -254,6 +249,7 @@ func LoadConfig() (schema.LocalHostServiceConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
+	defer clear(raw)
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, err
 	}
@@ -302,6 +298,7 @@ func SaveConfig(cfg schema.LocalHostServiceConfig) error {
 	if err != nil {
 		return err
 	}
+	defer clear(raw)
 	if err := dpapi.WriteProtectedFile(ConfigFilePath(), raw, true); err != nil {
 		return err
 	}
@@ -620,28 +617,58 @@ func installOrRestartService(srcExe string) error {
 
 	// Stop existing service before replacing executable binary.
 	existing, openErr := m.OpenService(ServiceName)
+	wasRunning := false
 	if openErr == nil {
+		if st, qerr := existing.Query(); qerr == nil {
+			wasRunning = st.State == svc.Running || st.State == svc.StartPending
+		}
 		stopServiceWait(existing)
 	}
 
 	dstExe := InstalledExePath()
 	samePath := strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(dstExe))
-	if !samePath {
-		if err := copyFileAtomic(srcExe, dstExe); err != nil {
+	backupExe := dstExe + ".install.bak"
+	hasBackup := false
+
+	rollbackBinary := func(cause error) error {
+		if hasBackup {
 			if existing != nil {
-				_ = existing.Close()
+				stopServiceWait(existing)
 			}
-			return fmt.Errorf("复制服务可执行文件到 %s 失败: %w", dstExe, err)
+			if rerr := copyFileAtomicWithRetry(backupExe, dstExe, 5*time.Second); rerr == nil {
+				_ = hardenFileACL(dstExe)
+				_ = os.Remove(backupExe)
+				if wasRunning && existing != nil {
+					_ = startAndWaitRunning(existing, 12*time.Second)
+				}
+			}
+		}
+		return cause
+	}
+
+	if !samePath {
+		if _, statErr := os.Stat(dstExe); statErr == nil {
+			if berr := copyFileAtomic(dstExe, backupExe); berr == nil {
+				_ = hardenFileACL(backupExe)
+				hasBackup = true
+			}
+		}
+		if err := copyFileAtomicWithRetry(srcExe, dstExe, 6*time.Second); err != nil {
+			if existing != nil {
+				defer existing.Close()
+			}
+			return rollbackBinary(fmt.Errorf("复制服务可执行文件到 %s 失败: %w", dstExe, err))
 		}
 		if err := hardenFileACL(dstExe); err != nil {
 			if existing != nil {
-				_ = existing.Close()
+				defer existing.Close()
 			}
-			return fmt.Errorf("设置服务可执行文件权限失败: %w", err)
+			return rollbackBinary(fmt.Errorf("设置服务可执行文件权限失败: %w", err))
 		}
 	}
 
 	if openErr == nil {
+		defer existing.Close()
 		cfg, err := existing.Config()
 		if err == nil {
 			cfg.DisplayName = ServiceDisplayName
@@ -649,7 +676,7 @@ func installOrRestartService(srcExe string) error {
 			cfg.StartType = mgr.StartAutomatic
 			cfg.BinaryPathName = fmt.Sprintf(`"%s" host-service`, dstExe)
 			if uerr := existing.UpdateConfig(cfg); uerr != nil {
-				return fmt.Errorf("更新 FRDPHostService 服务配置失败: %w", uerr)
+				return rollbackBinary(fmt.Errorf("更新 FRDPHostService 服务配置失败: %w", uerr))
 			}
 		}
 	} else {
@@ -665,21 +692,25 @@ func installOrRestartService(srcExe string) error {
 			"host-service",
 		)
 		if err != nil {
-			return fmt.Errorf("注册 Windows 服务失败: %w", err)
+			return rollbackBinary(fmt.Errorf("注册 Windows 服务失败: %w", err))
 		}
+		defer existing.Close()
 		_ = eventlog.InstallAsEventCreate(ServiceName, eventlog.Error|eventlog.Warning|eventlog.Info)
 	}
-	defer existing.Close()
 
-	// Configure automatic recovery on failure (restart after 5s, 15s, 30s).
+	// Configure automatic recovery on failure (restart after 5s, 15s, 30s) including non-crash exits.
 	_ = existing.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}, 86400)
+	_ = existing.SetRecoveryActionsOnNonCrashFailures(true)
 
 	if err := startAndWaitRunning(existing, 12*time.Second); err != nil {
-		return fmt.Errorf("启动 FRDPHostService 失败: %w", err)
+		return rollbackBinary(fmt.Errorf("启动 FRDPHostService 失败: %w", err))
+	}
+	if hasBackup {
+		_ = os.Remove(backupExe)
 	}
 	return nil
 }
@@ -702,6 +733,9 @@ func stopServiceWait(s *mgr.Service) {
 
 func ensureRestrictedDataDir() error {
 	dir := DataDir()
+	if err := RejectReparsePoint(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -709,21 +743,13 @@ func ensureRestrictedDataDir() error {
 }
 
 func hardenDirACL(dirPath string) error {
-	// Restrict directory strictly to SYSTEM and Administrators with container/object inheritance.
-	cmd := exec.Command("icacls", dirPath, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("设置目录 ACL 失败: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	// Restrict directory strictly to SYSTEM and Administrators (Owner + Protected DACL with OI/CI).
+	return applyProtectedSecurity(dirPath, true, false)
 }
 
 func hardenFileACL(filePath string) error {
-	// Files MUST NOT use (OI)(CI) flags in icacls; grant Full Control directly to SYSTEM and Administrators.
-	cmd := exec.Command("icacls", filePath, "/inheritance:r", "/grant:r", "*S-1-5-18:F", "/grant:r", "*S-1-5-32-544:F")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("设置文件 ACL 失败: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	// Files MUST NOT use (OI)(CI) flags; grant Full Control directly to SYSTEM and Administrators with NO_INHERITANCE.
+	return applyProtectedSecurity(filePath, false, false)
 }
 
 func copyFileAtomic(src, dst string) error {
@@ -824,6 +850,10 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 		defer elog.Close()
 	}
 
+	// Always recover any stale LegalNotice left from an unclean shutdown BEFORE loading config,
+	// so a config-load failure never leaves the Windows login screen stuck with an old banner.
+	_ = RestoreLegalNoticeIfBackedUp()
+
 	cfg, err := LoadConfig()
 	if err != nil {
 		if elog != nil {
@@ -867,11 +897,12 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	tracker.Reconcile(0, true)
 
 	var (
-		startMu   sync.Mutex
-		mu        sync.Mutex
-		runCancel context.CancelFunc
-		runDone   chan struct{}
-		restartCh = make(chan struct{}, 1)
+		startMu     sync.Mutex
+		mu          sync.Mutex
+		runCancel   context.CancelFunc
+		runDone     chan struct{}
+		restartCh   = make(chan struct{}, 1)
+		workerWg    sync.WaitGroup
 	)
 
 	startRunner := func() {
@@ -943,6 +974,57 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	}
 
 	startRunner()
+
+	// Dedicated resume-debounce worker keeps SCM control loop non-blocking and coalesces
+	// paired PBT_APMRESUMEAUTOMATIC + PBT_APMRESUMESUSPEND events into a single reconnect.
+	workerWg.Add(1)
+	go func() {
+		defer workerWg.Done()
+		var lastRestartAt time.Time
+		const resumeDebounce = 2500 * time.Millisecond
+		const resumeCooldown = 5 * time.Second
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-restartCh:
+			}
+			// Coalesce burst power events within the NIC/DHCP settle window.
+			debounceTimer := time.NewTimer(resumeDebounce)
+		coalesce:
+			for {
+				select {
+				case <-rootCtx.Done():
+					debounceTimer.Stop()
+					return
+				case <-restartCh:
+					// Absorb paired resume event without extending indefinitely.
+				case <-debounceTimer.C:
+					break coalesce
+				}
+			}
+			if !lastRestartAt.IsZero() && time.Since(lastRestartAt) < resumeCooldown {
+				continue
+			}
+			if rootCtx.Err() != nil {
+				return
+			}
+			lastRestartAt = time.Now()
+			if elog != nil {
+				_ = elog.Info(1, "FRDPHostService system resume detected, reconnecting tunnel...")
+			}
+			telemRec.Record(telemetry.Event{
+				Event:  "power_resume",
+				Stage:  "resume_detected",
+				Reason: "pbt_apmresume",
+			})
+			startRunner()
+			if rootCtx.Err() == nil {
+				tracker.Reconcile(0, true)
+			}
+		}
+	}()
+
 	if cfg.TelemetryEnabled {
 		go func() {
 			select {
@@ -964,25 +1046,9 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 	for {
 		select {
 		case <-reconcileTicker.C:
-			tracker.Reconcile(0, true)
-
-		case <-restartCh:
-			if elog != nil {
-				_ = elog.Info(1, "FRDPHostService system resume detected, reconnecting tunnel...")
+			if rootCtx.Err() == nil {
+				tracker.Reconcile(0, true)
 			}
-			telemRec.Record(telemetry.Event{
-				Event:  "power_resume",
-				Stage:  "resume_detected",
-				Reason: "pbt_apmresume",
-			})
-			// Wait briefly for NIC/DHCP to settle after sleep/hibernation resume.
-			select {
-			case <-rootCtx.Done():
-				return false, 0
-			case <-time.After(2 * time.Second):
-			}
-			startRunner()
-			tracker.Reconcile(0, true)
 
 		case c := <-r:
 			switch c.Cmd {
@@ -990,7 +1056,8 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
-				tracker.OnServiceStop()
+				// Stop order: cancel rootCtx & runner FIRST and drain async workers BEFORE
+				// OnServiceStop() so late callbacks can never overwrite remote-activity.json or LegalNotice.
 				rootCancel()
 				mu.Lock()
 				cancelFn := runCancel
@@ -1002,9 +1069,19 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 				if doneCh != nil {
 					select {
 					case <-doneCh:
-					case <-time.After(2 * time.Second):
+					case <-time.After(3 * time.Second):
 					}
 				}
+				workersDone := make(chan struct{})
+				go func() {
+					workerWg.Wait()
+					close(workersDone)
+				}()
+				select {
+				case <-workersDone:
+				case <-time.After(2 * time.Second):
+				}
+				tracker.OnServiceStop()
 				return false, 0
 			case svc.PowerEvent:
 				if c.EventType == pbtApmResumeAutomatic || c.EventType == pbtApmResumeSuspend {
@@ -1018,12 +1095,16 @@ func (s *frdpWindowsService) Execute(_ []string, r <-chan svc.ChangeRequest, cha
 				tracker.Reconcile(evType, true)
 				if evType == wtsEventRemoteConnect || evType == wtsEventConsoleConnect || evType == wtsEventRemoteDisconnect {
 					// Follow-up reconcile after 1.2s in case WTS ClientName or FRP tunnel metadata settles slightly later.
+					workerWg.Add(1)
 					go func(et uint32) {
+						defer workerWg.Done()
 						select {
 						case <-rootCtx.Done():
 							return
 						case <-time.After(1200 * time.Millisecond):
-							tracker.Reconcile(et, true)
+							if rootCtx.Err() == nil {
+								tracker.Reconcile(et, true)
+							}
 						}
 					}(evType)
 				}

@@ -4,12 +4,12 @@ package hostsvc
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -46,11 +46,15 @@ const (
 )
 
 var (
-	modWtsapi32               = windows.NewLazySystemDLL("wtsapi32.dll")
-	procWTSEnumerateSessionsW = modWtsapi32.NewProc("WTSEnumerateSessionsW")
-	procWTSQuerySessionInfoW  = modWtsapi32.NewProc("WTSQuerySessionInformationW")
-	procWTSFreeMemory         = modWtsapi32.NewProc("WTSFreeMemory")
+	modWtsapi32                  = windows.NewLazySystemDLL("wtsapi32.dll")
+	procWTSEnumerateSessionsW    = modWtsapi32.NewProc("WTSEnumerateSessionsW")
+	procWTSQuerySessionInfoW     = modWtsapi32.NewProc("WTSQuerySessionInformationW")
+	procWTSFreeMemory            = modWtsapi32.NewProc("WTSFreeMemory")
+	modWinsta                    = windows.NewLazySystemDLL("winsta.dll")
+	procWinStationQueryInfoW     = modWinsta.NewProc("WinStationQueryInformationW")
 )
+
+const winStationRemoteAddressClass = 29
 
 type wtsSessionInfoW struct {
 	SessionID      uint32
@@ -80,7 +84,13 @@ func HostTelemetryFilePath() string {
 }
 
 func ensurePublicStatusDir() error {
+	if err := RejectReparsePoint(DataDir()); err != nil {
+		return err
+	}
 	dir := PublicStatusDir()
+	if err := RejectReparsePoint(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -88,29 +98,13 @@ func ensurePublicStatusDir() error {
 }
 
 func hardenPublicStatusDirACL(dirPath string) error {
-	// SYSTEM + Administrators: Full Control; Authenticated Users (*S-1-5-11): Read & Execute only (no write).
-	cmd := exec.Command("icacls", dirPath, "/inheritance:r",
-		"/grant:r", "*S-1-5-18:(OI)(CI)F",
-		"/grant:r", "*S-1-5-32-544:(OI)(CI)F",
-		"/grant:r", "*S-1-5-11:(OI)(CI)RX",
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("设置只读状态目录 ACL 失败: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	// SYSTEM + Administrators: Owner + Full Control; Authenticated Users: Read & Execute only (no write).
+	return applyProtectedSecurity(dirPath, true, true)
 }
 
 func hardenPublicStatusFileACL(targetFile string) error {
-	// Files MUST NOT use (OI)(CI) flags in icacls.
-	cmd := exec.Command("icacls", targetFile, "/inheritance:r",
-		"/grant:r", "*S-1-5-18:F",
-		"/grant:r", "*S-1-5-32-544:F",
-		"/grant:r", "*S-1-5-11:R",
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("设置只读状态文件 ACL 失败: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	// Files MUST NOT use (OI)(CI) flags; grant SYSTEM + Administrators Full Control and Authenticated Users Read-only.
+	return applyProtectedSecurity(targetFile, false, true)
 }
 
 type observedRdpSession struct {
@@ -133,10 +127,13 @@ func QueryActiveRDPSessions() []observedRdpSession {
 		uintptr(unsafe.Pointer(&pInfo)),
 		uintptr(unsafe.Pointer(&count)),
 	)
-	if r == 0 || pInfo == nil || count == 0 {
+	if r == 0 || pInfo == nil {
 		return nil
 	}
 	defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(pInfo)))
+	if count == 0 {
+		return nil
+	}
 
 	sessions := unsafe.Slice(pInfo, count)
 	var active []observedRdpSession
@@ -147,11 +144,17 @@ func QueryActiveRDPSessions() []observedRdpSession {
 		if queryWTSProtocolType(s.SessionID) != wtsProtocolTypeRDP {
 			continue
 		}
+		// Prefer kernel-verified peer IP from WinStationRemoteAddress over client-reported WTSClientAddress
+		// so mobile/FreeRDP clients via loopback are attributed accurately and LAN clients cannot spoof 127.0.0.1.
+		clientAddr := strings.TrimSpace(queryWinStationRemoteAddr(s.SessionID))
+		if clientAddr == "" {
+			clientAddr = strings.TrimSpace(queryWTSClientAddr(s.SessionID))
+		}
 		active = append(active, observedRdpSession{
 			SessionID:  s.SessionID,
 			ClientName: strings.TrimSpace(queryWTSString(s.SessionID, wtsInfoClientName)),
 			UserName:   strings.TrimSpace(queryWTSString(s.SessionID, wtsInfoUserName)),
-			ClientAddr: strings.TrimSpace(queryWTSClientAddr(s.SessionID)),
+			ClientAddr: clientAddr,
 		})
 	}
 	sort.Slice(active, func(i, j int) bool { return active[i].SessionID < active[j].SessionID })
@@ -170,10 +173,13 @@ func queryWTSProtocolType(sessionID uint32) uint16 {
 		uintptr(unsafe.Pointer(&buf)),
 		uintptr(unsafe.Pointer(&bytes)),
 	)
-	if r == 0 || buf == nil || bytes < 2 {
+	if r == 0 || buf == nil {
 		return 0
 	}
 	defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(buf)))
+	if bytes < 2 {
+		return 0
+	}
 	return *buf
 }
 
@@ -196,6 +202,48 @@ func queryWTSString(sessionID uint32, infoClass uint32) string {
 	return windows.UTF16PtrToString(buf)
 }
 
+func queryWinStationRemoteAddr(sessionID uint32) string {
+	if err := procWinStationQueryInfoW.Find(); err != nil {
+		return ""
+	}
+	var buf [64]byte
+	var retLen uint32
+	r, _, _ := procWinStationQueryInfoW.Call(
+		wtsCurrentServerHandle,
+		uintptr(sessionID),
+		winStationRemoteAddressClass,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if r == 0 || retLen < 8 {
+		return ""
+	}
+	family := binary.LittleEndian.Uint16(buf[0:2])
+	switch family {
+	case windows.AF_INET:
+		ip := net.IPv4(buf[4], buf[5], buf[6], buf[7])
+		if ip.IsUnspecified() {
+			return ""
+		}
+		return ip.String()
+	case windows.AF_INET6:
+		if retLen < 24 {
+			return ""
+		}
+		ip := net.IP(append([]byte(nil), buf[8:24]...))
+		if ip.IsUnspecified() {
+			return ""
+		}
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String()
+		}
+		return ip.String()
+	default:
+		return ""
+	}
+}
+
 func queryWTSClientAddr(sessionID uint32) string {
 	var (
 		buf   *wtsClientAddress
@@ -208,10 +256,13 @@ func queryWTSClientAddr(sessionID uint32) string {
 		uintptr(unsafe.Pointer(&buf)),
 		uintptr(unsafe.Pointer(&bytes)),
 	)
-	if r == 0 || buf == nil || bytes < uint32(unsafe.Sizeof(wtsClientAddress{})) {
+	if r == 0 || buf == nil {
 		return ""
 	}
 	defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(buf)))
+	if bytes < uint32(unsafe.Sizeof(wtsClientAddress{})) {
+		return ""
+	}
 
 	// Per Microsoft WTS_CLIENT_ADDRESS specification, IPv4 (AF_INET=2) and IPv6 (AF_INET6=23)
 	// raw bytes begin at offset 2 inside Address[20].
@@ -246,13 +297,15 @@ func isLoopbackClientAddr(addr string) bool {
 }
 
 type trackedSession struct {
-	recordID    string
-	session     schema.ActiveRemoteSession
-	connectedAt time.Time
+	recordID      string
+	rawClientName string
+	session       schema.ActiveRemoteSession
+	connectedAt   time.Time
 }
 
 type remoteActivityTracker struct {
 	mu                 sync.Mutex
+	stopped            bool
 	statusPath         string
 	hardenDir          func(string) error
 	hardenFile         func(string) error
@@ -315,6 +368,10 @@ func (t *remoteActivityTracker) loadExistingHistory() {
 
 func (t *remoteActivityTracker) RecordInboundTunnel(channel, peerAddr string) {
 	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
 	now := t.nowFn()
 	t.lastInboundChannel = strings.TrimSpace(channel)
 	t.lastInboundPeer = strings.TrimSpace(peerAddr)
@@ -353,6 +410,10 @@ func (t *remoteActivityTracker) RecordInboundTunnel(channel, peerAddr string) {
 
 func (t *remoteActivityTracker) UpdateTunnelStatus(online bool, state, proto, wireProto string, tlsVerified bool, errMsg string) {
 	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
 	now := t.nowFn()
 	wasOnline := t.tunnelOnline
 	t.tunnelOnline = online
@@ -385,6 +446,10 @@ func (t *remoteActivityTracker) SetTelemetry(rec *telemetry.Recorder) {
 
 func (t *remoteActivityTracker) SetLegalNoticeEnabled(enabled bool) {
 	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
 	t.legalNoticeEnabled = enabled
 	t.mu.Unlock()
 	t.Reconcile(0, true)
@@ -395,6 +460,9 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.stopped {
+		return
+	}
 
 	now := t.nowFn()
 	obsMap := make(map[uint32]observedRdpSession, len(observed))
@@ -405,8 +473,10 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 	// 1. Close tracked sessions that are no longer active RDP sessions.
 	for sid, ts := range t.active {
 		obs, stillActive := obsMap[sid]
+		// Compare against rawClientName (not display fallback "远端主机"/peer) so delayed WTS
+		// ClientName population updates in place rather than emitting a 1-second ghost disconnect.
 		identityChanged := stillActive &&
-			((obs.ClientName != "" && ts.session.ClientName != "" && !strings.EqualFold(obs.ClientName, ts.session.ClientName)) ||
+			((obs.ClientName != "" && ts.rawClientName != "" && !strings.EqualFold(obs.ClientName, ts.rawClientName)) ||
 				(obs.UserName != "" && ts.session.UserName != "" && !strings.EqualFold(obs.UserName, ts.session.UserName)))
 		if !stillActive || identityChanged {
 			reason := "remote_disconnect"
@@ -424,7 +494,8 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 	// 2. Open or refresh active sessions.
 	for _, obs := range observed {
 		if existing, ok := t.active[obs.SessionID]; ok {
-			if existing.session.ClientName == "" && obs.ClientName != "" {
+			if existing.rawClientName == "" && obs.ClientName != "" {
+				existing.rawClientName = obs.ClientName
 				existing.session.ClientName = obs.ClientName
 				t.updateRecentSessionIdentityLocked(existing)
 			}
@@ -470,9 +541,10 @@ func (t *remoteActivityTracker) Reconcile(eventType uint32, serviceRunning bool)
 			ViaFrdp:       viaFrdp,
 		}
 		t.active[obs.SessionID] = &trackedSession{
-			recordID:    recID,
-			session:     activeSess,
-			connectedAt: now,
+			recordID:      recID,
+			rawClientName: obs.ClientName,
+			session:       activeSess,
+			connectedAt:   now,
 		}
 
 		// Close any lingering open records for the same session ID from a prior service restart.
@@ -561,6 +633,7 @@ func (t *remoteActivityTracker) OnServiceStop() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.stopped = true
 	now := t.nowFn()
 	t.tunnelOnline = false
 	t.tunnelState = "stopped"
@@ -666,8 +739,19 @@ func (t *remoteActivityTracker) writeSnapshotIfChangedLocked(snap schema.RemoteA
 	if err != nil {
 		return
 	}
-	tmp := t.statusPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, "remote-activity-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return
 	}
 	if t.hardenFile != nil {

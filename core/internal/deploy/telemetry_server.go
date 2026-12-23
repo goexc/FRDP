@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/frdp/core/internal/schema"
@@ -14,6 +15,18 @@ const (
 	RemoteTelemetryStateDir    = "/var/lib/frp-rdp"
 	RemoteTelemetryLogDir      = "/var/lib/frp-rdp/telemetry"
 )
+
+var reSafeUnixAbsPath = regexp.MustCompile(`^/[a-zA-Z0-9._/+:-]+$`)
+
+// ValidateRemotePython3Path strictly allowlists an absolute POSIX python3 executable path
+// (blocking shell metacharacters, systemd % specifiers, whitespace, and .. path traversal).
+func ValidateRemotePython3Path(raw string) (string, error) {
+	py := strings.TrimSpace(raw)
+	if !reSafeUnixAbsPath.MatchString(py) || strings.Contains(py, "..") {
+		return "", fmt.Errorf("无效的 python3 路径: %q", raw)
+	}
+	return py, nil
+}
 
 // ShouldDeployTelemetry returns true only when explicitly enabled (opt-in diagnostic switch, default false).
 func ShouldDeployTelemetry(req schema.DeployRequest) bool {
@@ -104,10 +117,11 @@ func ValidateTelemetryPort(bindPort, stunPort, stunAltPort, telemetryPort int) e
 
 // RenderTelemetryScript returns a zero-dependency Python 3.8+ stdlib write-only HTTPS JSONL ingest receiver.
 // Security invariants:
-// - Reuses /etc/frp-rdp/server.crt + server.key (TLS >= 1.2) and reads auth.token from /etc/frp-rdp/frps.toml (0600);
+// - Performs TLS handshake strictly inside bounded worker threads (never on the accept thread) with tight timeouts;
+// - Reuses /etc/frp-rdp/server.crt + server.key (TLS >= 1.2) and parses auth.token from /etc/frp-rdp/frps.toml (0600);
 // - Strictly write-only (only POST /v1/ingest; GET/HEAD/other paths rejected with 405/404);
-// - Enforces HMAC-SHA256(auth.token, ts + "\n" + body), +/-300s replay window, 128 KiB body cap, per-IP rate limit,
-//   strict JSON object line validation, sanitized filenames, and bounded total disk usage (default 50 MiB).
+// - Enforces HMAC-SHA256(auth.token, ts + "\n" + body), +/-300s replay window, 128 KiB body cap, O(1) amortized per-IP rate limit,
+//   strict JSON object line validation, sanitized filenames, O_NOFOLLOW, write-all loop, and bounded disk + file-count cap.
 func RenderTelemetryScript() string {
 	return `#!/usr/bin/env python3
 """FRDP lightweight write-only HTTPS telemetry ingest server (stdlib only, Python 3.8+)."""
@@ -134,17 +148,21 @@ MAX_BODY_BYTES = 131072
 MAX_LINES_PER_REQ = 512
 REPLAY_WINDOW_SEC = 300
 DEFAULT_MAX_TOTAL_MB = 50
+DEFAULT_MAX_FILES = 512
 DEFAULT_RATE_PER_SEC = 1.0
 DEFAULT_BURST = 10.0
 DEFAULT_MAX_IPS = 2048
+MAX_CONCURRENT_CONNS = 32
+TLS_HANDSHAKE_TIMEOUT_SEC = 5.0
+REQUEST_IO_TIMEOUT_SEC = 10.0
 
-RE_TOKEN_LINE = re.compile(r'^\s*auth\.token\s*=\s*"([^"]+)"\s*$')
+RE_TOKEN_LINE = re.compile(r'^\s*auth\.token\s*=\s*"((?:[^"\\]|\\.)+)"\s*$')
 RE_SAFE_SEG = re.compile(r"[^a-zA-Z0-9_-]+")
 ALLOWED_ROLES = {"visitor", "host", "ui", "probe"}
 
 
 class PerIPRateLimiter:
-    """Thread-safe per-source-IP token bucket with bounded table size."""
+    """Thread-safe per-source-IP token bucket with O(1) amortized head eviction and bounded table size."""
 
     def __init__(
         self,
@@ -163,9 +181,11 @@ class PerIPRateLimiter:
 
     def _evict_locked(self, now: float) -> None:
         self._last_cleanup = now
-        stale = [ip for ip, item in self._buckets.items() if (now - item[1]) >= self.idle_ttl]
-        for ip in stale:
-            del self._buckets[ip]
+        while self._buckets:
+            oldest_ip, item = next(iter(self._buckets.items()))
+            if (now - item[1]) < self.idle_ttl:
+                break
+            del self._buckets[oldest_ip]
 
     def allow(self, ip: str, now: Optional[float] = None) -> bool:
         with self._lock:
@@ -198,7 +218,11 @@ def read_token_from_toml(path: str) -> str:
         for line in fh:
             m = RE_TOKEN_LINE.match(line.strip())
             if m:
-                return m.group(1).strip()
+                raw_inner = m.group(1)
+                try:
+                    return json.loads('"' + raw_inner + '"').strip()
+                except ValueError:
+                    return raw_inner.strip()
     raise ValueError("auth.token not found in " + path)
 
 
@@ -234,8 +258,11 @@ def verify_request_auth(
 
 
 def sanitize_segment(raw: str, default_val: str, max_len: int = 48) -> str:
-    cleaned = RE_SAFE_SEG.sub("-", (raw or "").strip()).strip("-_")
+    orig = (raw or "").strip()
+    cleaned = RE_SAFE_SEG.sub("-", orig).strip("-_")
     if not cleaned:
+        if orig:
+            return "node-" + hashlib.sha256(orig.encode("utf-8")).hexdigest()[:8]
         return default_val
     return cleaned[:max_len]
 
@@ -248,7 +275,7 @@ def parse_and_enrich_jsonl(body: bytes, received_iso: str) -> Tuple[Optional[Lis
     except UnicodeDecodeError:
         return None, "invalid utf-8"
     out = []  # type: List[str]
-    for raw_line in text.splitlines():
+    for raw_line in text.split("\n"):
         line = raw_line.strip()
         if not line:
             continue
@@ -256,7 +283,7 @@ def parse_and_enrich_jsonl(body: bytes, received_iso: str) -> Tuple[Optional[Lis
             return None, "too many jsonl lines"
         try:
             obj = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None, "invalid json line"
         if not isinstance(obj, dict) or not isinstance(obj.get("event"), str) or not obj.get("event"):
             return None, "each line must be a json object with non-empty event field"
@@ -266,41 +293,50 @@ def parse_and_enrich_jsonl(body: bytes, received_iso: str) -> Tuple[Optional[Lis
 
 
 class BoundedTelemetryStore:
-    """Appends validated JSONL records under data_dir while enforcing a hard total byte cap."""
+    """Appends validated JSONL records under data_dir while enforcing hard total byte & file-count caps."""
 
-    def __init__(self, data_dir: str, max_total_bytes: int) -> None:
+    def __init__(self, data_dir: str, max_total_bytes: int, max_files: int = DEFAULT_MAX_FILES) -> None:
         self.data_dir = data_dir
         self.max_total_bytes = max(4096, int(max_total_bytes))
+        self.max_files = max(8, int(max_files))
         self._lock = threading.Lock()
         os.makedirs(self.data_dir, mode=0o750, exist_ok=True)
 
-    def _enforce_cap_locked(self, incoming_bytes: int) -> None:
+    def _enforce_cap_locked(self, incoming_bytes: int, target_path: str) -> None:
         files = []  # type: List[Tuple[float, int, str]]
         total = 0
+        target_exists = False
         try:
             for name in os.listdir(self.data_dir):
                 if not name.endswith(".jsonl"):
                     continue
                 full = os.path.join(self.data_dir, name)
                 try:
-                    st = os.stat(full)
+                    st = os.lstat(full)
                 except OSError:
                     continue
-                if not os.path.isfile(full):
+                if not os.path.isfile(full) or os.path.islink(full):
                     continue
-                files.append((st.st_mtime, st.st_size, full))
-                total += st.st_size
+                if full == target_path:
+                    target_exists = True
+                used = max(st.st_size, getattr(st, "st_blocks", 0) * 512)
+                files.append((st.st_mtime, used, full))
+                total += used
         except OSError:
             return
-        if total + incoming_bytes <= self.max_total_bytes:
+
+        need_file_slot = 0 if target_exists else 1
+        if (total + incoming_bytes <= self.max_total_bytes) and (len(files) + need_file_slot <= self.max_files):
             return
         files.sort(key=lambda item: item[0])
+        remaining_files = len(files)
         for _mtime, fsize, full in files:
-            if total + incoming_bytes <= self.max_total_bytes:
+            if (total + incoming_bytes <= self.max_total_bytes) and (remaining_files + need_file_slot <= self.max_files):
                 break
             try:
                 os.remove(full)
-                total -= fsize
+                total = max(0, total - fsize)
+                remaining_files -= 1
             except OSError:
                 pass
 
@@ -318,11 +354,18 @@ class BoundedTelemetryStore:
         target = os.path.join(self.data_dir, fname)
         payload = ("\n".join(lines) + "\n").encode("utf-8")
 
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         with self._lock:
-            self._enforce_cap_locked(len(payload))
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+            self._enforce_cap_locked(len(payload), target)
+            fd = os.open(target, open_flags, 0o640)
             try:
-                os.write(fd, payload)
+                view = memoryview(payload)
+                written = 0
+                while written < len(payload):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to telemetry file")
+                    written += n
             finally:
                 os.close(fd)
         return len(lines)
@@ -332,43 +375,88 @@ class ThreadingHTTPSServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, server_address, handler_class, ssl_context: ssl.SSLContext, max_conns: int = MAX_CONCURRENT_CONNS):
+        self.ssl_context = ssl_context
+        self._conn_sem = threading.BoundedSemaphore(max(1, int(max_conns)))
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address) -> None:
+        wrapped = request
+        try:
+            request.settimeout(TLS_HANDSHAKE_TIMEOUT_SEC)
+            wrapped = self.ssl_context.wrap_socket(request, server_side=True)
+            wrapped.settimeout(REQUEST_IO_TIMEOUT_SEC)
+            self.finish_request(wrapped, client_address)
+        except (ssl.SSLError, OSError):
+            pass
+        except Exception:
+            self.handle_error(wrapped, client_address)
+        finally:
+            self.shutdown_request(wrapped)
+            self._conn_sem.release()
+
 
 def make_handler(auth_token: str, limiter: PerIPRateLimiter, store: BoundedTelemetryStore):
     class TelemetryHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = REQUEST_IO_TIMEOUT_SEC
 
         def log_message(self, format_str, *args) -> None:
             # Suppress noisy per-request access logs; only startup/errors go to journald.
             return
 
-        def _send_json(self, code: int, payload: dict) -> None:
+        def _send_json(self, code: int, payload: dict, include_body: bool = True) -> None:
             raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(raw)
+            if include_body:
+                self.wfile.write(raw)
+
+        def _check_rate_limit(self) -> bool:
+            peer_ip = self.client_address[0] if self.client_address else "unknown"
+            if not limiter.allow(peer_ip):
+                self._send_json(429, {"error": "rate limited"}, include_body=(self.command != "HEAD"))
+                return False
+            return True
 
         def do_GET(self) -> None:
+            if not self._check_rate_limit():
+                return
             self._send_json(405, {"error": "write-only endpoint"})
 
         def do_HEAD(self) -> None:
-            self._send_json(405, {"error": "write-only endpoint"})
+            if not self._check_rate_limit():
+                return
+            self._send_json(405, {"error": "write-only endpoint"}, include_body=False)
 
         def do_PUT(self) -> None:
+            if not self._check_rate_limit():
+                return
             self._send_json(405, {"error": "write-only endpoint"})
 
         def do_DELETE(self) -> None:
+            if not self._check_rate_limit():
+                return
             self._send_json(405, {"error": "write-only endpoint"})
 
         def do_POST(self) -> None:
+            if not self._check_rate_limit():
+                return
             if self.path != "/v1/ingest":
                 self._send_json(404, {"error": "not found"})
-                return
-            peer_ip = self.client_address[0] if self.client_address else "unknown"
-            if not limiter.allow(peer_ip):
-                self._send_json(429, {"error": "rate limited"})
                 return
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
@@ -378,7 +466,15 @@ def make_handler(auth_token: str, limiter: PerIPRateLimiter, store: BoundedTelem
             if content_len < 0 or content_len > MAX_BODY_BYTES:
                 self._send_json(413, {"error": "payload too large"})
                 return
-            body = self.rfile.read(content_len) if content_len > 0 else b""
+            try:
+                body = self.rfile.read(content_len) if content_len > 0 else b""
+            except OSError:
+                self._send_json(408, {"error": "request read timeout"})
+                return
+            if len(body) != content_len:
+                self._send_json(400, {"error": "incomplete request body"})
+                return
+
             ts_hdr = self.headers.get("X-FRDP-Timestamp", "")
             sig_hdr = self.headers.get("X-FRDP-Signature", "")
             ok, err_msg = verify_request_auth(auth_token, ts_hdr, sig_hdr, body)
@@ -436,6 +532,10 @@ def run_self_test() -> int:
     if bad_lines is not None:
         sys.stderr.write("self-test failed: missing event field accepted\n")
         return 1
+    deep_lines, _ = parse_and_enrich_jsonl(b"[" * 2000 + b"]" * 2000, "2026-12-22T00:00:01.000Z")
+    if deep_lines is not None:
+        sys.stderr.write("self-test failed: deeply nested json accepted\n")
+        return 1
 
     if sanitize_segment("../etc/passwd", "node") != "etc-passwd":
         sys.stderr.write("self-test failed: path traversal segment not sanitized\n")
@@ -450,8 +550,16 @@ def run_self_test() -> int:
         return 1
 
     with tempfile.TemporaryDirectory(prefix="frdp-telem-test-") as tmpdir:
-        store = BoundedTelemetryStore(tmpdir, max_total_bytes=4096)
-        big_line = json.dumps({"event": "pad", "d": "x" * 2200})
+        toml_path = os.path.join(tmpdir, "frps.toml")
+        with open(toml_path, "w", encoding="utf-8") as fh:
+            fh.write('auth.token = "tok\\"with\\\\slash"\n')
+        parsed_tok = read_token_from_toml(toml_path)
+        if parsed_tok != 'tok"with\\slash':
+            sys.stderr.write("self-test failed: escaped token mismatch: {0}\n".format(parsed_tok))
+            return 1
+
+        store = BoundedTelemetryStore(tmpdir, max_total_bytes=16384)
+        big_line = json.dumps({"event": "pad", "d": "x" * 9000})
         store.append_lines("host", "node1", [big_line], now_dt=datetime(2026, 12, 20, tzinfo=timezone.utc))
         time.sleep(0.02)
         store.append_lines("host", "node1", [big_line], now_dt=datetime(2026, 12, 21, tzinfo=timezone.utc))
@@ -494,12 +602,19 @@ def main() -> int:
     store = BoundedTelemetryStore(args.data_dir, max_total_bytes=max(1, args.max_total_mb) * 1024 * 1024)
     limiter = PerIPRateLimiter(rate=args.rate, burst=args.burst)
 
-    server = ThreadingHTTPSServer((args.listen, args.port), make_handler(auth_token, limiter, store))
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     if hasattr(ssl, "TLSVersion"):
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    else:
+        ctx.options |= getattr(ssl, "OP_NO_TLSv1", 0) | getattr(ssl, "OP_NO_TLSv1_1", 0)
     ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+
+    server = ThreadingHTTPSServer(
+        (args.listen, args.port),
+        make_handler(auth_token, limiter, store),
+        ssl_context=ctx,
+        max_conns=MAX_CONCURRENT_CONNS,
+    )
 
     def handle_stop(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -528,9 +643,9 @@ if __name__ == "__main__":
 // RenderTelemetrySystemdUnit generates an isolated hardened systemd unit for frdp-telemetry.service
 // running under the unprivileged frp-rdp account with write access strictly confined to StateDirectory=frp-rdp.
 func RenderTelemetrySystemdUnit(python3Path string, port int) (string, error) {
-	py := strings.TrimSpace(python3Path)
-	if !strings.HasPrefix(py, "/") || strings.ContainsAny(py, " \t\r\n'\"\\;") {
-		return "", fmt.Errorf("无效的 python3 路径: %q", python3Path)
+	py, err := ValidateRemotePython3Path(python3Path)
+	if err != nil {
+		return "", err
 	}
 	if port < 1024 || port > 65535 {
 		return "", fmt.Errorf("无效的日志汇聚端口: %d", port)
@@ -552,7 +667,9 @@ ExecStart=%s -u %s --port %d --cert %s --key %s --frps-config %s --data-dir %s -
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=4096
-OOMScoreAdjust=-300
+TasksMax=64
+MemoryMax=128M
+OOMScoreAdjust=100
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

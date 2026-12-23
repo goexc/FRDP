@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -191,14 +192,26 @@ func buildAuthMethods(creds schema.SSHCredentials) ([]ssh.AuthMethod, error) {
 			return nil, errors.New("SSH 登录密码不能为空")
 		}
 		pw := creds.Password
+		kbRounds := 0
 		return []ssh.AuthMethod{
 			ssh.Password(pw),
-			ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
-				answers := make([]string, len(questions))
-				for i := range questions {
-					answers[i] = pw
+			ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
+				if len(questions) == 0 {
+					return nil, nil
 				}
-				return answers, nil
+				kbRounds++
+				if kbRounds > 2 {
+					return nil, errors.New("SSH 交互认证尝试次数过多，已中止")
+				}
+				// Only answer a single non-echoed password prompt; never send plaintext password to echoed or 2FA/OTP prompts.
+				if len(questions) != 1 || len(echos) != 1 || echos[0] {
+					return nil, errors.New("服务器要求非密码类交互认证（如 2FA/OTP 或回显输入），当前仅支持常规密码或 SSH 密钥认证")
+				}
+				qLower := strings.ToLower(strings.TrimSpace(questions[0]))
+				if !strings.Contains(qLower, "password") && !strings.Contains(qLower, "passphrase") && !strings.Contains(questions[0], "密码") {
+					return nil, fmt.Errorf("未识别的 SSH 交互提问 (%q)，为避免密码泄露已拒绝自动应答", strings.TrimSpace(questions[0]))
+				}
+				return []string{pw}, nil
 			}),
 		}, nil
 
@@ -246,6 +259,33 @@ func (s *SSHSession) RunScript(script string) (stdout string, stderr string, err
 	return s.RunScriptWithTimeout(script, 90*time.Second)
 }
 
+const maxSSHOutputBytes = 4 * 1024 * 1024
+
+type boundedSyncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *boundedSyncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := maxSSHOutputBytes - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedSyncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // RunScriptWithTimeout runs a POSIX shell script via `sh -s` and aborts cleanly if timeout elapses.
 func (s *SSHSession) RunScriptWithTimeout(script string, timeout time.Duration) (stdout string, stderr string, err error) {
 	sess, err := s.Client.NewSession()
@@ -254,11 +294,11 @@ func (s *SSHSession) RunScriptWithTimeout(script string, timeout time.Duration) 
 	}
 	defer sess.Close()
 
-	// Normalize CRLF -> LF so Linux sh never chokes on \r.
-	cleanScript := strings.ReplaceAll(script, "\r\n", "\n")
+	// Normalize CRLF -> LF and enforce C locale so localized Linux utilities (ufw, free, df) stay parseable.
+	cleanScript := "export LC_ALL=C LANG=C\n" + strings.ReplaceAll(script, "\r\n", "\n")
 	sess.Stdin = strings.NewReader(cleanScript)
 
-	var outBuf, errBuf bytes.Buffer
+	var outBuf, errBuf boundedSyncBuffer
 	sess.Stdout = &outBuf
 	sess.Stderr = &errBuf
 
@@ -289,7 +329,28 @@ func (s *SSHSession) RunScriptWithTimeout(script string, timeout time.Duration) 
 	}
 }
 
-// UploadFileSFTP uploads a local file via SFTP, returning its SHA-256 hex digest.
+func sftpTempPath(remotePath string) string {
+	var rb [8]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return fmt.Sprintf("%s.tmp.%d", remotePath, time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%s.tmp.%s", remotePath, hex.EncodeToString(rb[:]))
+}
+
+func sftpAtomicReplace(sc *sftp.Client, tmpPath, remotePath string) error {
+	if err := sc.PosixRename(tmpPath, remotePath); err == nil {
+		return nil
+	}
+	// Fallback for SFTP servers without posix-rename@openssh.com extension.
+	_ = sc.Remove(remotePath)
+	if err := sc.Rename(tmpPath, remotePath); err != nil {
+		return fmt.Errorf("SFTP 原子替换 %s 失败: %w", remotePath, err)
+	}
+	return nil
+}
+
+// UploadFileSFTP uploads a local file atomically via a sibling temp file over SFTP,
+// returning its SHA-256 hex digest.
 func (s *SSHSession) UploadFileSFTP(localPath, remotePath string, perm os.FileMode, onProgress func(written, total int64)) (string, error) {
 	src, err := os.Open(localPath)
 	if err != nil {
@@ -309,11 +370,23 @@ func (s *SSHSession) UploadFileSFTP(localPath, remotePath string, perm os.FileMo
 	}
 	defer sc.Close()
 
-	dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	tmpPath := sftpTempPath(remotePath)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sc.Remove(tmpPath)
+		}
+	}()
+
+	dst, err := sc.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		return "", fmt.Errorf("SFTP 创建远端文件 %s 失败: %w", remotePath, err)
+		return "", fmt.Errorf("SFTP 创建远端临时文件 %s 失败: %w", tmpPath, err)
 	}
-	defer dst.Close()
+
+	if err := dst.Chmod(perm); err != nil {
+		_ = dst.Close()
+		return "", fmt.Errorf("SFTP 预设远端文件权限失败: %w", err)
+	}
 
 	hasher := sha256.New()
 	buf := make([]byte, 64*1024)
@@ -325,6 +398,7 @@ func (s *SSHSession) UploadFileSFTP(localPath, remotePath string, perm os.FileMo
 		if n > 0 {
 			chunk := buf[:n]
 			if _, werr := dst.Write(chunk); werr != nil {
+				_ = dst.Close()
 				return "", fmt.Errorf("SFTP 写入远端文件失败: %w", werr)
 			}
 			_, _ = hasher.Write(chunk)
@@ -338,13 +412,22 @@ func (s *SSHSession) UploadFileSFTP(localPath, remotePath string, perm os.FileMo
 			break
 		}
 		if rerr != nil {
+			_ = dst.Close()
 			return "", fmt.Errorf("读取本地文件失败: %w", rerr)
 		}
 	}
 
 	if err := dst.Chmod(perm); err != nil {
+		_ = dst.Close()
 		return "", fmt.Errorf("SFTP 设置远端文件权限失败: %w", err)
 	}
+	if err := dst.Close(); err != nil {
+		return "", fmt.Errorf("SFTP 关闭远端临时文件失败: %w", err)
+	}
+	if err := sftpAtomicReplace(sc, tmpPath, remotePath); err != nil {
+		return "", err
+	}
+	committed = true
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
@@ -368,8 +451,8 @@ func (s *SSHSession) ReadBytesSFTP(remotePath string, maxBytes int64) ([]byte, e
 	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
-// WriteBytesSFTP writes content directly to remotePath via SFTP with strict permissions
-// enforced BEFORE any bytes are written so secret files are never transiently world-readable.
+// WriteBytesSFTP writes content atomically to remotePath via a sibling temp file over SFTP,
+// enforcing strict permissions BEFORE any bytes are written so secret files are never transiently world-readable.
 func (s *SSHSession) WriteBytesSFTP(content []byte, remotePath string, perm os.FileMode) error {
 	sc, err := sftp.NewClient(s.Client)
 	if err != nil {
@@ -377,22 +460,39 @@ func (s *SSHSession) WriteBytesSFTP(content []byte, remotePath string, perm os.F
 	}
 	defer sc.Close()
 
-	dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	tmpPath := sftpTempPath(remotePath)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sc.Remove(tmpPath)
+		}
+	}()
+
+	dst, err := sc.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		return fmt.Errorf("SFTP 创建远端文件 %s 失败: %w", remotePath, err)
+		return fmt.Errorf("SFTP 创建远端临时文件 %s 失败: %w", tmpPath, err)
 	}
-	defer dst.Close()
 
 	if err := dst.Chmod(perm); err != nil {
+		_ = dst.Close()
 		return fmt.Errorf("SFTP 预设 %s 权限失败: %w", remotePath, err)
 	}
 
 	normalized := bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
 	if _, err := dst.Write(normalized); err != nil {
+		_ = dst.Close()
 		return fmt.Errorf("SFTP 写入 %s 失败: %w", remotePath, err)
 	}
 	if err := dst.Chmod(perm); err != nil {
+		_ = dst.Close()
 		return fmt.Errorf("SFTP 设置 %s 权限失败: %w", remotePath, err)
 	}
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("SFTP 关闭 %s 失败: %w", remotePath, err)
+	}
+	if err := sftpAtomicReplace(sc, tmpPath, remotePath); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }

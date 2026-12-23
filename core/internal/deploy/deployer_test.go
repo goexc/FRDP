@@ -828,10 +828,71 @@ func TestResolveValidateAndRenderTelemetryService(t *testing.T) {
 		"StateDirectory=frp-rdp",
 		"ProtectSystem=strict",
 		"ReadOnlyPaths=/etc/frp-rdp /opt/frp-rdp",
+		"TasksMax=64",
+		"MemoryMax=128M",
+		"OOMScoreAdjust=100",
 		"--port 7103",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("frdp-telemetry.service missing %q:\n%s", want, unit)
+		}
+	}
+
+	// Verify Sprint 1 security helpers (HTTPS-only download URL, pinned official frps SHA-256, python3 path allowlist).
+	if _, err := validateDownloadURL("http://example.com/frp.tar.gz"); err == nil {
+		t.Fatalf("validateDownloadURL must reject plain http:// URLs")
+	}
+	if _, err := validateDownloadURL("https://example.com/frp.tar.gz"); err != nil {
+		t.Fatalf("validateDownloadURL should accept https:// URL: %v", err)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		d := DefaultReleaseSHA256("0.72.0", arch)
+		if !reHex64.MatchString(d) {
+			t.Fatalf("expected pinned 64-hex SHA-256 for 0.72.0/%s, got %q", arch, d)
+		}
+	}
+	for _, goodPy := range []string{"/usr/bin/python3", "/usr/local/bin/python3.11"} {
+		if _, err := ValidateRemotePython3Path(goodPy); err != nil {
+			t.Fatalf("expected valid python3 path %q, got %v", goodPy, err)
+		}
+	}
+	for _, badPy := range []string{"/usr/bin/python3;id", "/usr/bin/python3|sh", "/usr/bin/../bin/python3", "/usr/bin/python3%n", "python3"} {
+		if _, err := ValidateRemotePython3Path(badPy); err == nil {
+			t.Fatalf("expected unsafe python3 path %q to be rejected", badPy)
+		}
+	}
+	stunUnit, err := RenderStunSystemdUnit("/usr/bin/python3", "203.0.113.10", 7101, 7102)
+	if err != nil {
+		t.Fatalf("RenderStunSystemdUnit failed: %v", err)
+	}
+	for _, want := range []string{"TasksMax=16", "MemoryMax=64M"} {
+		if !strings.Contains(stunUnit, want) {
+			t.Fatalf("frdp-stun.service missing %q:\n%s", want, stunUnit)
+		}
+	}
+
+	// Verify Sprint 2 cert keypair + SAN reuse validation and POSIX inspect/undeploy guards.
+	ca1, srv1, key1, _, err := GenerateRelayTLSBundle("relay.example.com", "203.0.113.10")
+	if err != nil {
+		t.Fatalf("GenerateRelayTLSBundle: %v", err)
+	}
+	_, _, key2, _, _ := GenerateRelayTLSBundle("relay.example.com", "203.0.113.10")
+	if !ValidateRelayCertBundleWithKey(ca1, srv1, key1, "relay.example.com", "203.0.113.10") {
+		t.Fatalf("expected matching cert+key+SANs to validate")
+	}
+	if ValidateRelayCertBundleWithKey(ca1, srv1, key2, "relay.example.com", "203.0.113.10") {
+		t.Fatalf("expected mismatched server key to be rejected")
+	}
+	if ValidateRelayCertBundleWithKey(ca1, srv1, key1, "relay.example.com", "198.51.100.99") {
+		t.Fatalf("expected changed publicIP missing from SAN to be rejected")
+	}
+	if !strings.Contains(inspectScript, "df -P -k /") || !strings.Contains(inspectScript, "CMINOR") {
+		t.Fatalf("inspectScript missing POSIX df or version-aware frps candidate search")
+	}
+	undeployCheck := RenderUndeployScript(7100, 7101, 7102, 7103)
+	for _, want := range []string{`id -u`, "groupdel frp-rdp", "FRPS_HAD_ASSETS"} {
+		if !strings.Contains(undeployCheck, want) {
+			t.Fatalf("RenderUndeployScript missing %q", want)
 		}
 	}
 
@@ -930,6 +991,26 @@ func TestPythonTelemetryScriptSelfTestAndLiveIngest(t *testing.T) {
 	}
 	if !ready {
 		t.Fatalf("live frdp-telemetry.py did not become ready: %s", lastErr)
+	}
+
+	// Slow-TLS-stall DoS regression check (P0-5): open raw TCP sockets that NEVER send a TLS ClientHello
+	// and verify a legitimate HTTPS probe still succeeds immediately without head-of-line blocking.
+	var stallConns []net.Conn
+	for i := 0; i < 3; i++ {
+		c, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+		if dialErr != nil {
+			t.Fatalf("open stall socket %d: %v", i, dialErr)
+		}
+		stallConns = append(stallConns, c)
+	}
+	defer func() {
+		for _, c := range stallConns {
+			_ = c.Close()
+		}
+	}()
+	okDuringStall, _, stallErr := telemetry.ProbeIngestEndpoint(context.Background(), "127.0.0.1", port, token, caPEM, 1500*time.Millisecond)
+	if !okDuringStall {
+		t.Fatalf("TLS stall DoS regression! Legitimate HTTPS request blocked by idle TCP sockets: %s", stallErr)
 	}
 
 	// Wrong pinned CA must fail.

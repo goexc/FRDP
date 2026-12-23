@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -216,8 +217,8 @@ type ServerInspection struct {
 	FrdpTelemetryActive    bool     `json:"frdpTelemetryActive,omitempty"`
 	FrdpTelemetryPID       int      `json:"frdpTelemetryPid,omitempty"`
 	FrdpTelemetryPort      int      `json:"frdpTelemetryPort,omitempty"`
-	ListeningPorts         []int    `json:"listeningPorts"`
-	ExistingServices       []string `json:"existingServices"`
+	ListeningPorts         []int    `json:"listeningPorts,omitempty"`
+	ExistingServices       []string `json:"existingServices,omitempty"`
 	PortConflicts          []string `json:"portConflicts,omitempty"`
 	StunPortConflicts      []string `json:"stunPortConflicts,omitempty"`
 	TelemetryPortConflicts []string `json:"telemetryPortConflicts,omitempty"`
@@ -418,8 +419,10 @@ type UpdateInspectResult struct {
 	FrpVersion                 string   `json:"frpVersion"`
 	FileCount                  int      `json:"fileCount"`
 	TotalBytes                 int64    `json:"totalBytes"`
-	Files                      []string `json:"files"`
-	StagedEngineSha256         string   `json:"stagedEngineSha256"`
+	Files                      []string          `json:"files,omitempty"`
+	FileSha256                 map[string]string `json:"fileSha256,omitempty"`
+	ManifestVerified           bool              `json:"manifestVerified,omitempty"`
+	StagedEngineSha256         string            `json:"stagedEngineSha256"`
 	CurrentServiceEngineSha256 string   `json:"currentServiceEngineSha256,omitempty"`
 	ServiceInstalled           bool     `json:"serviceInstalled"`
 	ServiceRunning             bool     `json:"serviceRunning"`
@@ -437,10 +440,13 @@ type SelfUpdatePlan struct {
 	PayloadDir           string `json:"payloadDir"`
 	InstallDir           string `json:"installDir"`
 	AppExeName           string `json:"appExeName"`
-	ParentPID            int    `json:"parentPid"`
-	RelaunchMinimized    bool   `json:"relaunchMinimized"`
-	SyncHostService      bool   `json:"syncHostService"`
-	ExpectedEngineSha256 string `json:"expectedEngineSha256"`
+	ParentPID               int               `json:"parentPid"`
+	ParentStartTimeUnixNano int64             `json:"parentStartTimeUnixNano,omitempty"`
+	ParentExePath           string            `json:"parentExePath,omitempty"`
+	RelaunchMinimized       bool              `json:"relaunchMinimized"`
+	SyncHostService         bool              `json:"syncHostService"`
+	ExpectedEngineSha256    string            `json:"expectedEngineSha256"`
+	ExpectedFileSha256      map[string]string `json:"expectedFileSha256,omitempty"`
 	TargetEngineVersion  string `json:"targetEngineVersion"`
 	TargetFrpVersion     string `json:"targetFrpVersion"`
 	StatusFilePath       string `json:"statusFilePath"`
@@ -488,33 +494,80 @@ type EventEmitter struct {
 }
 
 func NewEventEmitter(w io.Writer, secrets ...string) *EventEmitter {
-	cleaned := make([]string, 0, len(secrets))
+	e := &EventEmitter{w: w}
 	for _, s := range secrets {
-		if len(strings.TrimSpace(s)) >= 4 {
-			cleaned = append(cleaned, s)
+		e.AddSecret(s)
+	}
+	return e
+}
+
+func expandSecretVariants(s string) []string {
+	if len(strings.TrimSpace(s)) < 4 {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(cand string) {
+		if len(cand) < 4 {
+			return
+		}
+		if _, ok := seen[cand]; ok {
+			return
+		}
+		seen[cand] = struct{}{}
+		out = append(out, cand)
+		if jb, err := json.Marshal(cand); err == nil && len(jb) >= 2 {
+			esc := string(jb[1 : len(jb)-1])
+			if esc != cand && len(esc) >= 4 {
+				if _, ok := seen[esc]; !ok {
+					seen[esc] = struct{}{}
+					out = append(out, esc)
+				}
+			}
 		}
 	}
-	return &EventEmitter{w: w, secrets: cleaned}
+
+	add(s)
+	if strings.ContainsAny(s, "\r\n") {
+		for _, rawLine := range strings.Split(s, "\n") {
+			line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+			if len(line) >= 12 && !strings.HasPrefix(line, "-----") {
+				add(line)
+			}
+		}
+	}
+	return out
 }
 
 func (e *EventEmitter) AddSecret(s string) {
-	if len(strings.TrimSpace(s)) < 4 {
+	variants := expandSecretVariants(s)
+	if len(variants) == 0 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, existing := range e.secrets {
-		if existing == s {
-			return
+	changed := false
+	for _, v := range variants {
+		exists := false
+		for _, existing := range e.secrets {
+			if existing == v {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			e.secrets = append(e.secrets, v)
+			changed = true
 		}
 	}
-	e.secrets = append(e.secrets, s)
+	if changed {
+		sort.SliceStable(e.secrets, func(i, j int) bool {
+			return len(e.secrets[i]) > len(e.secrets[j])
+		})
+	}
 }
 
-func (e *EventEmitter) Redact(msg string) string {
-	e.mu.Lock()
-	secrets := append([]string(nil), e.secrets...)
-	e.mu.Unlock()
+func redactWithSecrets(msg string, secrets []string) string {
 	out := msg
 	for _, s := range secrets {
 		if s != "" && strings.Contains(out, s) {
@@ -524,22 +577,65 @@ func (e *EventEmitter) Redact(msg string) string {
 	return out
 }
 
+func redactAnyRecursive(v any, secrets []string) any {
+	switch val := v.(type) {
+	case string:
+		return redactWithSecrets(val, secrets)
+	case map[string]any:
+		cp := make(map[string]any, len(val))
+		for k, item := range val {
+			cp[k] = redactAnyRecursive(item, secrets)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(val))
+		for i, item := range val {
+			cp[i] = redactAnyRecursive(item, secrets)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func (e *EventEmitter) Redact(msg string) string {
+	e.mu.Lock()
+	secrets := append([]string(nil), e.secrets...)
+	e.mu.Unlock()
+	return redactWithSecrets(msg, secrets)
+}
+
 func (e *EventEmitter) Emit(ev EngineEvent) {
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().Format(time.RFC3339Nano)
 	}
-	if ev.Message != "" {
-		ev.Message = e.Redact(ev.Message)
-	}
-	if ev.Type == "error" && ev.Data != nil {
-		if rawData, err := json.Marshal(ev.Data); err == nil {
-			redacted := e.Redact(string(rawData))
-			if redacted != string(rawData) {
+	e.mu.Lock()
+	secrets := append([]string(nil), e.secrets...)
+	e.mu.Unlock()
+
+	if len(secrets) > 0 {
+		if ev.Message != "" {
+			ev.Message = redactWithSecrets(ev.Message, secrets)
+		}
+		if ev.LocalAddr != "" {
+			ev.LocalAddr = redactWithSecrets(ev.LocalAddr, secrets)
+		}
+		if ev.Remote != "" {
+			ev.Remote = redactWithSecrets(ev.Remote, secrets)
+		}
+		if ev.NatType != "" {
+			ev.NatType = redactWithSecrets(ev.NatType, secrets)
+		}
+		// Never redact structured "result" payloads (e.g., deploy/host-setup/share-decode intentionally
+		// return generated/decrypted credentials over the private stdout IPC pipe), while redacting
+		// Data on every diagnostic/error/log/progress/state/hostkey event.
+		if ev.Type != "result" && ev.Data != nil {
+			if rawData, err := json.Marshal(ev.Data); err == nil {
 				var parsed any
-				if json.Unmarshal([]byte(redacted), &parsed) == nil {
-					ev.Data = parsed
+				if json.Unmarshal(rawData, &parsed) == nil {
+					ev.Data = redactAnyRecursive(parsed, secrets)
 				} else {
-					ev.Data = redacted
+					ev.Data = redactWithSecrets(string(rawData), secrets)
 				}
 			}
 		}

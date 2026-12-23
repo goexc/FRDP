@@ -45,8 +45,8 @@
             <Button Grid.Column="0" Content="查看本机与部署" Style="{StaticResource GhostButton}"
                     HorizontalAlignment="Left" Click="OnInspectSetup"/>
             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                <Button Content="稍后处理" Style="{StaticResource SecondaryButton}" MinWidth="92" Margin="0,0,10,0" Click="OnLater"/>
-                <Button x:Name="BtnFixNow" Content="立即自动修复" Style="{StaticResource PrimaryButton}" MinWidth="124" Click="OnFixNow"/>
+                <Button Content="稍后处理" Style="{StaticResource SecondaryButton}" MinWidth="92" Margin="0,0,10,0" IsCancel="True" Click="OnLater"/>
+                <Button x:Name="BtnFixNow" Content="立即自动修复" Style="{StaticResource PrimaryButton}" MinWidth="124" IsDefault="True" Click="OnFixNow"/>
             </StackPanel>
         </Grid>
     </Grid>

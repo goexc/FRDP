@@ -165,6 +165,8 @@ func buildVisitorFRPConfigsWithOptions(
 	if err := common.Complete(); err != nil {
 		return nil, nil, fmt.Errorf("初始化访客公共配置失败: %w", err)
 	}
+	// Never inherit ambient HTTP_PROXY/HTTPS_PROXY into TCP+TLS fallback control links.
+	common.Transport.ProxyURL = ""
 
 	var visitors []v1.VisitorConfigurer
 	if req.ForceRelayOnly {
@@ -239,7 +241,7 @@ func RunVisitor(ctx context.Context, req schema.VisitorRequest, emitter *schema.
 
 // RunVisitorWithTelemetry runs the visitor tunnel while emitting structured protocol-switching events to rec.
 func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emitter *schema.EventEmitter, rec *telemetry.Recorder) error {
-	debug.SetMemoryLimit(64 * 1024 * 1024)
+	debug.SetMemoryLimit(128 * 1024 * 1024)
 	sessionStart := time.Now()
 
 	if emitter != nil {
@@ -301,7 +303,10 @@ func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emi
 	}
 	stunReachable := false
 	if !req.ForceRelayOnly {
-		resolvedStun, stunFellBack, primaryDetail, fallbackDetail := ResolveEffectiveStunServerDetailed(effectiveStun, schema.DefaultStunServer)
+		resolvedStun, stunFellBack, primaryDetail, fallbackDetail := ResolveEffectiveStunServerDetailedContext(ctx, effectiveStun, schema.DefaultStunServer)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if stunFellBack && fallbackDetail != nil {
 			stunReachable = fallbackDetail.Reachable
 		} else {
@@ -378,6 +383,7 @@ func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emi
 		localAddr := net.JoinHostPort(bindAddr, strconv.Itoa(bindPort))
 		hook := NewLogHook(emitter, localAddr)
 		hook.SetVisitorMode(true)
+		hook.SetExpectedVisitors(len(visitors))
 		hook.SetTransportInfo(proto, wireProto, tlsVerified)
 		hook.SetTelemetry(rec)
 
@@ -497,18 +503,12 @@ func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emi
 		// Reload only the xtcp visitor once with a distinct MinRetryInterval so FRP immediately restarts
 		// makeNatHole() instead of sleeping through its hardcoded 10s cooldown.
 		var closingService bool
+		svcCtx, svcCancel := context.WithCancel(context.Background())
 		if !req.ForceRelayOnly && req.Host.KeepTunnelOpen && stunReachable {
 			curBindPort := bindPort
 			curProto := proto
 			curDialTimeout := dialTimeout
 			hook.SetOnStunPrepareTimeout(func() bool {
-				_, retryVisitors, buildErr := buildVisitorFRPConfigsWithOptions(
-					req, bindAddr, curBindPort, curProto, wireProto, effectiveStun, curDialTimeout, visitorXtcpMinRetryInterval+1,
-				)
-				if buildErr != nil {
-					return false
-				}
-
 				reasonMu.Lock()
 				if stunFastRetryUsed || closingService || attemptCtx.Err() != nil {
 					reasonMu.Unlock()
@@ -517,6 +517,14 @@ func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emi
 				stunFastRetryUsed = true
 				reloadWg.Add(1)
 				reasonMu.Unlock()
+
+				_, retryVisitors, buildErr := buildVisitorFRPConfigsWithOptions(
+					req, bindAddr, curBindPort, curProto, wireProto, effectiveStun, curDialTimeout, visitorXtcpMinRetryInterval+1,
+				)
+				if buildErr != nil {
+					reloadWg.Done()
+					return false
+				}
 
 				go func() {
 					defer reloadWg.Done()
@@ -551,13 +559,20 @@ func RunVisitorWithTelemetry(ctx context.Context, req schema.VisitorRequest, emi
 			reasonMu.Lock()
 			closingService = true
 			reasonMu.Unlock()
+			// Wait for any in-flight UpdateAllConfigurer reload BEFORE stopping svr.Run(svcCtx)
+			// so a reloaded visitor cannot leak a loopback listener after teardown.
 			reloadWg.Wait()
+			if ctx.Err() != nil {
+				hook.Close()
+			}
+			svcCancel()
 			svr.Close()
 		}()
 
-		runErr := svr.Run(attemptCtx)
+		runErr := svr.Run(svcCtx)
 		attemptCancel()
 		<-closeDone
+		svcCancel()
 		stopOfflineTimer()
 		hook.Close()
 

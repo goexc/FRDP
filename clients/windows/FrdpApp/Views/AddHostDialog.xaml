@@ -2,8 +2,8 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Style="{StaticResource AppWindowStyle}"
-        Title="添加 / 编辑远程主机" Height="620" Width="540"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
+        Title="添加 / 编辑远程主机" Height="560" Width="540" MinHeight="420" MinWidth="460"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip">
     <Grid Margin="22">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -37,8 +37,16 @@
                     </StackPanel>
                 </Grid>
 
-                <TextBlock Text="中转认证 Token" Style="{StaticResource FieldLabel}"/>
-                <TextBox x:Name="TxtAuthToken" FontFamily="Consolas" Margin="0,0,0,10"/>
+                <Grid Margin="0,0,0,4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="中转认证 Token" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0"/>
+                    <Button x:Name="BtnToggleAuthToken" Grid.Column="1" Content="显示" Style="{StaticResource GhostButton}" FontSize="11.5" Padding="8,2" Click="OnToggleAuthTokenClick"/>
+                </Grid>
+                <PasswordBox x:Name="PwdAuthToken" FontFamily="Consolas" Margin="0,0,0,10"/>
+                <TextBox x:Name="TxtAuthToken" FontFamily="Consolas" Margin="0,0,0,10" Visibility="Collapsed"/>
 
                 <Grid Margin="0,0,0,4">
                     <Grid.ColumnDefinitions>
@@ -69,8 +77,16 @@
                     </StackPanel>
                 </Grid>
 
-                <TextBlock Text="主机访问密钥 (SecretKey)" Style="{StaticResource FieldLabel}"/>
-                <TextBox x:Name="TxtSecretKey" FontFamily="Consolas" Margin="0,0,0,10"/>
+                <Grid Margin="0,0,0,4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="主机访问密钥 (SecretKey)" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0"/>
+                    <Button x:Name="BtnToggleSecretKey" Grid.Column="1" Content="显示" Style="{StaticResource GhostButton}" FontSize="11.5" Padding="8,2" Click="OnToggleSecretKeyClick"/>
+                </Grid>
+                <PasswordBox x:Name="PwdSecretKey" FontFamily="Consolas" Margin="0,0,0,10"/>
+                <TextBox x:Name="TxtSecretKey" FontFamily="Consolas" Margin="0,0,0,10" Visibility="Collapsed"/>
 
                 <TextBlock Text="Windows 登录用户名（可选）" Style="{StaticResource FieldLabel}"/>
                 <TextBox x:Name="TxtRdpUser" Margin="0,0,0,6"/>
@@ -108,8 +124,8 @@
         </ScrollViewer>
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
-            <Button Content="取消" Style="{StaticResource SecondaryButton}" Width="88" Margin="0,0,10,0" Click="OnCancel"/>
-            <Button Content="保存" Style="{StaticResource PrimaryButton}" Width="104" Click="OnSave"/>
+            <Button Content="取消" Style="{StaticResource SecondaryButton}" Width="88" Margin="0,0,10,0" IsCancel="True" Click="OnCancel"/>
+            <Button Content="保存" Style="{StaticResource PrimaryButton}" Width="104" IsDefault="True" Click="OnSave"/>
         </StackPanel>
     </Grid>
 </Window>

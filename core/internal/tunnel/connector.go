@@ -302,12 +302,19 @@ func IsQuicTransportFallbackEligible(err error) bool {
 }
 
 func doStunBindingWithRetry(
+	ctx context.Context,
 	conn *net.UDPConn,
 	stClient *stun.Client,
 	target *net.UDPAddr,
 	totalTimeout time.Duration,
 	maxAttempts int,
 ) (stun.BindingResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stun.BindingResponse{}, err
+	}
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
@@ -320,6 +327,9 @@ func doStunBindingWithRetry(
 	}
 
 	overallDeadline := time.Now().Add(totalTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(overallDeadline) {
+		overallDeadline = dl
+	}
 	perAttempt := totalTimeout / time.Duration(maxAttempts)
 	if perAttempt < 350*time.Millisecond {
 		perAttempt = 350 * time.Millisecond
@@ -327,6 +337,9 @@ func doStunBindingWithRetry(
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return stun.BindingResponse{}, err
+		}
 		remaining := time.Until(overallDeadline)
 		if remaining <= 0 {
 			break
@@ -339,6 +352,9 @@ func doStunBindingWithRetry(
 		resp, err := stClient.Do(tx)
 		if err == nil {
 			return resp, nil
+		}
+		if ctx.Err() != nil {
+			return stun.BindingResponse{}, ctx.Err()
 		}
 		lastErr = err
 		var netErr net.Error
@@ -400,13 +416,55 @@ type StunProbeDetail struct {
 	Error      string
 }
 
+func resolveUDP4Context(ctx context.Context, hostPort string, timeout time.Duration) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid udp port %q", portStr)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return nil, fmt.Errorf("not an IPv4 address: %s", host)
+		}
+		return &net.UDPAddr{IP: ip4, Port: port}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(rctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ipa := range ips {
+		if ip4 := ipa.IP.To4(); ip4 != nil {
+			return &net.UDPAddr{IP: ip4, Port: port}, nil
+		}
+	}
+	return nil, fmt.Errorf("no IPv4 address for %s", host)
+}
+
 // CheckStunDetailed tests whether stunServer responds to a two-step RFC 5780 STUN Binding
 // request within timeout (with 2-attempt UDP retransmission per step) and returns full timing & error diagnostics.
-func CheckStunDetailed(stunServer string, timeout time.Duration) (detail StunProbeDetail) {
+func CheckStunDetailed(stunServer string, timeout time.Duration) StunProbeDetail {
+	return CheckStunDetailedContext(context.Background(), stunServer, timeout)
+}
+
+// CheckStunDetailedContext performs a context-cancellable two-step RFC 5780 STUN probe with shared budget.
+func CheckStunDetailedContext(ctx context.Context, stunServer string, timeout time.Duration) (detail StunProbeDetail) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target := strings.TrimSpace(stunServer)
 	detail = StunProbeDetail{Server: target}
 	if target == "" {
 		detail.Error = "empty stun server"
+		return detail
+	}
+	if err := ctx.Err(); err != nil {
+		detail.Error = err.Error()
 		return detail
 	}
 	if timeout <= 0 {
@@ -415,6 +473,9 @@ func CheckStunDetailed(stunServer string, timeout time.Duration) (detail StunPro
 	totalStart := time.Now()
 	defer func() { detail.TotalMs = time.Since(totalStart).Milliseconds() }()
 
+	probeCtx, cancel := context.WithTimeout(ctx, timeout*2)
+	defer cancel()
+
 	conn, err := net.ListenUDP("udp4", nil)
 	if err != nil {
 		detail.Error = "listen udp: " + err.Error()
@@ -422,19 +483,24 @@ func CheckStunDetailed(stunServer string, timeout time.Duration) (detail StunPro
 	}
 	defer conn.Close()
 
+	stopCancel := context.AfterFunc(probeCtx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+	})
+	defer stopCancel()
+
 	stClient, err := stun.NewClient(conn)
 	if err != nil {
 		detail.Error = "init stun client: " + err.Error()
 		return detail
 	}
-	primaryAddr, err := net.ResolveUDPAddr("udp4", target)
+	primaryAddr, err := resolveUDP4Context(probeCtx, target, timeout)
 	if err != nil {
 		detail.Error = "resolve primary: " + err.Error()
 		return detail
 	}
 
 	s1Start := time.Now()
-	resp1, err := doStunBindingWithRetry(conn, stClient, primaryAddr, timeout, 2)
+	resp1, err := doStunBindingWithRetry(probeCtx, conn, stClient, primaryAddr, timeout, 2)
 	detail.Step1Ms = time.Since(s1Start).Milliseconds()
 	if err != nil {
 		detail.Error = "step1: " + err.Error()
@@ -453,7 +519,7 @@ func CheckStunDetailed(stunServer string, timeout time.Duration) (detail StunPro
 	detail.OtherAddr = resp1.OtherAddr.String()
 
 	s2Start := time.Now()
-	resp2, err := doStunBindingWithRetry(conn, stClient, resp1.OtherAddr, timeout, 2)
+	resp2, err := doStunBindingWithRetry(probeCtx, conn, stClient, resp1.OtherAddr, timeout, 2)
 	detail.Step2Ms = time.Since(s2Start).Milliseconds()
 	if err != nil {
 		detail.Error = "step2: " + err.Error()
@@ -478,6 +544,14 @@ func QuickCheckStunReachable(stunServer string, timeout time.Duration) bool {
 // ResolveEffectiveStunServerDetailed verifies configuredStun (and fallbackStun if needed) and returns
 // detailed step timings and error diagnostics for telemetry.
 func ResolveEffectiveStunServerDetailed(configuredStun, defaultStun string) (effective string, fellBack bool, primaryDetail StunProbeDetail, fallbackDetail *StunProbeDetail) {
+	return ResolveEffectiveStunServerDetailedContext(context.Background(), configuredStun, defaultStun)
+}
+
+// ResolveEffectiveStunServerDetailedContext is the context-cancellable version of ResolveEffectiveStunServerDetailed.
+func ResolveEffectiveStunServerDetailedContext(ctx context.Context, configuredStun, defaultStun string) (effective string, fellBack bool, primaryDetail StunProbeDetail, fallbackDetail *StunProbeDetail) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg := strings.TrimSpace(configuredStun)
 	def := strings.TrimSpace(defaultStun)
 	if cfg == "" {
@@ -490,11 +564,11 @@ func ResolveEffectiveStunServerDetailed(configuredStun, defaultStun string) (eff
 	if host, _, err := net.SplitHostPort(cfg); err == nil && IsLoopbackIP(host) {
 		return cfg, false, StunProbeDetail{Server: cfg, Error: "loopback_skipped"}, nil
 	}
-	primaryDetail = CheckStunDetailed(cfg, 1400*time.Millisecond)
-	if primaryDetail.Reachable || strings.EqualFold(cfg, def) || def == "" {
+	primaryDetail = CheckStunDetailedContext(ctx, cfg, 1400*time.Millisecond)
+	if primaryDetail.Reachable || ctx.Err() != nil || strings.EqualFold(cfg, def) || def == "" {
 		return cfg, false, primaryDetail, nil
 	}
-	fb := CheckStunDetailed(def, 1400*time.Millisecond)
+	fb := CheckStunDetailedContext(ctx, def, 1400*time.Millisecond)
 	fallbackDetail = &fb
 	if fb.Reachable {
 		return def, true, primaryDetail, fallbackDetail
@@ -542,7 +616,7 @@ func ProbeFRPHandshake(
 	}
 	wireProto, err := NormalizeWireProtocol(preferredWireProto)
 	if err != nil {
-		return false, 0, "", true, err.Error()
+		return false, 0, "", false, err.Error()
 	}
 
 	attemptOK, lat, err := probeSingleFRPHandshake(ctx, addr, port, token, proto, wireProto, caCertPEM, timeout)
@@ -550,13 +624,13 @@ func ProbeFRPHandshake(
 		return true, lat, wireProto, true, ""
 	}
 	if err == nil {
-		return false, lat, "", true, "握手失败"
+		return false, lat, "", false, "握手失败"
 	}
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-		return false, lat, "", true, "连接超时（云安全组或网络可能拦截了该端口）"
+		return false, lat, "", false, "连接超时（云安全组或网络可能拦截了该端口）"
 	}
-	return false, lat, "", true, err.Error()
+	return false, lat, "", false, err.Error()
 }
 
 func probeSingleFRPHandshake(
@@ -593,6 +667,7 @@ func probeSingleFRPHandshake(
 	if err := common.Complete(); err != nil {
 		return false, 0, err
 	}
+	common.Transport.ProxyURL = ""
 	authRuntime, err := auth.BuildClientAuth(&common.Auth)
 	if err != nil {
 		return false, 0, err

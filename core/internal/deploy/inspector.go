@@ -15,7 +15,7 @@ echo "KEY:OS=$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | head -n1 | 
 echo "KEY:KERNEL=$(uname -r)"
 echo "KEY:ARCH=$(uname -m)"
 echo "KEY:MEM=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2","$7}')"
-echo "KEY:DISK=$(df -BG / 2>/dev/null | awk 'NR==2 {print $4}')"
+echo "KEY:DISK=$(df -P -k / 2>/dev/null | awk 'NR==2 {printf "%dG", int($4/1048576)}')"
 echo "KEY:BBR=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
 echo "KEY:QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
 echo "KEY:WMEM=$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null || true)"
@@ -52,18 +52,31 @@ else
   echo "KEY:FRPSRDP_LOG_LEVEL="
 fi
 EXISTING_FRPS=""
+EXISTING_FRPS_VER=""
+FALLBACK_FRPS=""
+FALLBACK_FRPS_VER=""
 for cand in /opt/frp-rdp/frps /usr/local/bin/frps /usr/bin/frps $(command -v frps 2>/dev/null || true); do
   if [ -n "$cand" ] && [ -x "$cand" ]; then
-    EXISTING_FRPS="$cand"
-    break
+    CVER=$("$cand" --version 2>/dev/null | head -n1 || true)
+    if [ -z "$FALLBACK_FRPS" ]; then
+      FALLBACK_FRPS="$cand"
+      FALLBACK_FRPS_VER="$CVER"
+    fi
+    CMAJOR=$(printf '%s' "$CVER" | sed -nE 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\1/p')
+    CMINOR=$(printf '%s' "$CVER" | sed -nE 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\2/p')
+    if [ -n "$CMAJOR" ] && [ -n "$CMINOR" ] && { [ "$CMAJOR" -gt 0 ] || [ "$CMINOR" -ge 72 ]; }; then
+      EXISTING_FRPS="$cand"
+      EXISTING_FRPS_VER="$CVER"
+      break
+    fi
   fi
 done
-echo "KEY:EXISTING_FRPS_PATH=$EXISTING_FRPS"
-if [ -n "$EXISTING_FRPS" ]; then
-  echo "KEY:EXISTING_FRPS_VER=$("$EXISTING_FRPS" --version 2>/dev/null | head -n1 || true)"
-else
-  echo "KEY:EXISTING_FRPS_VER="
+if [ -z "$EXISTING_FRPS" ]; then
+  EXISTING_FRPS="$FALLBACK_FRPS"
+  EXISTING_FRPS_VER="$FALLBACK_FRPS_VER"
 fi
+echo "KEY:EXISTING_FRPS_PATH=$EXISTING_FRPS"
+echo "KEY:EXISTING_FRPS_VER=$EXISTING_FRPS_VER"
 PY3_PATH=$(command -v python3 2>/dev/null || true)
 echo "KEY:PYTHON3_PATH=$PY3_PATH"
 if [ -n "$PY3_PATH" ]; then

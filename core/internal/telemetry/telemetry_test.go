@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -19,6 +20,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -233,5 +236,191 @@ func TestSanitizeNodeIDNonASCIIStability(t *testing.T) {
 	}
 	if cjk1 == cjk2 {
 		t.Fatalf("expected distinct CJK hostnames to produce distinct nodeIds: %q == %q", cjk1, cjk2)
+	}
+}
+
+func TestRecorderRedactsJSONEscapedAndMultilinePEM(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "escaped.jsonl")
+	specialSecret := `sec"ret\path<&>val`
+	pemSecret := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\nLINE2SECRETBODY1234567890ABCDEFGH\n-----END PRIVATE KEY-----"
+
+	rec := NewRecorder(Config{
+		Role:       "visitor",
+		NodeID:     "node-escape",
+		AppVersion: "2.2.0",
+		FilePath:   logPath,
+		Secrets:    []string{`sec"ret`, specialSecret, pemSecret},
+	})
+	rec.Record(Event{
+		Event:  "err_test",
+		Stage:  "stage-" + specialSecret,
+		Reason: "reason-" + specialSecret,
+		Error:  "err " + specialSecret + " " + pemSecret,
+		Fields: map[string]any{
+			"nested": map[string]any{
+				"raw":  specialSecret,
+				"list": []any{"body LINE2SECRETBODY1234567890ABCDEFGH"},
+			},
+		},
+	})
+	rec.Close(time.Second)
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	text := string(data)
+	for _, forbidden := range []string{
+		specialSecret,
+		`sec\"ret\\path`,
+		`path<&>val`,
+		"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ",
+		"LINE2SECRETBODY1234567890ABCDEFGH",
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("secret fragment %q leaked in telemetry JSONL:\n%s", forbidden, text)
+		}
+	}
+	var ev Event
+	if err := json.Unmarshal(bytes.TrimSpace(data), &ev); err != nil {
+		t.Fatalf("redacted JSONL must stay valid JSON: %v\n%s", err, text)
+	}
+}
+
+func TestRecorderSeqPruningPoisonPillAndMultiBatchClose(t *testing.T) {
+	caPEM, srvCert := generateLoopbackTLS(t)
+	token := "telemetry-seq-test-token-0123456789"
+
+	var (
+		mu             sync.Mutex
+		receivedLines  []string
+		rejectNext413  atomic.Bool
+		blockFirstReq  = make(chan struct{})
+		inFirstReq     = make(chan struct{})
+		firstReqSeen   atomic.Bool
+	)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if firstReqSeen.CompareAndSwap(false, true) {
+			close(inFirstReq)
+			<-blockFirstReq
+		}
+		if rejectNext413.Swap(false) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		mu.Lock()
+		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			if line != "" {
+				receivedLines = append(receivedLines, line)
+			}
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{srvCert}, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	rec := NewRecorder(Config{
+		Role:           "visitor",
+		NodeID:         "seq-node",
+		FilePath:       filepath.Join(t.TempDir(), "seq.jsonl"),
+		UploadEnabled:  true,
+		RelayAddr:      "127.0.0.1",
+		TelemetryPort:  port,
+		AuthToken:      token,
+		TlsCaCertPem:   caPEM,
+		FlushBatchSize: 1000, // manual flush control
+	})
+
+	// 1. Oversized single event (> MaxSingleEventBytes) is capped safely.
+	rec.Record(Event{
+		Event: "oversized",
+		Error: strings.Repeat("E", 25000),
+		Fields: map[string]any{
+			"blob": strings.Repeat("X", 25000),
+		},
+	})
+
+	// 2. Trigger first Flush, pause inside HTTP handler, and concurrently overwrite ring buffer (>256 new events).
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- rec.Flush(context.Background()) }()
+	<-inFirstReq
+
+	for i := 0; i < MaxPendingQueue+10; i++ {
+		rec.Record(Event{Event: "ring_ev", Stage: "s", Fields: map[string]any{"idx": i}})
+	}
+	close(blockFirstReq)
+	if err := <-flushDone; err != nil {
+		t.Fatalf("first Flush failed: %v", err)
+	}
+
+	// All newly recorded events in the ring buffer (seq > maxSentSeq) MUST survive pruning and upload on Flush!
+	if err := rec.Flush(context.Background()); err != nil {
+		t.Fatalf("second Flush failed: %v", err)
+	}
+	mu.Lock()
+	foundLatest := false
+	for _, line := range receivedLines {
+		if strings.Contains(line, `"idx":265`) {
+			foundLatest = true
+		}
+		if len(line) > MaxSingleEventBytes {
+			mu.Unlock()
+			t.Fatalf("event exceeded MaxSingleEventBytes (%d > %d)", len(line), MaxSingleEventBytes)
+		}
+	}
+	mu.Unlock()
+	if !foundLatest {
+		t.Fatalf("expected latest concurrent ring-buffer event idx=265 to survive seq-based pruning")
+	}
+
+	// 3. Permanent HTTP 413 poison-pill batch is dropped so subsequent valid event still uploads cleanly.
+	rejectNext413.Store(true)
+	rec.Record(Event{Event: "poison_ev"})
+	if err := rec.Flush(context.Background()); err == nil {
+		t.Fatalf("expected 413 error from Flush")
+	}
+	rec.Record(Event{Event: "after_poison_ok"})
+	if err := rec.Flush(context.Background()); err != nil {
+		t.Fatalf("expected subsequent event after poison pill to upload cleanly: %v", err)
+	}
+	mu.Lock()
+	foundAfterPoison := false
+	for _, line := range receivedLines {
+		if strings.Contains(line, `"event":"after_poison_ok"`) {
+			foundAfterPoison = true
+		}
+	}
+	mu.Unlock()
+	if !foundAfterPoison {
+		t.Fatalf("expected after_poison_ok event to be uploaded once poison batch was dropped")
+	}
+
+	// 4. Close() must drain MULTIPLE batches exceeding 100 KiB total.
+	bigPad := strings.Repeat("P", 12000)
+	for i := 0; i < 12; i++ {
+		rec.Record(Event{Event: "close_batch", Fields: map[string]any{"n": i, "pad": bigPad}})
+	}
+	rec.Close(3 * time.Second)
+	mu.Lock()
+	closeBatchCount := 0
+	for _, line := range receivedLines {
+		if strings.Contains(line, `"event":"close_batch"`) {
+			closeBatchCount++
+		}
+	}
+	mu.Unlock()
+	if closeBatchCount != 12 {
+		t.Fatalf("expected Close() to drain all 12 multi-batch events (>140 KiB), got %d", closeBatchCount)
+	}
+	dropped, errs := rec.Stats()
+	if dropped == 0 || errs == 0 {
+		t.Fatalf("expected non-zero diagnostic stats (dropped=%d, uploadErrors=%d)", dropped, errs)
 	}
 }

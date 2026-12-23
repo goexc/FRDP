@@ -69,23 +69,31 @@ public static class TcpConnectionHelper
         if (ret != ErrorInsufficientBuffer || bufferSize <= 0)
             return false;
 
-        bufferSize += 4096;
-        IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+        int allocatedSize = bufferSize + 4096;
+        IntPtr buffer = Marshal.AllocHGlobal(allocatedSize);
         try
         {
-            ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AfInet, TcpTableOwnerPidAll);
-            if (ret == ErrorInsufficientBuffer && bufferSize > 0)
+            for (int attempt = 0; attempt < 3; attempt++)
             {
+                int querySize = allocatedSize;
+                ret = GetExtendedTcpTable(buffer, ref querySize, false, AfInet, TcpTableOwnerPidAll);
+                if (ret != ErrorInsufficientBuffer || querySize <= 0)
+                {
+                    break;
+                }
                 Marshal.FreeHGlobal(buffer);
-                bufferSize += 4096;
-                buffer = Marshal.AllocHGlobal(bufferSize);
-                ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AfInet, TcpTableOwnerPidAll);
+                buffer = IntPtr.Zero;
+                allocatedSize = querySize + 4096;
+                buffer = Marshal.AllocHGlobal(allocatedSize);
             }
-            if (ret != 0)
+            if (ret != 0 || buffer == IntPtr.Zero || allocatedSize < sizeof(int))
                 return false;
 
             int rowCount = Marshal.ReadInt32(buffer);
             int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
+            if (rowCount < 0 || sizeof(int) + (long)rowCount * rowSize > allocatedSize)
+                return false;
+
             IntPtr rowPtr = IntPtr.Add(buffer, sizeof(int));
 
             for (int i = 0; i < rowCount; i++)
@@ -111,7 +119,10 @@ public static class TcpConnectionHelper
         }
         finally
         {
-            Marshal.FreeHGlobal(buffer);
+            if (buffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -147,9 +148,9 @@ func CertSHA256Fingerprint(certPEM string) string {
 	return "SHA256:" + hex.EncodeToString(sum[:])
 }
 
-// ValidateRelayCertBundleForHost verifies that serverCertPEM is signed by caCertPEM, valid for
-// host (or publicIP if host is empty), and has at least 30 days of remaining validity so routine
-// re-deploys can safely preserve existing trust anchors without breaking already-paired hosts.
+// ValidateRelayCertBundleForHost verifies that serverCertPEM is signed by caCertPEM,
+// both CA and leaf have at least 30 days of remaining validity, and leaf SANs cover both
+// host and publicIP (when supplied) so routine re-deploys safely preserve valid trust anchors.
 func ValidateRelayCertBundleForHost(caCertPEM, serverCertPEM, host, publicIP string) bool {
 	caPEM := strings.TrimSpace(caCertPEM)
 	srvPEM := strings.TrimSpace(serverCertPEM)
@@ -157,38 +158,65 @@ func ValidateRelayCertBundleForHost(caCertPEM, serverCertPEM, host, publicIP str
 		return false
 	}
 
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+	minValidUntil := time.Now().UTC().Add(30 * 24 * time.Hour)
+
+	caBlock, _ := pem.Decode([]byte(caPEM))
+	if caBlock == nil || caBlock.Type != "CERTIFICATE" {
 		return false
 	}
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil || !caCert.IsCA || minValidUntil.After(caCert.NotAfter) {
+		return false
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+
 	block, _ := pem.Decode([]byte(srvPEM))
-	if block == nil {
+	if block == nil || block.Type != "CERTIFICATE" {
 		return false
 	}
 	leaf, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
+	if err != nil || minValidUntil.After(leaf.NotAfter) {
 		return false
 	}
 
-	// Ensure at least 30 days before expiry.
-	if time.Now().UTC().Add(30 * 24 * time.Hour).After(leaf.NotAfter) {
+	var targets []string
+	if h := strings.TrimSpace(host); h != "" {
+		targets = append(targets, h)
+	}
+	if ip := strings.TrimSpace(publicIP); ip != "" && !strings.EqualFold(ip, strings.TrimSpace(host)) {
+		targets = append(targets, ip)
+	}
+	if len(targets) == 0 {
 		return false
 	}
 
-	target := strings.TrimSpace(host)
-	if target == "" {
-		target = strings.TrimSpace(publicIP)
+	now := time.Now().UTC()
+	for _, target := range targets {
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			Roots:       pool,
+			DNSName:     target,
+			CurrentTime: now,
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err != nil {
+			return false
+		}
 	}
-	if target == "" {
+	return true
+}
+
+// ValidateRelayCertBundleWithKey additionally verifies that serverKeyPEM matches serverCertPEM
+// before reusing an on-disk relay certificate bundle.
+func ValidateRelayCertBundleWithKey(caCertPEM, serverCertPEM, serverKeyPEM, host, publicIP string) bool {
+	if !ValidateRelayCertBundleForHost(caCertPEM, serverCertPEM, host, publicIP) {
 		return false
 	}
-
-	_, err = leaf.Verify(x509.VerifyOptions{
-		Roots:       pool,
-		DNSName:     target,
-		CurrentTime: time.Now().UTC(),
-		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
+	keyPEM := strings.TrimSpace(serverKeyPEM)
+	if keyPEM == "" {
+		return false
+	}
+	_, err := tls.X509KeyPair([]byte(strings.TrimSpace(serverCertPEM)), []byte(keyPEM))
 	return err == nil
 }
 

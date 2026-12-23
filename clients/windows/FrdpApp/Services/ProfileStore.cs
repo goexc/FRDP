@@ -1,4 +1,5 @@
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using FrdpApp.Models;
@@ -19,8 +20,10 @@ public sealed class ProfileStore
     };
 
     private readonly string _storePath;
+    private readonly string _lastGoodBackupPath;
 
     public string? LastLoadWarning { get; private set; }
+    public bool IsReadOnlyProtected { get; private set; }
 
     public ProfileStore()
     {
@@ -29,30 +32,98 @@ public sealed class ProfileStore
             "FRDP");
         Directory.CreateDirectory(baseDir);
         _storePath = Path.Combine(baseDir, "profiles.dat");
+        _lastGoodBackupPath = Path.Combine(baseDir, "profiles.dat.lastgood.bak");
+    }
+
+    private static AppStoreData ReadAndDecryptWithRetry(string path)
+    {
+        Exception? lastErr = null;
+        int delayMs = 40;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                byte[] cipher;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    cipher = new byte[fs.Length];
+                    fs.ReadExactly(cipher);
+                }
+                byte[] plain = DpapiCrypto.Unprotect(cipher);
+                try
+                {
+                    string json = Encoding.UTF8.GetString(plain);
+                    return JsonSerializer.Deserialize<AppStoreData>(json, JsonOptions) ?? new AppStoreData();
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(plain);
+                }
+            }
+            catch (IOException ex) when (attempt < 4)
+            {
+                lastErr = ex;
+                Thread.Sleep(delayMs);
+                delayMs *= 2;
+            }
+            catch (UnauthorizedAccessException ex) when (attempt < 4)
+            {
+                lastErr = ex;
+                Thread.Sleep(delayMs);
+                delayMs *= 2;
+            }
+        }
+        throw lastErr ?? new IOException($"无法读取配置文件 {path}");
     }
 
     public AppStoreData Load()
     {
         LastLoadWarning = null;
+        IsReadOnlyProtected = false;
         if (!File.Exists(_storePath))
         {
+            if (File.Exists(_lastGoodBackupPath))
+            {
+                try
+                {
+                    var recovered = ReadAndDecryptWithRetry(_lastGoodBackupPath);
+                    MigrateIfNeeded(recovered);
+                    LastLoadWarning = "检测到主配置文件缺失，已从最近一次完好备份自动恢复配置。";
+                    return recovered;
+                }
+                catch { }
+            }
             return new AppStoreData();
         }
         try
         {
-            byte[] cipher = File.ReadAllBytes(_storePath);
-            byte[] plain = DpapiCrypto.Unprotect(cipher);
-            string json = Encoding.UTF8.GetString(plain);
-            var data = JsonSerializer.Deserialize<AppStoreData>(json, JsonOptions) ?? new AppStoreData();
+            var data = ReadAndDecryptWithRetry(_storePath);
             MigrateIfNeeded(data);
             return data;
         }
         catch (Exception ex)
         {
+            // Attempt recovery from the last known good encrypted backup before falling back to read-only empty state.
+            if (File.Exists(_lastGoodBackupPath))
+            {
+                try
+                {
+                    var recovered = ReadAndDecryptWithRetry(_lastGoodBackupPath);
+                    string? corruptBackup = TryBackupCorruptStore();
+                    MigrateIfNeeded(recovered);
+                    LastLoadWarning = string.IsNullOrWhiteSpace(corruptBackup)
+                        ? $"主配置文件读取异常（{ex.Message}），已自动从完好备份恢复。"
+                        : $"主配置文件读取异常（{ex.Message}），原文件已备份至 {corruptBackup}，并已从完好备份恢复。";
+                    return recovered;
+                }
+                catch { }
+            }
+
             string? backupPath = TryBackupCorruptStore();
+            IsReadOnlyProtected = true;
             LastLoadWarning = string.IsNullOrWhiteSpace(backupPath)
-                ? $"读取本地加密配置文件失败（{ex.Message}），已暂以空配置启动。"
-                : $"读取本地加密配置文件失败（{ex.Message}），原文件已备份至 {backupPath}，当前暂以空配置启动。";
+                ? $"读取本地加密配置文件失败（{ex.Message}），已启用防覆写保护（禁止自动保存清空原文件），建议重启 FRDP 或检查杀毒软件占用。"
+                : $"读取本地加密配置文件失败（{ex.Message}），原文件已备份至 {backupPath}；已启用防覆写保护以防清空原配置。";
             return new AppStoreData();
         }
     }
@@ -108,15 +179,52 @@ public sealed class ProfileStore
         }
     }
 
-    public void Save(AppStoreData data)
+    private static void WriteAtomicSynced(string targetPath, byte[] bytes)
     {
+        string tmpPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+    }
+
+    public void Save(AppStoreData data, bool allowOverrideWriteGuard = false)
+    {
+        // Guard against silently clobbering an existing profiles.dat with an empty store after a transient AV/file lock.
+        if (IsReadOnlyProtected && !allowOverrideWriteGuard)
+        {
+            return;
+        }
+
         string json = JsonSerializer.Serialize(data, JsonOptions);
         byte[] plain = Encoding.UTF8.GetBytes(json);
-        byte[] cipher = DpapiCrypto.Protect(plain, localMachine: false);
+        byte[] cipher;
+        try
+        {
+            cipher = DpapiCrypto.Protect(plain, localMachine: false);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
 
-        string tmpPath = _storePath + ".tmp";
-        File.WriteAllBytes(tmpPath, cipher);
-        File.Move(tmpPath, _storePath, overwrite: true);
+        WriteAtomicSynced(_storePath, cipher);
+        IsReadOnlyProtected = false;
+        try
+        {
+            WriteAtomicSynced(_lastGoodBackupPath, cipher);
+        }
+        catch { }
     }
 
     public void UpsertRelay(AppStoreData data, RelayServerInfo relay)
@@ -132,7 +240,7 @@ public sealed class ProfileStore
         {
             data.Relays.Insert(0, relay);
         }
-        Save(data);
+        Save(data, allowOverrideWriteGuard: true);
     }
 
     public void UpsertHost(AppStoreData data, HostConnectionInfo host)
@@ -150,7 +258,7 @@ public sealed class ProfileStore
         {
             data.Hosts.Insert(0, host);
         }
-        Save(data);
+        Save(data, allowOverrideWriteGuard: true);
     }
 
     public void RemoveRelay(AppStoreData data, string serverAddr, int serverPort)
