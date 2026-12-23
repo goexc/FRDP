@@ -23,10 +23,8 @@
 
                 <!-- Brand Header -->
                 <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="18,22,16,22" VerticalAlignment="Center">
-                    <Border Width="34" Height="34" CornerRadius="8" Background="{StaticResource BrandPrimary}">
-                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="White"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    </Border>
+                    <Image Source="{StaticResource FrdpBrandLogoImage}" Width="34" Height="34"
+                           RenderOptions.BitmapScalingMode="HighQuality" SnapsToDevicePixels="True"/>
                     <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
                         <TextBlock Text="FRDP" FontSize="16" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
                         <TextBlock Text="远程桌面穿透" FontSize="11" Foreground="{StaticResource TextSecondary}"/>
@@ -163,6 +161,9 @@
                     </StackPanel>
                     <StackPanel x:Name="PanelConnectHeaderActions" Grid.Column="2" Orientation="Horizontal"
                                 HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
+                        <Button x:Name="BtnDisconnectAll" Content="全部断开" Style="{StaticResource DangerSoftButton}"
+                                Margin="0,0,8,0" Visibility="Collapsed" Click="OnDisconnectAllClick"
+                                ToolTip="同时断开所有已连接的远程电脑加密隧道"/>
                         <Button Content="导入连接码" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnImportShareCodeClick"/>
                         <Button Content="+ 手动添加" Style="{StaticResource GhostButton}" Click="OnAddHostClick"/>
                     </StackPanel>
@@ -172,10 +173,9 @@
                 <Border x:Name="PanelConnectEmpty" Grid.Row="1" Style="{StaticResource CardBorder}"
                         HorizontalAlignment="Center" VerticalAlignment="Center" Width="500" Padding="34" Margin="0,0,0,30">
                     <StackPanel HorizontalAlignment="Center">
-                        <Border Width="56" Height="56" CornerRadius="14" Background="{StaticResource BrandSoftBg}" HorizontalAlignment="Center" Margin="0,0,0,16">
-                            <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="26" Foreground="{StaticResource BrandPrimary}"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
+                        <Image Source="{StaticResource FrdpBrandLogoImage}" Width="56" Height="56"
+                               HorizontalAlignment="Center" Margin="0,0,0,16"
+                               RenderOptions.BitmapScalingMode="HighQuality" SnapsToDevicePixels="True"/>
                         <TextBlock Text="还没有已保存的远程电脑" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center"/>
                         <TextBlock Text="如果你已在另一台 Windows 上生成了「加密连接码」，点击下方按钮即可直接导入连接；或者先配置本机与公网中转服务器。"
                                    Foreground="{StaticResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,22" LineHeight="20"/>
@@ -235,9 +235,10 @@
                                      KeyDown="OnHostListKeyDown"
                                      HorizontalContentAlignment="Stretch">
                                 <ListBox.ContextMenu>
-                                    <ContextMenu>
+                                    <ContextMenu Opened="OnHostContextMenuOpened">
                                         <MenuItem Header="连接并打开远程桌面 (Enter)" Click="OnConnectAndLaunchClick"/>
                                         <MenuItem Header="仅建立安全隧道" Click="OnConnectOnlyClick"/>
+                                        <MenuItem x:Name="MenuHostDisconnect" Header="断开此电脑连接" Visibility="Collapsed" Click="OnDisconnectSelectedHostContextClick"/>
                                         <Separator/>
                                         <MenuItem Header="生成加密连接码..." Click="OnExportSelectedHostClick"/>
                                         <MenuItem Header="编辑主机信息..." Click="OnEditHostClick"/>
@@ -578,6 +579,19 @@
                         <TextBlock x:Name="TxtTunWarning" Foreground="{StaticResource WarningText}" FontSize="12" TextWrapping="Wrap"/>
                     </Border>
 
+                    <!-- Segmented Sub-Navigation: Local Host & Audit vs Public Relay Deployment -->
+                    <Border Background="{StaticResource BgSurfaceSubtle}" BorderBrush="{StaticResource BorderSubtle}"
+                            BorderThickness="1" CornerRadius="9" Padding="4" HorizontalAlignment="Left" Margin="0,0,0,16">
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton x:Name="TabSetupLocalHost" GroupName="SetupSubNav" Style="{StaticResource SegmentedTabButton}"
+                                         Content="本机被控与审计" IsChecked="True" Checked="OnSetupSubNavChanged"/>
+                            <RadioButton x:Name="TabSetupRelay" GroupName="SetupSubNav" Style="{StaticResource SegmentedTabButton}"
+                                         Content="公网中转部署" Margin="4,0,0,0" Checked="OnSetupSubNavChanged"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- SUB-TAB A: RELAY SERVER DEPLOYMENT -->
+                    <StackPanel x:Name="PanelSetupTabRelay" Visibility="Collapsed">
                     <!-- STEP 1: RELAY SERVER CARD -->
                     <Border Style="{StaticResource CardBorder}">
                         <StackPanel>
@@ -820,6 +834,29 @@
                                 </Grid>
                             </StackPanel>
                         </StackPanel>
+                    </Border>
+                    </StackPanel>
+
+                    <!-- SUB-TAB B: LOCAL HOST SETUP, SHARE CODE & REMOTE ACTIVITY AUDIT -->
+                    <StackPanel x:Name="PanelSetupTabLocalHost">
+                    <!-- Compact Active Relay Reference Bar -->
+                    <Border x:Name="BannerSetupRelayLink" Background="{StaticResource BgSurfaceSubtle}"
+                            BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="13,10" Margin="0,0,0,14">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock x:Name="TxtSetupRelayLinkTitle" Text="尚未配置公网中转服务器" FontSize="12.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource WarningText}" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock x:Name="TxtSetupRelayLinkSub" Text="请先切换到「公网中转部署」完成第 1 步，或从已有连接码复用中转配置。"
+                                           FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                            <Button x:Name="BtnGoRelayTab" Grid.Column="2" Content="配置公网中转 →" Style="{StaticResource SecondaryButton}"
+                                    VerticalAlignment="Center" Click="OnSwitchToRelayTabClick"/>
+                        </Grid>
                     </Border>
 
                     <!-- STEP 2: LOCAL WINDOWS HOST SETUP CARD -->
@@ -1074,6 +1111,7 @@
                             </ScrollViewer>
                         </StackPanel>
                     </Border>
+                    </StackPanel>
                 </StackPanel>
             </ScrollViewer>
 

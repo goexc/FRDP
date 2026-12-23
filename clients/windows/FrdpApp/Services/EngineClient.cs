@@ -17,30 +17,57 @@ public sealed class EngineCommandResult
     public string RawStderr { get; init; } = string.Empty;
 }
 
-/// <summary>
-/// Manages spawning frdp-engine.exe bound to a Win32 Job Object so no orphan tunnel processes ever survive exit/crash.
-/// </summary>
-public sealed class EngineClient : IDisposable
+public interface IVisitorEngine
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    bool IsVisitorRunning { get; }
+    int ActiveVisitorCount { get; }
+    bool IsVisitorRunningForHost(string hostId);
+    IReadOnlyList<string> GetActiveVisitorHostIds();
+    Task StartVisitorAsync(
+        string hostId,
+        object visitorRequest,
+        Action<EngineEvent> onEvent,
+        Action<int> onExited,
+        Func<bool>? shouldContinue = null);
+    Task StopVisitorAsync(string hostId);
+    void StopVisitor(string hostId, bool waitSynchronously = false);
+    Task StopAllVisitorsAsync();
+    void StopAllVisitors(bool waitSynchronously = false);
+    void SendVisitorTelemetryEvent(string hostId, object telemetryEvent);
+}
+
+/// <summary>
+/// Manages spawning frdp-engine.exe processes bound to a Win32 Job Object so no orphan tunnel processes
+/// ever survive exit/crash. Supports concurrent per-host visitor tunnels keyed by hostId.
+/// </summary>
+public sealed class EngineClient : IVisitorEngine, IDisposable
+{
+    private const string DefaultVisitorSlotKey = "__default__";
+    private const int VisitorGracefulStopTimeoutMs = 3500;
+
+    private sealed class VisitorSlot
     {
-        PropertyNameCaseInsensitive = true
-    };
+        public required Process Proc { get; init; }
+        public required StreamWriter Stdin { get; init; }
+        public required Task ExitTask { get; init; }
+        public object LifecycleLock { get; } = new();
+    }
 
     private readonly JobObject _jobObject = new();
-    private Process? _activeVisitor;
-    private StreamWriter? _visitorStdin;
-    private Task? _activeVisitorExitTask;
-    private readonly object _visitorLock = new();
-    private readonly object _visitorProcLifecycleLock = new();
+    private readonly Dictionary<string, VisitorSlot> _visitors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _visitorsLock = new();
     private bool _disposed;
-    private const int VisitorGracefulStopTimeoutMs = 3500;
 
     public string EnginePath { get; }
 
     public EngineClient()
     {
         EnginePath = ResolveEnginePath();
+    }
+
+    internal EngineClient(string enginePath)
+    {
+        EnginePath = enginePath;
     }
 
     public static bool IsCurrentProcessAdmin()
@@ -59,7 +86,7 @@ public sealed class EngineClient : IDisposable
             : $"--wait-single-instance {extraArgs}";
         try
         {
-            Process.Start(new ProcessStartInfo
+            using var _ = Process.Start(new ProcessStartInfo
             {
                 FileName = exePath,
                 Arguments = args,
@@ -74,9 +101,9 @@ public sealed class EngineClient : IDisposable
         }
     }
 
-    private static string ResolveEnginePath()
+    internal static string ResolveEnginePath(string? baseDirOverride = null)
     {
-        string baseDir = AppContext.BaseDirectory;
+        string baseDir = string.IsNullOrWhiteSpace(baseDirOverride) ? AppContext.BaseDirectory : baseDirOverride;
         string primary = Path.Combine(baseDir, "frdp-engine.exe");
         if (File.Exists(primary)) return primary;
 
@@ -142,7 +169,7 @@ public sealed class EngineClient : IDisposable
 
         if (stdinPayload is not null)
         {
-            string json = JsonSerializer.Serialize(stdinPayload, JsonOptions);
+            string json = JsonSerializer.Serialize(stdinPayload, FrdpConstants.JsonOptions);
             await proc.StandardInput.WriteAsync(json);
         }
         proc.StandardInput.Close();
@@ -168,10 +195,10 @@ public sealed class EngineClient : IDisposable
             if (line is null) break;
             if (string.IsNullOrWhiteSpace(line)) continue;
 
-            EngineEvent? ev = null;
+            EngineEvent? ev;
             try
             {
-                ev = JsonSerializer.Deserialize<EngineEvent>(line, JsonOptions);
+                ev = JsonSerializer.Deserialize<EngineEvent>(line, FrdpConstants.JsonOptions);
             }
             catch
             {
@@ -185,7 +212,7 @@ public sealed class EngineClient : IDisposable
             else if (ev.Type == "error") errorEvent = ev;
             else if (ev.Type == "hostkey" && ev.Data.HasValue)
             {
-                untrusted = JsonSerializer.Deserialize<HostKeyUntrustedInfo>(ev.Data.Value.GetRawText(), JsonOptions);
+                untrusted = JsonSerializer.Deserialize<HostKeyUntrustedInfo>(ev.Data.Value.GetRawText(), FrdpConstants.JsonOptions);
             }
         }
 
@@ -202,46 +229,78 @@ public sealed class EngineClient : IDisposable
         };
     }
 
-    public bool IsVisitorRunning
+    private static string NormalizeKey(string? hostId)
+    {
+        return string.IsNullOrWhiteSpace(hostId) ? DefaultVisitorSlotKey : hostId.Trim();
+    }
+
+    private static bool IsSlotAlive(VisitorSlot slot)
+    {
+        lock (slot.LifecycleLock)
+        {
+            try { return !slot.Proc.HasExited; }
+            catch { return false; }
+        }
+    }
+
+    public bool IsVisitorRunning => ActiveVisitorCount > 0;
+
+    public int ActiveVisitorCount
     {
         get
         {
-            lock (_visitorLock)
+            lock (_visitorsLock)
             {
-                if (_activeVisitor is null) return false;
-                lock (_visitorProcLifecycleLock)
+                int count = 0;
+                foreach (var slot in _visitors.Values)
                 {
-                    try { return !_activeVisitor.HasExited; }
-                    catch { return false; }
+                    if (IsSlotAlive(slot)) count++;
                 }
+                return count;
             }
         }
     }
 
-    public void StartVisitor(
-        object visitorRequest,
-        Action<EngineEvent> onEvent,
-        Action<int> onExited)
+    public bool IsVisitorRunningForHost(string hostId)
     {
-        StopVisitor(waitSynchronously: true);
-        StartVisitorCore(visitorRequest, onEvent, onExited);
+        string key = NormalizeKey(hostId);
+        lock (_visitorsLock)
+        {
+            return _visitors.TryGetValue(key, out var slot) && IsSlotAlive(slot);
+        }
+    }
+
+    public IReadOnlyList<string> GetActiveVisitorHostIds()
+    {
+        lock (_visitorsLock)
+        {
+            var ids = new List<string>(_visitors.Count);
+            foreach (var (id, slot) in _visitors)
+            {
+                if (IsSlotAlive(slot)) ids.Add(id);
+            }
+            return ids;
+        }
     }
 
     public async Task StartVisitorAsync(
+        string hostId,
         object visitorRequest,
         Action<EngineEvent> onEvent,
         Action<int> onExited,
         Func<bool>? shouldContinue = null)
     {
-        await StopVisitorAsync().ConfigureAwait(false);
+        string key = NormalizeKey(hostId);
+        await StopVisitorAsync(key).ConfigureAwait(false);
         if (_disposed || (shouldContinue is not null && !shouldContinue()))
         {
             return;
         }
-        StartVisitorCore(visitorRequest, onEvent, onExited);
+        StartVisitorCore(key, visitorRequest, onEvent, onExited);
     }
 
     private void StartVisitorCore(
+        string key,
         object visitorRequest,
         Action<EngineEvent> onEvent,
         Action<int> onExited)
@@ -280,7 +339,9 @@ public sealed class EngineClient : IDisposable
                 // Process may have exited immediately; reader task will report its exit code.
             }
 
-            string jsonLine = JsonSerializer.Serialize(visitorRequest, JsonOptions).Replace("\r", "").Replace("\n", "");
+            string jsonLine = JsonSerializer.Serialize(visitorRequest, FrdpConstants.JsonOptions)
+                .Replace("\r", string.Empty)
+                .Replace("\n", string.Empty);
             proc.StandardInput.WriteLine(jsonLine);
             proc.StandardInput.Flush();
         }
@@ -297,6 +358,7 @@ public sealed class EngineClient : IDisposable
             return;
         }
 
+        VisitorSlot? createdSlot = null;
         Task exitTask = Task.Run(async () =>
         {
             try
@@ -312,7 +374,7 @@ public sealed class EngineClient : IDisposable
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     try
                     {
-                        var ev = JsonSerializer.Deserialize<EngineEvent>(line, JsonOptions);
+                        var ev = JsonSerializer.Deserialize<EngineEvent>(line, FrdpConstants.JsonOptions);
                         if (ev is not null) onEvent(ev);
                     }
                     catch
@@ -335,158 +397,208 @@ public sealed class EngineClient : IDisposable
             }
             finally
             {
-                lock (_visitorLock)
+                VisitorSlot? slotRef;
+                lock (_visitorsLock)
                 {
-                    if (ReferenceEquals(_activeVisitor, proc))
+                    slotRef = createdSlot;
+                    if (_visitors.TryGetValue(key, out var existing) && ReferenceEquals(existing.Proc, proc))
                     {
-                        _activeVisitor = null;
-                        _visitorStdin = null;
-                        _activeVisitorExitTask = null;
+                        _visitors.Remove(key);
                     }
                 }
-                lock (_visitorProcLifecycleLock)
+                if (slotRef is not null)
+                {
+                    lock (slotRef.LifecycleLock)
+                    {
+                        try { proc.Dispose(); } catch { }
+                    }
+                }
+                else
                 {
                     try { proc.Dispose(); } catch { }
                 }
             }
         });
 
-        lock (_visitorLock)
+        var slot = new VisitorSlot
         {
-            _activeVisitor = proc;
-            _visitorStdin = proc.StandardInput;
-            _activeVisitorExitTask = exitTask;
+            Proc = proc,
+            Stdin = proc.StandardInput,
+            ExitTask = exitTask
+        };
+        createdSlot = slot;
+
+        lock (_visitorsLock)
+        {
+            _visitors[key] = slot;
         }
     }
 
-    public void SendVisitorTelemetryEvent(object telemetryEvent)
+    public void SendVisitorTelemetryEvent(string hostId, object telemetryEvent)
     {
-        lock (_visitorLock)
+        string key = NormalizeKey(hostId);
+        VisitorSlot? slot;
+        lock (_visitorsLock)
         {
-            if (_activeVisitor is null || _visitorStdin is null)
-            {
-                return;
-            }
-            lock (_visitorProcLifecycleLock)
-            {
-                try
-                {
-                    if (_activeVisitor.HasExited) return;
-                }
-                catch { return; }
-            }
+            if (!_visitors.TryGetValue(key, out slot)) return;
+        }
+        lock (slot.LifecycleLock)
+        {
             try
             {
-                string jsonLine = JsonSerializer.Serialize(telemetryEvent, JsonOptions)
+                if (slot.Proc.HasExited) return;
+                string jsonLine = JsonSerializer.Serialize(telemetryEvent, FrdpConstants.JsonOptions)
                     .Replace("\r", string.Empty)
                     .Replace("\n", string.Empty);
-                _visitorStdin.WriteLine("event " + jsonLine);
-                _visitorStdin.Flush();
+                slot.Stdin.WriteLine("event " + jsonLine);
+                slot.Stdin.Flush();
             }
             catch { }
         }
     }
 
-    private (Process? proc, StreamWriter? stdin, Task? exitTask) DetachActiveVisitor()
+    private VisitorSlot? DetachSlot(string key)
     {
-        lock (_visitorLock)
+        lock (_visitorsLock)
         {
-            var res = (_activeVisitor, _visitorStdin, _activeVisitorExitTask);
-            _activeVisitor = null;
-            _visitorStdin = null;
-            _activeVisitorExitTask = null;
-            return res;
+            if (_visitors.Remove(key, out var slot))
+            {
+                return slot;
+            }
+            return null;
         }
     }
 
-    private static void SendStopSignal(StreamWriter? stdin)
+    private List<VisitorSlot> DetachAllSlots()
     {
-        if (stdin is null) return;
-        try
+        lock (_visitorsLock)
         {
-            stdin.WriteLine("stop");
-            stdin.Flush();
-            stdin.Close();
+            var list = new List<VisitorSlot>(_visitors.Values);
+            _visitors.Clear();
+            return list;
         }
-        catch { }
     }
 
-    private void ForceKillVisitorSafe(Process proc)
+    private static void SendStopSignal(VisitorSlot slot)
     {
-        lock (_visitorProcLifecycleLock)
+        lock (slot.LifecycleLock)
         {
             try
             {
-                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+                slot.Stdin.WriteLine("stop");
+                slot.Stdin.Flush();
+                slot.Stdin.Close();
             }
             catch { }
         }
     }
 
-    public async Task StopVisitorAsync()
+    private static void ForceKillSlotSafe(VisitorSlot slot)
     {
-        var (proc, stdin, exitTask) = DetachActiveVisitor();
-        if (proc is null) return;
-
-        SendStopSignal(stdin);
-
-        if (exitTask is not null)
+        lock (slot.LifecycleLock)
         {
-            var completed = await Task.WhenAny(exitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
-            if (!ReferenceEquals(completed, exitTask))
+            try
             {
-                ForceKillVisitorSafe(proc);
-                await Task.WhenAny(exitTask, Task.Delay(1000)).ConfigureAwait(false);
+                if (!slot.Proc.HasExited) slot.Proc.Kill(entireProcessTree: true);
             }
-        }
-        else
-        {
-            ForceKillVisitorSafe(proc);
+            catch { }
         }
     }
 
-    public void StopVisitor(bool waitSynchronously = false)
+    private static async Task StopSlotAsync(VisitorSlot slot)
     {
-        var (proc, stdin, exitTask) = DetachActiveVisitor();
-        if (proc is null) return;
+        SendStopSignal(slot);
+        var completed = await Task.WhenAny(slot.ExitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
+        if (!ReferenceEquals(completed, slot.ExitTask))
+        {
+            ForceKillSlotSafe(slot);
+            await Task.WhenAny(slot.ExitTask, Task.Delay(1000)).ConfigureAwait(false);
+        }
+    }
 
-        SendStopSignal(stdin);
+    public async Task StopVisitorAsync(string hostId)
+    {
+        var slot = DetachSlot(NormalizeKey(hostId));
+        if (slot is null) return;
+        await StopSlotAsync(slot).ConfigureAwait(false);
+    }
 
+    public void StopVisitor(string hostId, bool waitSynchronously = false)
+    {
+        var slot = DetachSlot(NormalizeKey(hostId));
+        if (slot is null) return;
+
+        SendStopSignal(slot);
         if (waitSynchronously)
         {
-            if (exitTask is not null)
+            if (!slot.ExitTask.Wait(VisitorGracefulStopTimeoutMs))
             {
-                if (!exitTask.Wait(VisitorGracefulStopTimeoutMs))
-                {
-                    ForceKillVisitorSafe(proc);
-                    try { exitTask.Wait(1000); } catch { }
-                }
-            }
-            else
-            {
-                ForceKillVisitorSafe(proc);
+                ForceKillSlotSafe(slot);
+                try { slot.ExitTask.Wait(1000); } catch { }
             }
             return;
         }
 
-        // Wait & fallback-kill off the UI thread so Disconnect never freezes WPF.
-        // Ownership of proc.Dispose() stays exclusively with the stdout reader task's finally block.
         _ = Task.Run(async () =>
         {
             try
             {
-                if (exitTask is not null)
+                var completed = await Task.WhenAny(slot.ExitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
+                if (!ReferenceEquals(completed, slot.ExitTask))
                 {
-                    var completed = await Task.WhenAny(exitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
-                    if (!ReferenceEquals(completed, exitTask))
+                    ForceKillSlotSafe(slot);
+                }
+            }
+            catch { }
+        });
+    }
+
+    public async Task StopAllVisitorsAsync()
+    {
+        var slots = DetachAllSlots();
+        if (slots.Count == 0) return;
+        await Task.WhenAll(slots.Select(StopSlotAsync)).ConfigureAwait(false);
+    }
+
+    public void StopAllVisitors(bool waitSynchronously = false)
+    {
+        var slots = DetachAllSlots();
+        if (slots.Count == 0) return;
+
+        foreach (var slot in slots)
+        {
+            SendStopSignal(slot);
+        }
+
+        if (waitSynchronously)
+        {
+            var tasks = slots.Select(s => s.ExitTask).ToArray();
+            if (!Task.WaitAll(tasks, VisitorGracefulStopTimeoutMs))
+            {
+                foreach (var slot in slots)
+                {
+                    if (!slot.ExitTask.IsCompleted)
                     {
-                        ForceKillVisitorSafe(proc);
+                        ForceKillSlotSafe(slot);
                     }
                 }
-                else
+                try { Task.WaitAll(tasks, 1000); } catch { }
+            }
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.WhenAll(slots.Select(async slot =>
                 {
-                    ForceKillVisitorSafe(proc);
-                }
+                    var completed = await Task.WhenAny(slot.ExitTask, Task.Delay(VisitorGracefulStopTimeoutMs)).ConfigureAwait(false);
+                    if (!ReferenceEquals(completed, slot.ExitTask))
+                    {
+                        ForceKillSlotSafe(slot);
+                    }
+                })).ConfigureAwait(false);
             }
             catch { }
         });
@@ -496,7 +608,7 @@ public sealed class EngineClient : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        StopVisitor(waitSynchronously: true);
+        StopAllVisitors(waitSynchronously: true);
         _jobObject.Dispose();
     }
 }

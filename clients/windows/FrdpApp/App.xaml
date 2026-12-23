@@ -38,6 +38,76 @@
 
         <SolidColorBrush x:Key="NeutralPillBg" Color="#F1F5F9"/>
 
+        <!-- FRDP Brand Logo ("Direct Portal" Scheme 01) — Pure DirectX Vector DrawingImage -->
+        <LinearGradientBrush x:Key="FrdpLogoBgBrush" MappingMode="Absolute" StartPoint="10,6" EndPoint="118,122">
+            <GradientStop Color="#3B82F6" Offset="0"/>
+            <GradientStop Color="#2563EB" Offset="0.55"/>
+            <GradientStop Color="#1D4ED8" Offset="1"/>
+        </LinearGradientBrush>
+
+        <LinearGradientBrush x:Key="FrdpLogoArrowBrush" MappingMode="Absolute" StartPoint="42,86" EndPoint="88,40">
+            <GradientStop Color="#34D399" Offset="0"/>
+            <GradientStop Color="#67E8F9" Offset="1"/>
+        </LinearGradientBrush>
+
+        <DrawingImage x:Key="FrdpBrandLogoImage">
+            <DrawingImage.Drawing>
+                <DrawingGroup>
+                    <!-- Explicit 128x128 artboard bounds -->
+                    <GeometryDrawing Brush="Transparent">
+                        <GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="0,0,128,128"/>
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <!-- 1. Bright Cobalt Rounded Tile -->
+                    <GeometryDrawing Brush="{StaticResource FrdpLogoBgBrush}">
+                        <GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="4,4,120,120" RadiusX="28" RadiusY="28"/>
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <GeometryDrawing>
+                        <GeometryDrawing.Pen>
+                            <Pen Brush="#3DFFFFFF" Thickness="1.5"/>
+                        </GeometryDrawing.Pen>
+                        <GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="5,5,118,118" RadiusX="27" RadiusY="27"/>
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <!-- 2. Twin Layered Screens (Remote Back + Local Front) -->
+                    <GeometryDrawing Brush="#2EE0F2FE">
+                        <GeometryDrawing.Pen>
+                            <Pen Brush="#BAE6FD" Thickness="6.5"/>
+                        </GeometryDrawing.Pen>
+                        <GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="55,25,49,39" RadiusX="10" RadiusY="10"/>
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <GeometryDrawing Brush="#1AFFFFFF">
+                        <GeometryDrawing.Pen>
+                            <Pen Brush="#FFFFFF" Thickness="7"/>
+                        </GeometryDrawing.Pen>
+                        <GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="24,64,49,39" RadiusX="10" RadiusY="10"/>
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <!-- Clean negative-space cutout matching the tile gradient behind the piercing arrow -->
+                    <GeometryDrawing Geometry="M 43,85 L 84,44 M 65,44 L 84,44 L 84,63">
+                        <GeometryDrawing.Pen>
+                            <Pen Brush="{StaticResource FrdpLogoBgBrush}" Thickness="17"
+                                 StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+                        </GeometryDrawing.Pen>
+                    </GeometryDrawing>
+                    <!-- 3. Direct P2P Piercing Arrow (Exact 45 deg bridging both screens) -->
+                    <GeometryDrawing Geometry="M 44,84 L 83,45 M 65,45 L 83,45 L 83,63">
+                        <GeometryDrawing.Pen>
+                            <Pen Brush="{StaticResource FrdpLogoArrowBrush}" Thickness="9.5"
+                                 StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+                        </GeometryDrawing.Pen>
+                    </GeometryDrawing>
+                </DrawingGroup>
+            </DrawingImage.Drawing>
+        </DrawingImage>
+
         <!-- Explicit Window style (WPF implicit TargetType="Window" does NOT apply to derived Window classes).
              Display formatting + ClearType + UseLayoutRounding guarantee razor-sharp CJK & Latin text on all DPIs. -->
         <Style x:Key="AppWindowStyle" TargetType="Window">
@@ -371,6 +441,43 @@
         <Style x:Key="NavSubtleButton" TargetType="RadioButton" BasedOn="{StaticResource NavButton}">
             <Setter Property="FontSize" Value="12.5"/>
             <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+        </Style>
+
+        <!-- Segmented Sub-Tab Button (PageSetup Local Host vs Relay Deployment) -->
+        <Style x:Key="SegmentedTabButton" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="16,7"/>
+            <Setter Property="Margin" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="1"
+                                CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#E2E8F0"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#CBD5E1"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BorderFocus}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="{StaticResource BgSurface}"/>
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+                                <Setter Property="Foreground" Value="{StaticResource BrandPrimary}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <!-- Subtle Fluent Column Splitter -->
